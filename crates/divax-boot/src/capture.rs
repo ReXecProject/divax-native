@@ -1,0 +1,727 @@
+//! Capturing GXM work as a draw stream (`divax_gfx::stream`): what each draw needs, gathered from
+//! the GXM calls, one frame per display-queue entry. `DIVAX_DUMP_FRAMES=120,300` writes those
+//! frames to `DIVAX_DUMP_DIR` (default `divax-dump`) as JSON, with every GXP program they use
+//! (`programs/<hash>.gxp` and its parsed form) — test data for the shader and drawing work.
+//! A live renderer ([`enable_live`]) is given frames with their data in memory instead, when it
+//! asks for one ([`request_live`]).
+
+use divax_gfx::gxp::Program;
+use divax_gfx::stream::{
+    Attribute, Blend, Blob, ColorSurface, DepthSurface, Draw, FragmentProgram, Frame, Scene, State,
+    StreamLayout, Texture, VertexProgram,
+};
+use divax_rt::GuestMemory;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+/// A patched program handle's description.
+#[derive(Debug, Clone)]
+pub enum Patched {
+    Vertex(VertexProgram),
+    Fragment(FragmentProgram),
+}
+
+const FAST_STREAMS: usize = 16;
+const FAST_TEXTURES: usize = 16;
+
+/// Per-context state the next draw uses.
+#[derive(Debug, Clone, Default)]
+pub struct ContextState {
+    vertex_streams: [u32; FAST_STREAMS],
+    vertex_streams_mask: u16,
+    extra_streams: BTreeMap<u32, u32>,
+    textures: [Option<Texture>; FAST_TEXTURES],
+    extra_textures: BTreeMap<u32, Texture>,
+    pub state: State,
+}
+
+impl ContextState {
+    pub fn set_vertex_stream(&mut self, index: u32, address: u32) {
+        if let Some(slot) = self.vertex_streams.get_mut(index as usize) {
+            *slot = address;
+            self.vertex_streams_mask |= 1u16 << index;
+        } else {
+            self.extra_streams.insert(index, address);
+        }
+    }
+
+    pub fn set_texture(&mut self, index: u32, texture: Texture) {
+        if let Some(slot) = self.textures.get_mut(index as usize) {
+            *slot = Some(texture);
+        } else {
+            self.extra_textures.insert(index, texture);
+        }
+    }
+
+    fn collect_streams(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(
+            self.vertex_streams_mask.count_ones() as usize + self.extra_streams.len(),
+        );
+        let mut mask = self.vertex_streams_mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros();
+            out.push((i, self.vertex_streams[i as usize]));
+            mask &= mask - 1;
+        }
+        out.extend(self.extra_streams.iter().map(|(&i, &a)| (i, a)));
+        out
+    }
+
+    fn collect_textures(&self) -> Vec<(u32, Texture)> {
+        let mut out = Vec::with_capacity(8 + self.extra_textures.len());
+        for (i, t) in self.textures.iter().enumerate() {
+            if let Some(t) = t {
+                out.push((i as u32, *t));
+            }
+        }
+        out.extend(self.extra_textures.iter().map(|(&i, &t)| (i, t)));
+        out
+    }
+}
+
+struct KeptEntry {
+    blob: Blob,
+    data: Arc<Vec<u8>>,
+    used: u64,
+}
+
+#[derive(Default)]
+struct Capture {
+    patched: BTreeMap<u32, Patched>,
+    /// GXP bytes by hash, for dumping.
+    gxp: BTreeMap<u64, Arc<Vec<u8>>>,
+    contexts: BTreeMap<u32, ContextState>,
+    frame: Frame,
+    scene_open: bool,
+    frame_draws: usize,
+    frame_new_programs: usize,
+    /// Frames to dump, and the programs seen so far (to report what is new).
+    dump: BTreeSet<u64>,
+    seen_programs: BTreeSet<u64>,
+    /// The frame being recorded, and the memory blobs written so far.
+    next: u64,
+    blobs: BTreeSet<u64>,
+    /// Where live frames go, and the data of the one being recorded.
+    live: Option<Sender<LiveFrame>>,
+    recording: Option<Recording>,
+    /// Cached textures and large static vertex/index buffers of live frames, by address and size.
+    kept: HashMap<(u32, u32), KeptEntry>,
+    kept_bytes: usize,
+    /// Units the fragment programs sample, by hash.
+    samplers: HashMap<u64, Arc<Vec<u32>>>,
+    /// Colour surfaces the live renderer draws, by address, with the last such frame.
+    surfaces: BTreeMap<u32, u64>,
+    /// Data problems already reported.
+    reported: BTreeSet<String>,
+}
+
+/// Frames a texture or static buffer is kept for after it was last used.
+const KEPT_FRAMES: u64 = 120;
+/// Upper RAM budget for live-capture kept buffers/textures (important for 8 GB systems).
+const KEPT_MAX_BYTES: usize = 128 << 20;
+
+/// The data of a live frame being recorded.
+#[derive(Default)]
+struct Recording {
+    data: HashMap<u64, Arc<Vec<u8>>>,
+    /// Buffers already hashed/read this frame, by address and size.
+    cached: HashMap<(u32, u32), Blob>,
+}
+
+/// A frame with the programs and memory its draws use.
+pub struct LiveFrame {
+    pub frame: Frame,
+    data: HashMap<u64, Arc<Vec<u8>>>,
+    programs: HashMap<u64, Arc<Vec<u8>>>,
+}
+
+impl divax_gfx::raster::Store for LiveFrame {
+    fn program(&self, hash: u64) -> Option<Arc<Vec<u8>>> {
+        self.programs.get(&hash).cloned()
+    }
+    fn blob(&self, hash: u64) -> Option<Arc<Vec<u8>>> {
+        self.data.get(&hash).cloned()
+    }
+}
+
+/// How many more frames the renderer has asked for.
+static WANTED: AtomicU32 = AtomicU32::new(0);
+
+/// Ask for one more frame, the next that starts and is not asked for already.
+pub fn request_live() {
+    WANTED.fetch_add(1, Ordering::Release);
+}
+
+/// Ensure at least `min` upcoming frames are requested from the live capture loop.
+pub fn request_live_min(min: u32) {
+    WANTED.fetch_max(min, Ordering::AcqRel);
+}
+
+/// Give a renderer frames as it asks for them.
+pub fn enable_live() -> Receiver<LiveFrame> {
+    let (send, receive) = std::sync::mpsc::channel();
+    capture().live = Some(send);
+    receive
+}
+
+fn capture() -> MutexGuard<'static, Capture> {
+    static C: OnceLock<Mutex<Capture>> = OnceLock::new();
+    C.get_or_init(|| {
+        let dump = std::env::var("DIVAX_DUMP_FRAMES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        Mutex::new(Capture {
+            dump,
+            ..Capture::default()
+        })
+    })
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+}
+
+fn dump_dir() -> PathBuf {
+    std::env::var_os("DIVAX_DUMP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("divax-dump"))
+}
+
+/// The GXP at `header`: its hash, keeping its bytes for dumps.
+fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
+    let size = mem
+        .read_bytes(header, 16)
+        .and_then(|h| divax_gfx::gxp::declared_size(&h).ok())
+        .unwrap_or(0)
+        .min(1 << 20);
+    let bytes = mem.read_bytes(header, size).unwrap_or_default();
+    let hash = divax_gfx::hash64(&bytes);
+    // With `DIVAX_DUMP_DIR` every program the game patches is kept, drawn with or not.
+    if std::env::var_os("DIVAX_DUMP_DIR").is_some() && !capture().gxp.contains_key(&hash) {
+        let dir = dump_dir().join("programs");
+        let file = dir.join(format!("{hash:016x}.gxp"));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, &bytes)) {
+            eprintln!("[gxm] program {hash:016x} dökülemedi: {e}");
+        }
+    }
+    capture().gxp.entry(hash).or_insert_with(|| Arc::new(bytes));
+    hash
+}
+
+/// A vertex program patched from `gxp` with `count` 8-byte attributes and 4-byte streams.
+pub fn patched_vertex(mem: &GuestMemory, handle: u32, gxp: u32, attributes: &[u8], streams: &[u8]) {
+    let hash = gxp_hash(mem, gxp);
+    let attributes = attributes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|a| Attribute {
+            stream: u16::from_le_bytes([a[0], a[1]]),
+            offset: u16::from_le_bytes([a[2], a[3]]),
+            format: a[4],
+            components: a[5],
+            register: u16::from_le_bytes([a[6], a[7]]),
+        })
+        .collect();
+    let streams = streams
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|s| StreamLayout {
+            stride: u16::from_le_bytes([s[0], s[1]]),
+            index_source: u16::from_le_bytes([s[2], s[3]]),
+        })
+        .collect();
+    capture().patched.insert(
+        handle,
+        Patched::Vertex(VertexProgram {
+            gxp,
+            hash,
+            attributes,
+            streams,
+        }),
+    );
+}
+
+pub fn patched_fragment(
+    mem: &GuestMemory,
+    handle: u32,
+    gxp: u32,
+    output_format: u32,
+    msaa: u32,
+    blend: Option<u32>,
+) {
+    let hash = gxp_hash(mem, gxp);
+    capture().patched.insert(
+        handle,
+        Patched::Fragment(FragmentProgram {
+            gxp,
+            hash,
+            output_format,
+            msaa,
+            blend: blend.map(Blend::from_word),
+        }),
+    );
+}
+
+pub fn released(handle: u32) {
+    capture().patched.remove(&handle);
+}
+
+/// Change the state of context `ctx` for the draws that follow.
+pub fn with_state(ctx: u32, f: impl FnOnce(&mut ContextState)) {
+    f(capture().contexts.entry(ctx).or_default());
+}
+
+/// `sceGxmBeginScene`: a new scene on `color` (and `depth`).
+pub fn begin_scene(color: ColorSurface, depth: Option<DepthSurface>) {
+    let mut c = capture();
+    let now = c.next;
+    // Only what the live renderer will draw: frames it is not given are not there to sample.
+    if c.recording.is_some() {
+        c.surfaces.insert(color.data, now);
+    }
+    c.frame.scenes.push(Scene {
+        color,
+        depth,
+        draws: Vec::new(),
+    });
+    c.scene_open = true;
+}
+
+pub fn end_scene() {
+    capture().scene_open = false;
+}
+
+/// What a draw call adds to the stream.
+pub struct DrawCall {
+    pub ctx: u32,
+    pub vertex_program: u32,
+    pub fragment_program: u32,
+    pub primitive: u32,
+    pub index_format: u32,
+    pub indices: u32,
+    pub index_count: u32,
+    pub vertex_uniforms: (u32, u32),
+    pub fragment_uniforms: (u32, u32),
+}
+
+/// The memory a draw reads: indices, the vertex range they reach, uniforms, and the top level of
+/// each texture its fragment program samples.
+fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
+    let index_bytes = if draw.index_format == 0 { 2 } else { 4 };
+    let index_len = draw.index_count * index_bytes;
+    let last = mem
+        .slice(draw.indices, index_len)
+        .and_then(|indices| {
+            if index_bytes == 2 {
+                indices
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from(u16::from_le_bytes(*b)))
+                    .max()
+            } else {
+                indices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .max()
+            }
+        })
+        .unwrap_or(0);
+    let mut ranges = vec![
+        (draw.indices, index_len),
+        draw.vertex_uniforms,
+        draw.fragment_uniforms,
+    ];
+    if let Some(v) = &draw.vertex {
+        for (index, address) in &draw.vertex_streams {
+            // The last vertex may read past its stride: to the end of its furthest attribute.
+            let reach = v
+                .attributes
+                .iter()
+                .filter(|a| u32::from(a.stream) == *index)
+                .map(|a| u32::from(a.offset) + u32::from(a.components) * 4)
+                .max();
+            if let (Some(layout), Some(reach)) = (v.streams.get(*index as usize), reach) {
+                ranges.push((*address, last * u32::from(layout.stride) + reach));
+            }
+        }
+    }
+    let samplers = draw
+        .fragment
+        .as_ref()
+        .map(|f| samplers(c, f.hash))
+        .unwrap_or_default();
+    // A texture the renderer has as a surface is taken from there.
+    let dumping = c.dump.contains(&c.next);
+    let now = c.next;
+    let surfaces = &c.surfaces;
+    let drawn = |address: u32| {
+        surfaces
+            .get(&address)
+            .is_some_and(|f| now.saturating_sub(*f) <= divax_gfx::raster::SURFACE_LIFE)
+    };
+    let mut textures = BTreeSet::new();
+    for (unit, texture) in &draw.textures {
+        if samplers.contains(unit) {
+            match divax_gfx::texture::top_level_size(texture) {
+                Ok(size) if dumping || !drawn(texture.data) => {
+                    textures.insert((texture.data, size));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let what = format!("birim {unit}: {e}");
+                    if c.reported.insert(what.clone()) {
+                        eprintln!("[gxm] döküm: {what}");
+                    }
+                }
+            }
+        }
+    }
+    ranges.extend(&textures);
+    let dir = dump_dir().join("blobs");
+    let mut blobs = Vec::with_capacity(ranges.len());
+    for (address, size) in ranges.into_iter().filter(|(a, s)| *a != 0 && *s != 0) {
+        let key = (address, size);
+        let is_tex = textures.contains(&key);
+        // Only cache immutable-per-frame textures across draws in one frame; GXM scratch/ring
+        // vertex/uniform/index buffers at the same guest address may be overwritten between draws.
+        if is_tex
+            && let Some(r) = &c.recording
+            && let Some(blob) = r.cached.get(&key)
+        {
+            blobs.push(*blob);
+            continue;
+        }
+        if !dumping
+            && (is_tex || size >= 2048)
+            && let Some(blob) = kept_buffer(c, mem, key, is_tex)
+        {
+            blobs.push(blob);
+            continue;
+        }
+        let Some(slice) = mem.slice(address, size) else {
+            eprintln!("[gxm] döküm: 0x{address:08x}+{size} okunamadı");
+            continue;
+        };
+        let hash = if dumping {
+            divax_gfx::hash64(slice)
+        } else {
+            fast_hash64(slice)
+        };
+        if dumping && c.blobs.insert(hash) {
+            let file = dir.join(format!("{hash:016x}.bin"));
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, slice))
+            {
+                eprintln!("[gxm] döküm: {e}");
+            }
+        }
+        let blob = Blob {
+            address,
+            size,
+            hash,
+        };
+        if let Some(r) = &mut c.recording {
+            r.data
+                .entry(hash)
+                .or_insert_with(|| Arc::new(slice.to_vec()));
+            if is_tex {
+                r.cached.insert(key, blob);
+            }
+        }
+        blobs.push(blob);
+    }
+    blobs
+}
+
+/// The units the fragment program `hash` samples.
+fn samplers(c: &mut Capture, hash: u64) -> Arc<Vec<u32>> {
+    if let Some(units) = c.samplers.get(&hash) {
+        return units.clone();
+    }
+    let units: Vec<u32> = c
+        .gxp
+        .get(&hash)
+        .and_then(|b| Program::parse(b).ok())
+        .map(|p| {
+            p.parameters
+                .iter()
+                .filter(|p| p.category == divax_gfx::gxp::Category::Sampler)
+                .map(|p| p.resource_index)
+                .collect()
+        })
+        .unwrap_or_default();
+    let units = Arc::new(units);
+    c.samplers.insert(hash, units.clone());
+    units
+}
+
+/// Exact 100%-byte 64-bit word hash for live capture deduplication; dumps still use `hash64`.
+fn fast_hash64(bytes: &[u8]) -> u64 {
+    let mut h = (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
+    let mix =
+        |h: u64, w: u64| -> u64 { (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(27) };
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for b in chunks {
+        h = mix(h, u64::from_le_bytes(*b));
+    }
+    if !rem.is_empty() {
+        let mut last = [0u8; 8];
+        last[..rem.len()].copy_from_slice(rem);
+        h = mix(h, u64::from_le_bytes(last));
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
+/// Cache textures and large static buffers across live frames without copying unless their exact
+/// hash changes.
+fn kept_buffer(
+    c: &mut Capture,
+    mem: &GuestMemory,
+    key: (u32, u32),
+    cache_in_frame: bool,
+) -> Option<Blob> {
+    let now = c.next;
+    let recording = c.recording.as_mut()?;
+    let slice = mem.slice(key.0, key.1)?;
+    let hash = fast_hash64(slice);
+    let (blob, data) = match c.kept.get_mut(&key) {
+        Some(entry) if entry.blob.hash == hash => {
+            entry.used = now;
+            (entry.blob, entry.data.clone())
+        }
+        old => {
+            if let Some(prev) = old {
+                c.kept_bytes = c.kept_bytes.saturating_sub(prev.data.len());
+            }
+            let data = Arc::new(slice.to_vec());
+            c.kept_bytes += data.len();
+            let blob = Blob {
+                address: key.0,
+                size: key.1,
+                hash,
+            };
+            c.kept.insert(
+                key,
+                KeptEntry {
+                    blob,
+                    data: data.clone(),
+                    used: now,
+                },
+            );
+            (blob, data)
+        }
+    };
+    recording.data.insert(hash, data);
+    if cache_in_frame {
+        recording.cached.insert(key, blob);
+    }
+    Some(blob)
+}
+
+pub fn draw(mem: &GuestMemory, call: DrawCall) {
+    let mut c = capture();
+    let v_hash = match c.patched.get(&call.vertex_program) {
+        Some(Patched::Vertex(v)) => Some(v.hash),
+        _ => None,
+    };
+    let f_hash = match c.patched.get(&call.fragment_program) {
+        Some(Patched::Fragment(f)) => Some(f.hash),
+        _ => None,
+    };
+    c.frame_draws += 1;
+    for h in [v_hash, f_hash].into_iter().flatten() {
+        c.frame_new_programs += usize::from(c.seen_programs.insert(h));
+    }
+    let dumping = c.dump.contains(&c.next);
+    if !dumping && c.recording.is_none() {
+        return;
+    }
+    let vertex = match c.patched.get(&call.vertex_program) {
+        Some(Patched::Vertex(v)) => Some(v.clone()),
+        _ => None,
+    };
+    let fragment = match c.patched.get(&call.fragment_program) {
+        Some(Patched::Fragment(f)) => Some(f.clone()),
+        _ => None,
+    };
+    let (vertex_streams, textures, state) = match c.contexts.get(&call.ctx) {
+        Some(ctx) => (
+            ctx.collect_streams(),
+            ctx.collect_textures(),
+            ctx.state.clone(),
+        ),
+        None => (Vec::new(), Vec::new(), State::default()),
+    };
+    let mut draw = Draw {
+        vertex,
+        fragment,
+        vertex_streams,
+        primitive: call.primitive,
+        index_format: call.index_format,
+        indices: call.indices,
+        index_count: call.index_count,
+        vertex_uniforms: call.vertex_uniforms,
+        fragment_uniforms: call.fragment_uniforms,
+        textures,
+        state,
+        data: Vec::new(),
+    };
+    draw.data = draw_data(&mut c, mem, &draw);
+    if !c.scene_open || c.frame.scenes.is_empty() {
+        c.frame.scenes.push(Scene::default());
+    }
+    if let Some(scene) = c.frame.scenes.last_mut() {
+        scene.draws.push(draw);
+    }
+}
+
+/// A display-queue entry: the frame ends. Dumped if asked for.
+pub fn end_frame(index: u64, displayed: u32) {
+    let mut c = capture();
+    let mut frame = std::mem::take(&mut c.frame);
+    let draws = std::mem::take(&mut c.frame_draws);
+    let new = std::mem::take(&mut c.frame_new_programs);
+    c.next = index + 1;
+    frame.index = index;
+    frame.displayed = displayed;
+    if new > 0 {
+        eprintln!(
+            "[gxm] kare {index}: {draws} çizim, {new} yeni program (toplam {})",
+            c.seen_programs.len()
+        );
+    }
+    if c.dump.contains(&index)
+        && let Err(e) = dump(&c, &frame)
+    {
+        eprintln!("[gxm] kare {index} dökülemedi: {e}");
+    }
+    if let Some(recording) = c.recording.take() {
+        let cap = &mut *c;
+        let kept_bytes = &mut cap.kept_bytes;
+        cap.kept.retain(|_, entry| {
+            let keep = index.saturating_sub(entry.used) <= KEPT_FRAMES;
+            if !keep {
+                *kept_bytes = kept_bytes.saturating_sub(entry.data.len());
+            }
+            keep
+        });
+        if c.kept_bytes > KEPT_MAX_BYTES {
+            let mut by_age: Vec<((u32, u32), u64, usize)> = c
+                .kept
+                .iter()
+                .map(|(&k, e)| (k, e.used, e.data.len()))
+                .collect();
+            by_age.sort_by_key(|x| x.1);
+            let target = KEPT_MAX_BYTES * 3 / 4;
+            for (k, _, len) in by_age {
+                if c.kept_bytes <= target {
+                    break;
+                }
+                if c.kept.remove(&k).is_some() {
+                    c.kept_bytes = c.kept_bytes.saturating_sub(len);
+                }
+            }
+        }
+        let programs = used_programs(&frame)
+            .into_iter()
+            .filter_map(|hash| Some((hash, c.gxp.get(&hash)?.clone())))
+            .collect();
+        let live = LiveFrame {
+            frame,
+            data: recording.data,
+            programs,
+        };
+        if c.live.as_ref().is_some_and(|l| l.send(live).is_err()) {
+            c.live = None;
+        }
+    }
+    let wanted = || WANTED.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    if c.live.is_some() && wanted().is_ok() {
+        c.recording = Some(Recording::default());
+    }
+}
+
+/// The programs a frame's draws use.
+fn used_programs(frame: &Frame) -> BTreeSet<u64> {
+    frame
+        .scenes
+        .iter()
+        .flat_map(|s| &s.draws)
+        .flat_map(|d| {
+            [
+                d.vertex.as_ref().map(|v| v.hash),
+                d.fragment.as_ref().map(|f| f.hash),
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+fn dump(c: &Capture, frame: &Frame) -> std::io::Result<()> {
+    let dir = dump_dir();
+    let programs = dir.join("programs");
+    std::fs::create_dir_all(&programs)?;
+    let json = serde_json::to_string_pretty(frame).map_err(std::io::Error::other)?;
+    std::fs::write(dir.join(format!("frame_{}.json", frame.index)), json)?;
+    let used = used_programs(frame);
+    for hash in &used {
+        let Some(bytes) = c.gxp.get(hash) else {
+            continue;
+        };
+        std::fs::write(programs.join(format!("{hash:016x}.gxp")), bytes.as_slice())?;
+        if let Ok(p) = Program::parse(bytes) {
+            let json = serde_json::to_string_pretty(&p).map_err(std::io::Error::other)?;
+            std::fs::write(programs.join(format!("{hash:016x}.json")), json)?;
+        }
+    }
+    eprintln!(
+        "[gxm] kare {} döküldü: {} sahne, {} çizim, {} program → {}",
+        frame.index,
+        frame.scenes.len(),
+        frame.draw_count(),
+        used.len(),
+        dir.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_hash64_detects_single_byte_change_anywhere_in_large_buffer() {
+        let base = vec![0xA5u8; 16 * 1024];
+        let h0 = fast_hash64(&base);
+        for offset in [0usize, 100, 4100, 16383] {
+            let mut mutated = base.clone();
+            mutated[offset] ^= 1;
+            assert_ne!(
+                fast_hash64(&mutated),
+                h0,
+                "single-byte change at offset {offset} must change fast_hash64"
+            );
+        }
+    }
+
+    #[test]
+    fn request_live_min_maintains_floor_without_unbounded_growth() {
+        WANTED.store(0, Ordering::Release);
+        request_live_min(2);
+        assert_eq!(WANTED.load(Ordering::Acquire), 2);
+        request_live_min(1);
+        assert_eq!(WANTED.load(Ordering::Acquire), 2);
+        request_live_min(2);
+        assert_eq!(WANTED.load(Ordering::Acquire), 2);
+        WANTED.store(0, Ordering::Release);
+    }
+}

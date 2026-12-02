@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/divax-core",
+    "crates/divax-container",
+    "crates/divax-loader",
+    "crates/divax-analyze",
+    "crates/divax-rt",
+    "crates/divax-codegen",
+    "crates/divax-ui",
+    "crates/divax-cli",
+    "crates/divax-boot",
+    "crates/divax-gfx",
+    "crates/divax-metal",
+    "crates/divax-audio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-2.0-or-later"
+authors = ["DivaX Native contributors"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+slint = "1"
+slint-build = "1"
+divax-core = { path = "crates/divax-core" }
+divax-container = { path = "crates/divax-container" }
+divax-loader = { path = "crates/divax-loader" }
+divax-analyze = { path = "crates/divax-analyze" }
+divax-rt = { path = "crates/divax-rt" }
+divax-codegen = { path = "crates/divax-codegen" }
+divax-boot = { path = "crates/divax-boot" }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4.8", default-features = false }
+divax-audio = { path = "crates/divax-audio" }
+divax-metal = { path = "crates/divax-metal" }
+divax-gfx = { path = "crates/divax-gfx" }
+aes = "0.8"
+ctr = "0.9"
+flate2 = "1"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

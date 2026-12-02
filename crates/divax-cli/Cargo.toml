@@ -1,0 +1,33 @@
+[package]
+name = "divax-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless entry point for DivaX Native: inspect paths, settings and pipeline stages."
+
+[lib]
+name = "divax_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "divaxctl"
+path = "src/main.rs"
+
+[dependencies]
+divax-core.workspace = true
+divax-container.workspace = true
+divax-loader.workspace = true
+divax-analyze.workspace = true
+divax-codegen.workspace = true
+divax-rt.workspace = true
+divax-boot.workspace = true
+divax-gfx.workspace = true
+divax-metal.workspace = true
+serde_json = "1"
+toml.workspace = true
+winit.workspace = true
+softbuffer.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

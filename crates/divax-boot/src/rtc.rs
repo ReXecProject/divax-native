@@ -1,0 +1,204 @@
+//! SceRtc on the host: ticks (microseconds since 0001-01-01) and `SceDateTime`s, in UTC (the
+//! console's time zone is UTC here).
+
+use crate::hle::{read, write};
+use divax_rt::{Cpu, GuestMemory};
+
+/// Ticks from 0001-01-01 to 1970-01-01.
+pub const UNIX_EPOCH_TICKS: u64 = 62_135_596_800_000_000;
+
+/// Microseconds since 1970-01-01 now.
+pub fn unix_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Days since 1970-01-01 → (year, month, day) (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// (year, month, day) → days since 1970-01-01.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A tick as a `SceDateTime`: year, month, day, hour, minute, second (u16), microsecond (u32).
+pub fn date_time(tick: u64) -> [u8; 16] {
+    let micros = tick as i128 - UNIX_EPOCH_TICKS as i128;
+    let secs = micros.div_euclid(1_000_000) as i64;
+    let sub = micros.rem_euclid(1_000_000) as u32;
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    let mut out = [0u8; 16];
+    for (i, v) in [year, month, day, rem / 3600, rem / 60 % 60, rem % 60]
+        .into_iter()
+        .enumerate()
+    {
+        out[2 * i..2 * i + 2].copy_from_slice(&(v as u16).to_le_bytes());
+    }
+    out[12..16].copy_from_slice(&sub.to_le_bytes());
+    out
+}
+
+/// A `SceDateTime` as a tick.
+pub fn tick(date: &[u8]) -> u64 {
+    let h = |i: usize| i64::from(u16::from_le_bytes([date[i], date[i + 1]]));
+    let micro = u32::from_le_bytes([date[12], date[13], date[14], date[15]]);
+    let days = days_from_civil(h(0), h(2), h(4));
+    let secs = days * 86_400 + h(6) * 3600 + h(8) * 60 + h(10);
+    (i128::from(secs) * 1_000_000 + i128::from(micro) + UNIX_EPOCH_TICKS as i128) as u64
+}
+
+pub fn current_tick() -> u64 {
+    UNIX_EPOCH_TICKS + unix_micros()
+}
+
+fn put_u64(cpu: &mut Cpu, mem: &mut GuestMemory, addr: u32, value: u64) {
+    write(cpu, mem, addr, &value.to_le_bytes());
+}
+
+fn get_u64(cpu: &mut Cpu, mem: &GuestMemory, addr: u32) -> u64 {
+    let b = read(cpu, mem, addr, 8);
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+const SCE_RTC_ERROR_INVALID_POINTER: u32 = 0x8025_1010;
+
+/// `int sceRtcGetCurrentTick(SceRtcTick *tick)` (and the network tick).
+pub fn get_current_tick(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let out = cpu.r[0];
+    if out == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    put_u64(cpu, mem, out, current_tick());
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcGetCurrentClock(SceDateTime *time, int timeZoneMinutes)`.
+pub fn get_current_clock(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (out, zone) = (cpu.r[0], cpu.r[1] as i32);
+    if out == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let t = current_tick().wrapping_add_signed(i64::from(zone) * 60_000_000);
+    write(cpu, mem, out, &date_time(t));
+    cpu.r[0] = 0;
+}
+
+/// `unsigned sceRtcGetTickResolution(void)`: ticks per second.
+pub fn get_tick_resolution(cpu: &mut Cpu, _: &mut GuestMemory) {
+    cpu.r[0] = 1_000_000;
+}
+
+/// `int sceRtcGetTick(const SceDateTime *time, SceRtcTick *tick)`.
+pub fn get_tick(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (date, out) = (cpu.r[0], cpu.r[1]);
+    if date == 0 || out == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let bytes = read(cpu, mem, date, 16);
+    put_u64(cpu, mem, out, tick(&bytes));
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcSetTick(SceDateTime *time, const SceRtcTick *tick)`.
+pub fn set_tick(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (date, input) = (cpu.r[0], cpu.r[1]);
+    if date == 0 || input == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let t = get_u64(cpu, mem, input);
+    write(cpu, mem, date, &date_time(t));
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcSetTime64_t(SceDateTime *time, SceUInt64 seconds)`: seconds since 1970 in r2:r3.
+pub fn set_time64(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let date = cpu.r[0];
+    let secs = u64::from(cpu.r[2]) | (u64::from(cpu.r[3]) << 32);
+    if date == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    write(
+        cpu,
+        mem,
+        date,
+        &date_time(UNIX_EPOCH_TICKS.wrapping_add(secs.wrapping_mul(1_000_000))),
+    );
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcGetTime64_t(const SceDateTime *time, SceUInt64 *seconds)`.
+pub fn get_time64(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (date, out) = (cpu.r[0], cpu.r[1]);
+    if date == 0 || out == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let bytes = read(cpu, mem, date, 16);
+    let secs = tick(&bytes).wrapping_sub(UNIX_EPOCH_TICKS) / 1_000_000;
+    put_u64(cpu, mem, out, secs);
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcConvert{Utc,Local}To{Local,Utc}Time(const SceRtcTick *in, SceRtcTick *out)`: the
+/// time zone is UTC, so a copy.
+pub fn convert_zone(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (input, out) = (cpu.r[0], cpu.r[1]);
+    if input == 0 || out == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let t = get_u64(cpu, mem, input);
+    put_u64(cpu, mem, out, t);
+    cpu.r[0] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_and_dates_round_trip() {
+        // 2026-12-02 01:02:03.000004 UTC
+        let t = UNIX_EPOCH_TICKS + 1_796_173_323_000_004;
+        let d = date_time(t);
+        let h = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+        assert_eq!(
+            (h(0), h(2), h(4), h(6), h(8), h(10)),
+            (2026, 12, 2, 1, 2, 3)
+        );
+        assert_eq!(tick(&d), t);
+        // 0001-01-01 is tick 0; a leap day survives the trip.
+        assert_eq!(tick(&date_time(0)), 0);
+        let leap = date_time(UNIX_EPOCH_TICKS + 951_782_400_000_000); // 2000-02-29
+        assert_eq!(
+            (
+                u16::from_le_bytes([leap[2], leap[3]]),
+                u16::from_le_bytes([leap[4], leap[5]])
+            ),
+            (2, 29)
+        );
+    }
+}

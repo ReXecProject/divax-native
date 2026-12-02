@@ -1,0 +1,14 @@
+[package]
+name = "divax-analyze"
+description = "Function discovery for recompiled PS Vita executables: recursive descent over ARM and Thumb-2 code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+divax-loader = { path = "../divax-loader" }
+
+[dev-dependencies]
+divax-container = { path = "../divax-container" }

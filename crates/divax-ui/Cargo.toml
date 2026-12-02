@@ -1,0 +1,18 @@
+[package]
+name = "divax-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Slint launcher for DivaX Native."
+
+[[bin]]
+name = "divax"
+path = "src/main.rs"
+
+[dependencies]
+divax-core.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

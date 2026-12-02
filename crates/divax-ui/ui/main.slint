@@ -1,0 +1,958 @@
+// DivaX Native — launcher shell.
+//
+// One window, six screens. All decisions live in Rust (`divax-core` and the pipeline); this file
+// only lays them out: library, component setup, the guided recompile window, settings, save
+// manager and the play screen reached after a successful build.
+
+import { Button, CheckBox, Slider } from "std-widgets.slint";
+
+global Palette {
+    out property <color> bg: #131218;
+    out property <color> panel: #1b1922;
+    out property <color> raised: #241f2f;
+    out property <color> stroke: #302c3c;
+    out property <color> text: #efeaf7;
+    out property <color> muted: #8d86a3;
+    out property <color> accent: #b47cff;
+    out property <color> ok: #4ee1a0;
+    out property <color> warn: #ffb454;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback activate();
+
+    height: 42px;
+    border-radius: 9px;
+    background: active ? Palette.raised : transparent;
+
+    Text {
+        x: 14px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: label;
+        color: active ? Palette.text : Palette.muted;
+        font-size: 14px;
+        font-weight: active ? 600 : 400;
+    }
+
+    TouchArea {
+        clicked => { root.activate(); }
+    }
+}
+
+component ToggleRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: false;
+    callback toggled();
+
+    height: 46px;
+    border-radius: 8px;
+    background: Palette.panel;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        Text {
+            text: root.label;
+            color: Palette.text;
+            font-size: 14px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        CheckBox {
+            checked: root.checked;
+            toggled => { root.toggled(); }
+        }
+    }
+}
+
+component ComponentRow inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <string> state: "bekliyor";
+    in property <bool> ready: false;
+
+    height: 54px;
+    border-radius: 10px;
+    background: Palette.panel;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+
+        Rectangle {
+            width: 22px;
+            height: 22px;
+            border-radius: 11px;
+            background: ready ? Palette.ok : Palette.stroke;
+
+            Text {
+                text: ready ? "✓" : "";
+                color: #131218;
+                font-size: 12px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+
+            Text {
+                text: name;
+                color: Palette.text;
+                font-size: 13px;
+                overflow: elide;
+            }
+
+            Text {
+                text: detail;
+                color: Palette.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            text: state;
+            color: Palette.muted;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "DivaX Native";
+    preferred-width: 1120px;
+    preferred-height: 720px;
+    min-width: 940px;
+    min-height: 640px;
+    background: Palette.bg;
+
+    // navigation and status
+    in-out property <int> current-screen: 0;
+    in-out property <string> status: "";
+    in-out property <string> display-label: "";
+    in-out property <string> log-line: "";
+
+    // library
+    in-out property <string> game-title: "Project DIVA X";
+    in-out property <string> game-id: "PCSB01007";
+    in-out property <string> package-status: "";
+
+    // recompilation
+    in-out property <[string]> stages: [];
+    in-out property <int> done-count: 0;
+    in-out property <int> active-index: 0;
+    in-out property <float> progress: 0.0;
+    in-out property <bool> running: false;
+    in-out property <bool> finished: false;
+    in-out property <int> countdown: 3;
+    in-out property <string> countdown-label: "";
+
+    // settings
+    in-out property <bool> resolution-auto: true;
+    in-out property <float> render-scale: 3.0;
+    in-out property <string> scale-label: "";
+    in-out property <string> resolution-label: "";
+    in-out property <int> fps: 60;
+    in-out property <bool> vsync: true;
+    in-out property <bool> shader-precompile: true;
+
+    callback nav(int);
+    callback toggle-auto-resolution();
+    callback set-scale(float);
+    callback set-fps(int);
+    callback toggle-vsync();
+    callback toggle-shader-precompile();
+    callback save-settings();
+    callback start-recompile();
+    callback cancel-recompile();
+    callback pick-package();
+    callback start-game();
+    callback install-components();
+    callback backup-save();
+    callback restore-save();
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // ── header ────────────────────────────────────────────────────────────
+        Rectangle {
+            height: 62px;
+            background: Palette.panel;
+            border-width: 1px;
+            border-color: Palette.stroke;
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+
+                Text {
+                    text: "◆";
+                    color: Palette.accent;
+                    font-size: 22px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "DivaX Native";
+                    color: Palette.text;
+                    font-size: 17px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 62px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: #2a2337;
+
+                    Text {
+                        text: "M0";
+                        color: Palette.accent;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    height: 24px;
+                    background: Palette.stroke;
+                }
+
+                Text {
+                    text: root.display-label;
+                    color: Palette.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.status;
+                    color: Palette.muted;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // ── body ──────────────────────────────────────────────────────────────
+        HorizontalLayout {
+            spacing: 0px;
+
+            Rectangle {
+                width: 212px;
+                background: Palette.panel;
+                border-width: 1px;
+                border-color: Palette.stroke;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 6px;
+
+                    NavItem {
+                        label: "Kitaplık";
+                        active: root.current-screen == 0;
+                        activate => { root.nav(0); }
+                    }
+                    NavItem {
+                        label: "Kurulum";
+                        active: root.current-screen == 1;
+                        activate => { root.nav(1); }
+                    }
+                    NavItem {
+                        label: "Yeniden Derleme";
+                        active: root.current-screen == 2;
+                        activate => { root.nav(2); }
+                    }
+                    NavItem {
+                        label: "Ayarlar";
+                        active: root.current-screen == 3;
+                        activate => { root.nav(3); }
+                    }
+                    NavItem {
+                        label: "Kayıtlar";
+                        active: root.current-screen == 4;
+                        activate => { root.nav(4); }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: transparent;
+                    }
+
+                    Text {
+                        text: "PCSB01007 · EU\nVita 960 × 544 · 60 fps";
+                        color: Palette.muted;
+                        font-size: 11px;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Palette.bg;
+
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 14px;
+
+                    // ── 0 · library ───────────────────────────────────────────
+                    if root.current-screen == 0 : VerticalLayout {
+                        spacing: 14px;
+
+                        Text {
+                            text: "Kitaplık";
+                            color: Palette.text;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "Kendi Project DIVA X paketinizden bu makinede yerel bir program oluşturun. Oyun dosyaları hiçbir yere yüklenmez.";
+                            color: Palette.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 148px;
+                            border-radius: 14px;
+                            background: Palette.panel;
+                            border-width: 1px;
+                            border-color: Palette.stroke;
+
+                            HorizontalLayout {
+                                padding: 18px;
+                                spacing: 18px;
+
+                                Rectangle {
+                                    width: 92px;
+                                    height: 112px;
+                                    border-radius: 10px;
+                                    background: #2c2340;
+
+                                    Text {
+                                        text: "DX";
+                                        color: Palette.accent;
+                                        font-size: 26px;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    horizontal-stretch: 1;
+
+                                    Text {
+                                        text: root.game-title;
+                                        color: Palette.text;
+                                        font-size: 17px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: root.game-id + " · EU";
+                                        color: Palette.muted;
+                                        font-size: 12px;
+                                    }
+
+                                    Text {
+                                        text: root.package-status;
+                                        color: Palette.muted;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+
+                                    Rectangle {
+                                        height: 4px;
+                                        background: transparent;
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 8px;
+
+                                        Button {
+                                            text: "Paketi Seç…";
+                                            clicked => { root.pick-package(); }
+                                        }
+
+                                        Button {
+                                            text: "Yeniden Derle";
+                                            clicked => { root.nav(2); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: root.resolution-label;
+                                        color: Palette.text;
+                                        font-size: 12px;
+                                        horizontal-alignment: right;
+                                    }
+
+                                    Text {
+                                        text: "Otomatik çözünürlük";
+                                        color: Palette.muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 12px;
+                            background: Palette.panel;
+                            border-width: 1px;
+                            border-color: Palette.stroke;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "M0 İSKELETİ";
+                                    color: Palette.muted;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                }
+
+                                Text {
+                                    text: "Arayüz, ayarlar ve çözünürlük mantığı hazır. Paket çözme M1'de, çeviri M3'te, Vulkan/KosmicKrisp yolu M5'te, save yöneticisi M9'da bağlanır.";
+                                    color: Palette.text;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    // ── 1 · setup ─────────────────────────────────────────────
+                    if root.current-screen == 1 : VerticalLayout {
+                        spacing: 14px;
+
+                        Text {
+                            text: "Kurulum";
+                            color: Palette.text;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "Yeniden derleme için gereken bileşenler. Her indirme SHA-256 ile doğrulanır ve yarıda kalırsa kaldığı yerden sürer.";
+                            color: Palette.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        ComponentRow {
+                            name: "Rust araç zinciri";
+                            detail: "Sabitlenmiş rustc + cargo · çevrilen kodu derler";
+                            state: "bekliyor";
+                        }
+
+                        ComponentRow {
+                            name: "Kosmickrisp ICD";
+                            detail: "Vulkan 1.4 → Metal 4 · macOS 26+, Apple Silicon";
+                            state: "bekliyor";
+                        }
+
+                        ComponentRow {
+                            name: "Vulkan loader";
+                            detail: "ICD manifestini yükler · macOS paketiyle birlikte";
+                            state: "bekliyor";
+                        }
+
+                        ComponentRow {
+                            name: "Gölgelendirici araçları";
+                            detail: "USSE → SPIR-V önbelleği · çevrimdışı derleme";
+                            state: "bekliyor";
+                        }
+
+                        Rectangle {
+                            height: 4px;
+                            background: transparent;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+
+                            Button {
+                                text: "Bileşenleri İndir";
+                                clicked => { root.install-components(); }
+                            }
+                        }
+
+                        Text {
+                            text: "İndirici M8'de bağlanacak; bileşenler " + "components/" + " altına kurulur.";
+                            color: Palette.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // ── 2 · recompile ─────────────────────────────────────────
+                    if root.current-screen == 2 : VerticalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: "Yeniden Derleme";
+                            color: Palette.text;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "Oyunun ARM/Thumb-2 kodu Rust'a çevrilir ve bu makinede derlenir. Aşamalar sırayla tamamlanır.";
+                            color: Palette.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            border-radius: 14px;
+                            background: Palette.panel;
+                            border-width: 1px;
+                            border-color: Palette.stroke;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 6px;
+
+                                for stage[i] in root.stages : Rectangle {
+                                    height: 32px;
+                                    border-radius: 8px;
+                                    background: (i == root.active-index && root.running) ? Palette.raised : transparent;
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 10px;
+
+                                        Rectangle {
+                                            width: 20px;
+                                            height: 20px;
+                                            border-radius: 10px;
+                                            background: (i < root.done-count)
+                                                ? Palette.ok
+                                                : ((i == root.active-index && root.running) ? Palette.accent : Palette.stroke);
+
+                                            Text {
+                                                text: (i < root.done-count) ? "✓" : "";
+                                                color: #131218;
+                                                font-size: 12px;
+                                                font-weight: 800;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: stage;
+                                            color: (i < root.done-count) ? Palette.text : Palette.muted;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+
+                                        Text {
+                                            text: (i < root.done-count)
+                                                ? "tamam"
+                                                : ((i == root.active-index && root.running) ? "çalışıyor" : "bekliyor");
+                                            color: Palette.muted;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Palette.stroke;
+
+                                    Rectangle {
+                                        height: parent.height;
+                                        border-radius: 4px;
+                                        background: Palette.accent;
+                                        width: parent.width * root.progress;
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 6px;
+                                    background: transparent;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+
+                                    Button {
+                                        text: "Başlat";
+                                        enabled: !root.running && !root.finished;
+                                        clicked => { root.start-recompile(); }
+                                    }
+
+                                    Button {
+                                        text: "İptal";
+                                        enabled: root.running;
+                                        clicked => { root.cancel-recompile(); }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.log-line;
+                                    color: Palette.muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        if root.finished : Rectangle {
+                            vertical-stretch: 1;
+                            border-radius: 14px;
+                            background: #16332a;
+                            border-width: 1px;
+                            border-color: Palette.ok;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "Tamamlandı";
+                                    color: Palette.ok;
+                                    font-size: 26px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: root.countdown-label;
+                                    color: Palette.muted;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // ── 3 · settings ──────────────────────────────────────────
+                    if root.current-screen == 3 : VerticalLayout {
+                        spacing: 10px;
+
+                        Text {
+                            text: "Ayarlar";
+                            color: Palette.text;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "GÖRÜNTÜ";
+                            color: Palette.muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
+
+                        ToggleRow {
+                            label: "Çözünürlüğü ekrandan otomatik seç";
+                            checked: root.resolution-auto;
+                            toggled => { root.toggle-auto-resolution(); }
+                        }
+
+                        Rectangle {
+                            height: 46px;
+                            border-radius: 8px;
+                            background: Palette.panel;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 12px;
+
+                                Text {
+                                    text: "Ölçek";
+                                    color: Palette.text;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                }
+
+                                Slider {
+                                    minimum: 1;
+                                    maximum: 6;
+                                    step: 1;
+                                    value: root.render-scale;
+                                    enabled: !root.resolution-auto;
+                                    horizontal-stretch: 1;
+                                    changed(value) => { root.set-scale(value); }
+                                }
+
+                                Text {
+                                    text: root.scale-label;
+                                    color: Palette.accent;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.resolution-label;
+                            color: Palette.muted;
+                            font-size: 12px;
+                        }
+
+                        Rectangle {
+                            height: 46px;
+                            border-radius: 8px;
+                            background: Palette.panel;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 10px;
+                                spacing: 12px;
+
+                                Text {
+                                    text: "Hedef kare hızı";
+                                    color: Palette.text;
+                                    font-size: 14px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                Button {
+                                    text: "30";
+                                    enabled: root.fps != 30;
+                                    clicked => { root.set-fps(30); }
+                                }
+
+                                Button {
+                                    text: "60";
+                                    enabled: root.fps != 60;
+                                    clicked => { root.set-fps(60); }
+                                }
+                            }
+                        }
+
+                        ToggleRow {
+                            label: "Dikey eşitleme (vsync)";
+                            checked: root.vsync;
+                            toggled => { root.toggle-vsync(); }
+                        }
+
+                        ToggleRow {
+                            label: "Gölgelendiricileri yeniden derlemede hazırla";
+                            checked: root.shader-precompile;
+                            toggled => { root.toggle-shader-precompile(); }
+                        }
+
+                        Rectangle {
+                            height: 6px;
+                            background: transparent;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+
+                            Button {
+                                text: "Kaydet";
+                                clicked => { root.save-settings(); }
+                            }
+                        }
+                    }
+
+                    // ── 4 · saves ─────────────────────────────────────────────
+                    if root.current-screen == 4 : VerticalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: "Kayıtlar";
+                            color: Palette.text;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "Her yedek, dosya listesi ve SHA-256 özetleriyle birlikte tek bir .dvxsave arşividir. Geri yükleme atomiktir: önce geçici klasöre açılır, doğrulanır, sonra yer değiştirir.";
+                            color: Palette.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 108px;
+                            border-radius: 12px;
+                            background: Palette.panel;
+                            border-width: 1px;
+                            border-color: Palette.stroke;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+
+                                Text {
+                                    text: "Henüz yedek yok";
+                                    color: Palette.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "Yedekler backups/PCSB01007/ altında tutulur.";
+                                    color: Palette.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+
+                            Button {
+                                text: "Yedek Al";
+                                clicked => { root.backup-save(); }
+                            }
+
+                            Button {
+                                text: "Geri Yükle";
+                                clicked => { root.restore-save(); }
+                            }
+                        }
+
+                        Text {
+                            text: "Save yöneticisi M9'da bağlanacak; otomatik yedek ve saklama politikası da o adımda gelir.";
+                            color: Palette.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // ── 5 · play ──────────────────────────────────────────────
+                    if root.current-screen == 5 : VerticalLayout {
+                        spacing: 14px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 460px;
+                            border-radius: 14px;
+                            background: Palette.panel;
+                            border-width: 1px;
+                            border-color: Palette.stroke;
+
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 10px;
+                                alignment: center;
+
+                                Text {
+                                    text: "Oynaya hazır";
+                                    color: Palette.ok;
+                                    font-size: 24px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: root.game-title + " · " + root.game-id;
+                                    color: Palette.muted;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: root.resolution-label;
+                                    color: Palette.text;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+
+                                Rectangle {
+                                    height: 6px;
+                                    background: transparent;
+                                }
+
+                                Button {
+                                    text: "Oyunu Başlat";
+                                    clicked => { root.start-game(); }
+                                }
+
+                                Text {
+                                    text: "Oyun motoru M6'da bağlanacak.";
+                                    color: Palette.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── footer ────────────────────────────────────────────────────────────
+        Rectangle {
+            height: 30px;
+            background: Palette.panel;
+            border-width: 1px;
+            border-color: Palette.stroke;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+
+                Text {
+                    text: "Vulkan 1.4 · KosmicKrisp (macOS) · 60 fps hedefi";
+                    color: Palette.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                Text {
+                    text: "GPL-2.0-or-later";
+                    color: Palette.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

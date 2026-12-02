@@ -1,0 +1,27 @@
+/target
+**/*.rs.bk
+
+# User data & game dumps: never committed
+components/
+library/
+backups/
+builds/
+logs/
+divax-dump/
+*.dvxsave
+*.pkg
+*.elf
+*.self
+*.bin
+*.gxp
+*.png
+*.mp4
+keys.toml
+work.bin
+
+# Generated guest crates
+/guest/
+
+.DS_Store
+.idea/
+.vscode/

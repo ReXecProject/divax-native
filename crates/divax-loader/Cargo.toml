@@ -1,0 +1,11 @@
+[package]
+name = "divax-loader"
+description = "ELF32/PRX loading for PS Vita executables: segments, SCE module info, NID imports and exports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
