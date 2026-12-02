@@ -91,6 +91,7 @@ static STAR_TAP: AtomicU32 = AtomicU32::new(0);
 static STAR_LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static STAR_FRAME_TAP: AtomicU32 = AtomicU32::new(0);
 static STAR_FLIP: AtomicU32 = AtomicU32::new(0);
+static STAR_BURST_UNTIL: AtomicU64 = AtomicU64::new(0);
 // Packed mouse front-touch state: bit 63 = active, bits 32..34 = finger count (1 or 2),
 // bits 16..32 = y (u16), bits 0..16 = x (u16).
 static MOUSE_TOUCH: AtomicU64 = AtomicU64::new(0);
@@ -169,6 +170,9 @@ pub fn set_star_input(double: bool, down: bool) {
         if (prev & bit) == 0 {
             STAR_TAP.fetch_or(bit, Ordering::Release);
             STAR_FLIP.fetch_add(1, Ordering::Relaxed);
+            // Guarantee a 4-frame sweep burst even on a 1-frame tap so touch/stick delta > 0.
+            let now_frame = FRAMES.load(Ordering::Relaxed);
+            STAR_BURST_UNTIL.store(now_frame.saturating_add(4), Ordering::Release);
         }
     } else {
         STAR_DOWN.fetch_and(!bit, Ordering::Release);
@@ -197,13 +201,20 @@ pub fn release_buttons() {
 }
 
 fn active_star_mask(frame: u64) -> u32 {
-    sample_buttons_with(
+    let sampled = sample_buttons_with(
         frame,
         STAR_DOWN.load(Ordering::Acquire),
         &STAR_TAP,
         &STAR_LAST_FRAME,
         &STAR_FRAME_TAP,
-    )
+    );
+    if sampled != 0 {
+        sampled
+    } else if frame < STAR_BURST_UNTIL.load(Ordering::Acquire) {
+        3
+    } else {
+        0
+    }
 }
 
 fn star_angle_pair(step: u32) -> (u8, u8) {
@@ -234,7 +245,7 @@ fn effective_sticks(frame: u64, star_mask: u32) -> [u8; 4] {
         // Drive both sticks across rotating 8-way angles so Space and Shift both hit Star and
         // multi-angle Double-Star (W) notes reliably.
         let flip = STAR_FLIP.load(Ordering::Relaxed);
-        let step = flip.wrapping_add((frame / 2) as u32);
+        let step = flip.wrapping_add(frame as u32);
         let (lx, ly) = star_angle_pair(step);
         let (rx, ry) = star_angle_pair(step.wrapping_add(4));
         if sticks[0] == 0x80 && sticks[1] == 0x80 {
@@ -333,7 +344,7 @@ pub fn touch_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
             }
         } else if star_mask != 0 {
             let flip = STAR_FLIP.load(Ordering::Relaxed);
-            let step = flip.wrapping_add((frame / 2) as u32);
+            let step = flip.wrapping_add(frame as u32);
             let (ax, ay) = star_angle_pair(step);
             let dx = (i16::from(ax) - 128) * 4;
             let dy = (i16::from(ay) - 128) * 3;
@@ -881,6 +892,7 @@ mod press_tests {
         set_star_input(false, false);
         STAR_TAP.store(0, Ordering::Release);
         STAR_FRAME_TAP.store(0, Ordering::Release);
+        STAR_BURST_UNTIL.store(0, Ordering::Release);
 
         set_mouse_touch(2, 960, 544);
         let mut mem = GuestMemory::new(0x4000).unwrap();
