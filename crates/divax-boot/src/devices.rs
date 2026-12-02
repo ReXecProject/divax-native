@@ -84,7 +84,16 @@ static PAD_DOWN: AtomicU32 = AtomicU32::new(0);
 static PENDING_TAP: AtomicU32 = AtomicU32::new(0);
 static LAST_SAMPLED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAME_TAP: AtomicU32 = AtomicU32::new(0);
-static STICKS: AtomicU32 = AtomicU32::new(0x8080_8080);
+static PAD_STICKS: AtomicU32 = AtomicU32::new(0x8080_8080);
+static KEY_STICKS: AtomicU32 = AtomicU32::new(0x8080_8080);
+static STAR_DOWN: AtomicU32 = AtomicU32::new(0); // bit 0: single star, bit 1: double star (W)
+static STAR_TAP: AtomicU32 = AtomicU32::new(0);
+static STAR_LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static STAR_FRAME_TAP: AtomicU32 = AtomicU32::new(0);
+static STAR_FLIP: AtomicU32 = AtomicU32::new(0);
+// Packed mouse front-touch state: bit 63 = active, bits 32..34 = finger count (1 or 2),
+// bits 16..32 = y (u16), bits 0..16 = x (u16).
+static MOUSE_TOUCH: AtomicU64 = AtomicU64::new(0);
 
 /// Sample the current held buttons plus any rising-edge sub-frame tap, keeping a tap alive for
 /// all peeks within one guest frame and dropping it immediately on the next frame.
@@ -140,16 +149,108 @@ pub fn set_gamepad_state(buttons: u32, sticks: [u8; 4]) {
     if rising != 0 {
         PENDING_TAP.fetch_or(rising, Ordering::Release);
     }
-    STICKS.store(u32::from_le_bytes(sticks), Ordering::Release);
+    PAD_STICKS.store(u32::from_le_bytes(sticks), Ordering::Release);
 }
 
-/// No host keyboard key is down any more (leaves connected gamepad state intact).
+/// Update keyboard-driven left stick `[lx, ly]` (`0x80` = centre).
+pub fn set_key_left_stick(lx: u8, ly: u8) {
+    let cur = KEY_STICKS.load(Ordering::Acquire).to_le_bytes();
+    KEY_STICKS.store(
+        u32::from_le_bytes([lx, ly, cur[2], cur[3]]),
+        Ordering::Release,
+    );
+}
+
+/// Press or release a Star (`double = false`) or Double Star / W (`double = true`) key/button.
+pub fn set_star_input(double: bool, down: bool) {
+    let bit = if double { 2 } else { 1 };
+    if down {
+        let prev = STAR_DOWN.fetch_or(bit, Ordering::AcqRel);
+        if (prev & bit) == 0 {
+            STAR_TAP.fetch_or(bit, Ordering::Release);
+            STAR_FLIP.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        STAR_DOWN.fetch_and(!bit, Ordering::Release);
+    }
+}
+
+/// Set live mouse/pointer front-touch state (`x` in `0..=1919`, `y` in `0..=1087`, `fingers` = `0`, `1`, or `2`).
+pub fn set_mouse_touch(fingers: u8, x: u16, y: u16) {
+    if fingers == 0 {
+        MOUSE_TOUCH.store(0, Ordering::Release);
+    } else {
+        let packed = (1u64 << 63)
+            | (u64::from(fingers.min(2)) << 32)
+            | (u64::from(y.min(1087)) << 16)
+            | u64::from(x.min(1919));
+        MOUSE_TOUCH.store(packed, Ordering::Release);
+    }
+}
+
+/// No host keyboard key or mouse touch is down any more (leaves connected gamepad state intact).
 pub fn release_buttons() {
     KEY_DOWN.store(0, Ordering::Release);
+    KEY_STICKS.store(0x8080_8080, Ordering::Release);
+    STAR_DOWN.store(0, Ordering::Release);
+    MOUSE_TOUCH.store(0, Ordering::Release);
+}
+
+fn active_star_mask(frame: u64) -> u32 {
+    sample_buttons_with(
+        frame,
+        STAR_DOWN.load(Ordering::Acquire),
+        &STAR_TAP,
+        &STAR_LAST_FRAME,
+        &STAR_FRAME_TAP,
+    )
+}
+
+fn star_angle_pair(step: u32) -> (u8, u8) {
+    // 8 compass directions so consecutive presses / holds hit any incoming Star or W angle.
+    const ANGLES: [(u8, u8); 8] = [
+        (0xFF, 0x80),
+        (0xFF, 0xFF),
+        (0x80, 0xFF),
+        (0x00, 0xFF),
+        (0x00, 0x80),
+        (0x00, 0x00),
+        (0x80, 0x00),
+        (0xFF, 0x00),
+    ];
+    ANGLES[(step as usize) & 7]
+}
+
+fn effective_sticks(frame: u64, star_mask: u32) -> [u8; 4] {
+    let pad = PAD_STICKS.load(Ordering::Acquire).to_le_bytes();
+    let key = KEY_STICKS.load(Ordering::Acquire).to_le_bytes();
+    let mut sticks = [
+        if key[0] != 0x80 { key[0] } else { pad[0] },
+        if key[1] != 0x80 { key[1] } else { pad[1] },
+        if key[2] != 0x80 { key[2] } else { pad[2] },
+        if key[3] != 0x80 { key[3] } else { pad[3] },
+    ];
+    if star_mask != 0 {
+        // Drive both sticks across rotating 8-way angles so Space and Shift both hit Star and
+        // multi-angle Double-Star (W) notes reliably.
+        let flip = STAR_FLIP.load(Ordering::Relaxed);
+        let step = flip.wrapping_add((frame / 2) as u32);
+        let (lx, ly) = star_angle_pair(step);
+        let (rx, ry) = star_angle_pair(step.wrapping_add(4));
+        if sticks[0] == 0x80 && sticks[1] == 0x80 {
+            sticks[0] = lx;
+            sticks[1] = ly;
+        }
+        if sticks[2] == 0x80 && sticks[3] == 0x80 {
+            sticks[2] = rx;
+            sticks[3] = ry;
+        }
+    }
+    sticks
 }
 
 /// `int sceCtrlPeekBufferPositive(int port, SceCtrlData *data, int count)`: `count` 32-byte
-/// samples with live sticks (`STICKS`) and the buttons held now on host/gamepad or `DIVAX_PRESS`.
+/// samples with live sticks and the buttons held now on host/gamepad or `DIVAX_PRESS`.
 pub fn ctrl_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
     let (data, count) = (cpu.r[1], cpu.r[2].min(64));
     if data == 0 {
@@ -157,8 +258,10 @@ pub fn ctrl_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
         return;
     }
     let now = micros();
+    let frame = FRAMES.load(Ordering::Relaxed);
     let buttons = scripted_buttons() | current_buttons();
-    let sticks = STICKS.load(Ordering::Acquire).to_le_bytes();
+    let star_mask = active_star_mask(frame);
+    let sticks = effective_sticks(frame, star_mask);
     for i in 0..count {
         let mut sample = [0u8; 32];
         sample[..8].copy_from_slice(&now.to_le_bytes());
@@ -193,17 +296,57 @@ pub fn touch_get_panel_info(cpu: &mut Cpu, mem: &mut GuestMemory) {
     cpu.r[0] = 0;
 }
 
-/// `int sceTouch{Read,Peek}(SceUInt32 port, SceTouchData *data, SceUInt32 count)`: no reports.
+fn write_touch_report(sample: &mut [u8; 0x90], idx: usize, id: u8, x: i16, y: i16) {
+    let at = 16 + idx * 16;
+    sample[at] = id;
+    sample[at + 1] = 64;
+    sample[at + 2..at + 4].copy_from_slice(&x.to_le_bytes());
+    sample[at + 4..at + 6].copy_from_slice(&y.to_le_bytes());
+}
+
+/// `int sceTouch{Read,Peek}(SceUInt32 port, SceTouchData *data, SceUInt32 count)`: front panel
+/// (`port == 0`) reports live mouse pointer touches or Star/W swipe gestures.
 pub fn touch_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (data, count) = (cpu.r[1], cpu.r[2].min(64));
-    if data == 0 {
+    let (port, data, count) = (cpu.r[0], cpu.r[1], cpu.r[2].min(64));
+    if data == 0 || port > 1 {
         cpu.r[0] = 0x8070_0001;
         return;
     }
     let now = micros();
+    let frame = FRAMES.load(Ordering::Relaxed);
+    let mut sample = [0u8; 0x90];
+    sample[..8].copy_from_slice(&now.to_le_bytes());
+    if port == 0 {
+        let mouse = MOUSE_TOUCH.load(Ordering::Acquire);
+        let star_mask = active_star_mask(frame);
+        if (mouse >> 63) != 0 {
+            let fingers = ((mouse >> 32) & 0x3) as usize;
+            let x = (mouse & 0xFFFF) as i16;
+            let y = ((mouse >> 16) & 0xFFFF) as i16;
+            if fingers >= 2 {
+                sample[12..16].copy_from_slice(&2u32.to_le_bytes());
+                write_touch_report(&mut sample, 0, 0, (x - 160).clamp(0, 1919), y);
+                write_touch_report(&mut sample, 1, 1, (x + 160).clamp(0, 1919), y);
+            } else {
+                sample[12..16].copy_from_slice(&1u32.to_le_bytes());
+                write_touch_report(&mut sample, 0, 0, x, y);
+            }
+        } else if star_mask != 0 {
+            let flip = STAR_FLIP.load(Ordering::Relaxed);
+            let step = flip.wrapping_add((frame / 2) as u32);
+            let (ax, ay) = star_angle_pair(step);
+            let dx = (i16::from(ax) - 128) * 4;
+            let dy = (i16::from(ay) - 128) * 3;
+            let x1 = (960 + dx).clamp(0, 1919);
+            let y1 = (544 + dy).clamp(0, 1087);
+            let x2 = (960 - dx).clamp(0, 1919);
+            let y2 = (544 - dy).clamp(0, 1087);
+            sample[12..16].copy_from_slice(&2u32.to_le_bytes());
+            write_touch_report(&mut sample, 0, 0, x1, y1);
+            write_touch_report(&mut sample, 1, 1, x2, y2);
+        }
+    }
     for i in 0..count {
-        let mut sample = [0u8; 0x90];
-        sample[..8].copy_from_slice(&now.to_le_bytes());
         write(cpu, mem, data + 0x90 * i, &sample);
     }
     cpu.r[0] = count;
@@ -716,7 +859,7 @@ mod press_tests {
         assert_eq!(KEY_DOWN.load(Ordering::Acquire), 0);
         assert_eq!(PAD_DOWN.load(Ordering::Acquire), square);
         assert_eq!(
-            STICKS.load(Ordering::Acquire).to_le_bytes(),
+            PAD_STICKS.load(Ordering::Acquire).to_le_bytes(),
             [0x10, 0x20, 0xe0, 0xf0]
         );
         // Also verify `press_button` + `ctrl_peek` pack buttons and sticks cleanly.
@@ -724,6 +867,31 @@ mod press_tests {
         set_gamepad_state(0, [0x80; 4]);
         PENDING_TAP.store(0, Ordering::Release);
         FRAME_TAP.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn star_and_double_star_drive_sticks_and_touch_reports() {
+        set_star_input(false, true);
+        let mask = active_star_mask(10);
+        assert_eq!(mask & 1, 1);
+        let sticks = effective_sticks(10, mask);
+        // Both sticks move on Space so both Star and multi-angle Double-Star (W) notes hit.
+        assert!((sticks[0], sticks[1]) != (0x80, 0x80));
+        assert!((sticks[2], sticks[3]) != (0x80, 0x80));
+        set_star_input(false, false);
+        STAR_TAP.store(0, Ordering::Release);
+        STAR_FRAME_TAP.store(0, Ordering::Release);
+
+        set_mouse_touch(2, 960, 544);
+        let mut mem = GuestMemory::new(0x4000).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.r[0] = 0;
+        cpu.r[1] = 0x1000;
+        cpu.r[2] = 1;
+        touch_peek(&mut cpu, &mut mem);
+        assert_eq!(cpu.r[0], 1);
+        assert_eq!(mem.read_u32(0x1000 + 12).unwrap(), 2);
+        set_mouse_touch(0, 0, 0);
     }
 
     #[test]

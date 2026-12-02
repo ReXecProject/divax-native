@@ -18,7 +18,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -171,9 +171,66 @@ struct App {
     log_fps: bool,
     pace: f32,
     exit: u8,
+    cursor_pos: (f64, f64),
+    mouse_left: bool,
+    mouse_right: bool,
+    key_stick_dirs: u8,
+}
+
+fn pointer_to_vita(pos: (f64, f64), win: (u32, u32)) -> (u16, u16) {
+    let (x0, y0, fw, fh) = fit(960, 544, win);
+    if fw == 0 || fh == 0 {
+        return (960, 544);
+    }
+    let nx = ((pos.0 - f64::from(x0)) / f64::from(fw)).clamp(0.0, 1.0);
+    let ny = ((pos.1 - f64::from(y0)) / f64::from(fh)).clamp(0.0, 1.0);
+    ((nx * 1919.0).round() as u16, (ny * 1087.0).round() as u16)
 }
 
 impl App {
+    fn sync_mouse_touch(&self) {
+        let fingers = if self.mouse_right {
+            2
+        } else if self.mouse_left {
+            1
+        } else {
+            0
+        };
+        if fingers == 0 {
+            devices::set_mouse_touch(0, 0, 0);
+            return;
+        }
+        let win = self
+            .screen
+            .as_ref()
+            .map(|(w, _)| {
+                let s = w.inner_size();
+                (s.width, s.height)
+            })
+            .unwrap_or((960, 544));
+        let (x, y) = pointer_to_vita(self.cursor_pos, win);
+        devices::set_mouse_touch(fingers, x, y);
+    }
+
+    fn update_key_stick(&mut self, bit: u8, down: bool) {
+        if down {
+            self.key_stick_dirs |= bit;
+        } else {
+            self.key_stick_dirs &= !bit;
+        }
+        let lx = match (self.key_stick_dirs & 4 != 0, self.key_stick_dirs & 8 != 0) {
+            (true, false) => 0x00,
+            (false, true) => 0xFF,
+            _ => 0x80,
+        };
+        let ly = match (self.key_stick_dirs & 1 != 0, self.key_stick_dirs & 2 != 0) {
+            (true, false) => 0x00,
+            (false, true) => 0xFF,
+            _ => 0x80,
+        };
+        devices::set_key_left_stick(lx, ly);
+    }
+
     fn redraw(&mut self) -> Result<(), softbuffer::SoftBufferError> {
         let (Some((window, Screen::Software(screen))), Some(picture)) =
             (&mut self.screen, &self.picture)
@@ -289,10 +346,46 @@ impl ApplicationHandler<Event> for App {
                 None => {}
             },
             // A key released while another window has the keyboard is never reported.
-            WindowEvent::Focused(false) => devices::release_buttons(),
+            WindowEvent::Focused(false) => {
+                self.mouse_left = false;
+                self.mouse_right = false;
+                self.key_stick_dirs = 0;
+                devices::release_buttons();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x, position.y);
+                if self.mouse_left || self.mouse_right {
+                    self.sync_mouse_touch();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => {
+                        self.mouse_left = down;
+                        self.sync_mouse_touch();
+                    }
+                    MouseButton::Right => {
+                        self.mouse_right = down;
+                        self.sync_mouse_touch();
+                    }
+                    _ => {}
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
-                    devices::press_button(button(key), event.state == ElementState::Pressed);
+                    let down = event.state == ElementState::Pressed;
+                    match key {
+                        KeyCode::Space => devices::set_star_input(false, down),
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                            devices::set_star_input(true, down);
+                        }
+                        KeyCode::KeyI => self.update_key_stick(1, down),
+                        KeyCode::KeyK => self.update_key_stick(2, down),
+                        KeyCode::KeyJ => self.update_key_stick(4, down),
+                        KeyCode::KeyL => self.update_key_stick(8, down),
+                        _ => devices::press_button(button(key), down),
+                    }
                 }
             }
             _ => {}
@@ -542,6 +635,10 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
         log_fps,
         pace: 0.05,
         exit: 0,
+        cursor_pos: (0.0, 0.0),
+        mouse_left: false,
+        mouse_right: false,
+        key_stick_dirs: 0,
     };
     if let Err(e) = events.run_app(&mut app) {
         fail(&e);

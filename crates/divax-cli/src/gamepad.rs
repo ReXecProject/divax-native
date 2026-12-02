@@ -51,6 +51,9 @@ pub struct RawGamepad {
     pub right_trigger: f32,
     pub menu: bool,
     pub options: bool,
+    pub left_stick_btn: bool,
+    pub right_stick_btn: bool,
+    pub touchpad_btn: bool,
     pub lx: f32,
     pub ly: f32,
     pub rx: f32,
@@ -138,7 +141,14 @@ pub fn remap(raw: &RawGamepad, kind: ControllerKind, deadzone: f32) -> (u32, [u8
     let (lx, ly) = apply_radial_deadzone(raw.lx, raw.ly, deadzone);
     let (rx, ry) = apply_radial_deadzone(raw.rx, raw.ry, deadzone);
     // GameController Y+ is up, while Vita SceCtrlData Y=0 is up and Y=255 is down.
-    let sticks = [axis_byte(lx), axis_byte(-ly), axis_byte(rx), axis_byte(-ry)];
+    let mut sticks = [axis_byte(lx), axis_byte(-ly), axis_byte(rx), axis_byte(-ry)];
+    // L3 / R3 clicks also trigger Star / Double-Star (W) stick flicks when sticks are centred.
+    if raw.left_stick_btn && sticks[0] == 0x80 && sticks[1] == 0x80 {
+        sticks[0] = 0xFF;
+    }
+    if raw.right_stick_btn && sticks[2] == 0x80 && sticks[3] == 0x80 {
+        sticks[2] = 0xFF;
+    }
     (mask, sticks)
 }
 
@@ -211,7 +221,7 @@ mod macos {
         ctrl: *mut AnyObject,
         layout: GamepadLayout,
         deadzone: f32,
-    ) -> Option<(u32, [u8; 4], String, ControllerKind)> {
+    ) -> Option<(u32, [u8; 4], bool, String, ControllerKind)> {
         let gp: *mut AnyObject = unsafe { msg_send![ctrl, extendedGamepad] };
         if gp.is_null() {
             return None;
@@ -278,6 +288,9 @@ mod macos {
                 right_trigger: value(msg_send![gp, rightTrigger]),
                 menu: pressed(msg_send![gp, buttonMenu]),
                 options: pressed(obj(gp, sel!(buttonOptions))),
+                left_stick_btn: pressed(obj(gp, sel!(leftThumbstickButton))),
+                right_stick_btn: pressed(obj(gp, sel!(rightThumbstickButton))),
+                touchpad_btn: pressed(obj(gp, sel!(touchpadButton))),
                 lx: value(lx_axis),
                 ly: value(ly_axis),
                 rx: value(rx_axis),
@@ -286,7 +299,7 @@ mod macos {
         };
         let (buttons, sticks) = remap(&raw, kind, deadzone);
         let name = vendor.unwrap_or_else(|| "Kontrolcü".to_string());
-        Some((buttons, sticks, name, kind))
+        Some((buttons, sticks, raw.touchpad_btn, name, kind))
     }
 
     fn stick_magnitude(sticks: [u8; 4]) -> u32 {
@@ -312,6 +325,7 @@ mod macos {
                     }
                 }
                 let mut had_controller = false;
+                let mut prev_touchpad = false;
                 let mut last_announced = String::new();
                 loop {
                     let active = autoreleasepool(|_| unsafe {
@@ -322,6 +336,7 @@ mod macos {
                         let count: usize = msg_send![list, count];
                         let mut buttons = 0u32;
                         let mut sticks = [0x80u8; 4];
+                        let mut touchpad = false;
                         let mut best_mag = 0u32;
                         let mut any_extended = false;
                         let mut label = String::new();
@@ -331,11 +346,12 @@ mod macos {
                             if ctrl.is_null() {
                                 continue;
                             }
-                            if let Some((b, s, name, kind)) =
+                            if let Some((b, s, tp, name, kind)) =
                                 read_controller(ctrl, layout, deadzone)
                             {
                                 any_extended = true;
                                 buttons |= b;
+                                touchpad |= tp;
                                 let mag = stick_magnitude(s);
                                 if mag > best_mag {
                                     best_mag = mag;
@@ -349,12 +365,20 @@ mod macos {
 
                         if any_extended {
                             devices::set_gamepad_state(buttons, sticks);
+                            if touchpad != prev_touchpad {
+                                devices::set_star_input(true, touchpad);
+                                prev_touchpad = touchpad;
+                            }
                             if !label.is_empty() && label != last_announced {
                                 eprintln!("[gamepad] bağlandı: {label}");
                                 last_announced = label;
                             }
                         } else if had_controller {
                             devices::set_gamepad_state(0, [0x80; 4]);
+                            if prev_touchpad {
+                                devices::set_star_input(false, false);
+                                prev_touchpad = false;
+                            }
                             last_announced.clear();
                             eprintln!("[gamepad] bağlantı kesildi");
                         }
