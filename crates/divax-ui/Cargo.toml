@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 divax-core.workspace = true
 divax-container.workspace = true
-slint.workspace = true
+slint = { workspace = true, features = ["unstable-winit-030"] }
 
 [build-dependencies]
 slint-build.workspace = true

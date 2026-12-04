@@ -358,6 +358,7 @@ component Bar inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "DivaX Native";
+    icon: @image-url("logo.png");
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 920px;
@@ -456,19 +457,11 @@ export component MainWindow inherits Window {
                     padding-left: 8px;
                     padding-bottom: 22px;
                     spacing: 10px;
-                    Rectangle {
-                        width: 30px;
-                        height: 30px;
-                        border-radius: 8px;
-                        background: @linear-gradient(135deg, #39c5bb 0%, #2b8f9e 100%);
-                        Text {
-                            text: "D";
-                            color: Theme.accent-ink;
-                            font-size: 16px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                    Image {
+                        width: 32px;
+                        height: 32px;
+                        source: @image-url("logo.png");
+                        image-fit: contain;
                     }
                     VerticalLayout {
                         alignment: center;

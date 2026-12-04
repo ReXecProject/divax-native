@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="140" alt="DivaX Native logo">
+</p>
+
 <h1 align="center">DivaX Native</h1>
 
 <p align="center">

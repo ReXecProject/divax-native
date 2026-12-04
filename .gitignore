@@ -25,3 +25,7 @@ work.bin
 .DS_Store
 .idea/
 .vscode/
+
+# Artwork that belongs to the project
+!assets/*.png
+!crates/divax-ui/ui/*.png

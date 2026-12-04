@@ -46,6 +46,15 @@ fn main() -> Result<(), slint::PlatformError> {
             game::set_utc_offset(sign * (h * 3600 + m * 60));
         }
     }
+    // An opaque window in the dark appearance. Slint opens its windows transparent, and the
+    // macOS title bar, which Slint does not draw, then showed the desktop through it.
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_window_attributes_hook(|attributes| {
+            use slint::winit_030::winit::window::Theme;
+            attributes.with_transparent(false).with_theme(Some(Theme::Dark))
+        })
+        .select()?;
     let paths = Paths::resolve();
     let _ = paths.ensure();
     let settings = Settings::load(&paths.config).unwrap_or_default();
