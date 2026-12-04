@@ -58,12 +58,17 @@ impl WindowLayer {
     }
 }
 
-/// Ask macOS not to slow the process down while its window is in the background: the game keeps
-/// its own time with timers, which App Nap would stretch. For the life of the process.
+/// Ask macOS not to slow the process down while its window is in the background (the game keeps
+/// its own time with timers, which App Nap would stretch), and not to put the display to sleep
+/// while it runs. For the life of the process.
 pub fn stay_awake() {
     use objc2_foundation::{NSActivityOptions, NSProcessInfo, ns_string};
     let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-        NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical,
+        // The display too: playing with a gamepad is not user activity to macOS, and the
+        // screen would dim and sleep during a song.
+        NSActivityOptions::UserInitiated
+            | NSActivityOptions::LatencyCritical
+            | NSActivityOptions::IdleDisplaySleepDisabled,
         ns_string!("oyun çalışıyor"),
     );
     std::mem::forget(activity);

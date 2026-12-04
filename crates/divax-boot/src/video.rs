@@ -2,13 +2,12 @@
 //! created and sized exactly as there, and every access unit given to `sceAvcdecDecode` is decoded
 //! via VideoToolbox on macOS (falling back to black frames elsewhere) at the stream's size.
 
-use crate::hle::{read_u32, write, write_u32};
-use divax_rt::{Cpu, GuestMemory};
+use divax_rt::GuestMemory;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-fn trace_video() -> bool {
+pub(crate) fn trace_video() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_VIDEO").is_some_and(|v| v != "0"))
 }
@@ -54,8 +53,24 @@ struct Decoder {
     pts: (u32, u32),
     running: bool,
     last_frame: Option<DecodedFrame>,
+    /// Pictures held back to come out in display order.
+    order: crate::avc_order::DisplayOrder<DecodedFrame>,
     #[cfg(target_os = "macos")]
     vt: vt::VtDecoder,
+}
+
+/// When (ns since boot) the game last decoded a picture; `0` = never.
+static LAST_DECODE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a movie is playing now.
+pub fn playing() -> bool {
+    movie_playing(crate::devices::boot_time().elapsed().as_nanos() as u64)
+}
+
+/// Whether a movie is playing: a picture was decoded in the last quarter second.
+pub(crate) fn movie_playing(now_ns: u64) -> bool {
+    let last = LAST_DECODE_NS.load(Ordering::Relaxed);
+    last != 0 && now_ns.saturating_sub(last) < 250_000_000
 }
 
 fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
@@ -322,6 +337,8 @@ mod vt {
         session: *const c_void,
         sink: *mut OutputSink,
         logged_err: bool,
+        /// Decode-order counter, the timestamp of access units the game gives none (pts = -1).
+        counter: i64,
     }
 
     // SAFETY: Protected behind the `decoders()` mutex and only called while locked.
@@ -336,6 +353,7 @@ mod vt {
                 session: null(),
                 sink: Box::into_raw(Box::new(OutputSink::default())),
                 logged_err: false,
+                counter: 0,
             }
         }
 
@@ -493,7 +511,14 @@ mod vt {
                 return self.pop_frame();
             }
 
-            let pts_val = ((i64::from(pts.0) << 32) | i64::from(pts.1)) as i64;
+            // The game passes no timestamps; the decoder still needs distinct ones to put B-frames
+            // back in display order.
+            let pts_val = if pts == (u32::MAX, u32::MAX) {
+                self.counter
+            } else {
+                (i64::from(pts.0) << 32) | i64::from(pts.1)
+            };
+            self.counter += 1;
             let timing = CMSampleTimingInfo {
                 duration: K_CMTIME_INVALID,
                 presentation_time_stamp: CMTime {
@@ -529,6 +554,7 @@ mod vt {
             }
             let mut info_flags = 0u32;
             let st = unsafe {
+                // Synchronous, one picture per call, in decode order; `avc_order` sorts them.
                 VTDecompressionSessionDecodeFrame(self.session, sb, 0, null_mut(), &mut info_flags)
             };
             unsafe { CFRelease(sb) };
@@ -572,57 +598,57 @@ fn picture_bytes(width: u32, height: u32) -> u32 {
     width * height * 3 / 2
 }
 
+fn rd(mem: &GuestMemory, addr: u32) -> u32 {
+    mem.read_u32(addr).unwrap_or(0)
+}
+
+fn wr(mem: &mut GuestMemory, addr: u32, value: u32) {
+    let _ = mem.write_u32(addr, value);
+}
+
+fn wbytes(mem: &mut GuestMemory, addr: u32, bytes: &[u8]) {
+    let _ = mem.write_bytes(addr, bytes);
+}
+
 /// `SceAvcdecQueryDecoderInfo` (horizontal, vertical, reference frames) within the hardware's
 /// limits: up to 1920×1088 and 1280×720 pixels, 16 reference frames.
-fn query(cpu: &mut Cpu, mem: &GuestMemory, info: u32) -> Option<(u32, u32, u32)> {
-    let w = read_u32(cpu, mem, info);
-    let h = read_u32(cpu, mem, info + 4);
-    let refs = read_u32(cpu, mem, info + 8);
+fn query(mem: &GuestMemory, info: u32) -> Option<(u32, u32, u32)> {
+    let w = rd(mem, info);
+    let h = rd(mem, info + 4);
+    let refs = rd(mem, info + 8);
     (w <= 1920 && h <= 1088 && w * h <= 1280 * 720 && refs <= 16).then_some((w, h, refs))
 }
 
-/// `int sceAvcdecQueryDecoderMemSize(type, const SceAvcdecQueryDecoderInfo *, SceAvcdecDecoderInfo *)`:
-/// one picture per reference frame, rounded up to 256 KiB.
-pub fn query_decoder_mem_size(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (kind, info, out) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+pub(crate) fn avc_query_mem_size(mem: &mut GuestMemory, kind: u32, info: u32, out: u32) -> u32 {
     if kind != SCE_VIDEODEC_TYPE_HW_AVCDEC {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_PARAM;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_PARAM;
     }
     if info == 0 || out == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
-    let Some((w, h, refs)) = query(cpu, mem, info) else {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_PARAM;
-        return;
+    let Some((w, h, refs)) = query(mem, info) else {
+        return SCE_AVCDEC_ERROR_INVALID_PARAM;
     };
     let size = (picture_bytes(w, h) * refs.max(1)).next_multiple_of(0x4_0000);
-    write_u32(cpu, mem, out, size);
-    cpu.r[0] = 0;
+    wr(mem, out, size);
     if trace_video() {
         eprintln!(
             "[video] query_decoder_mem_size kind=0x{kind:x} {w}x{h} refs={refs} out=0x{out:08x} size=0x{size:x}"
         );
     }
+    0
 }
 
-/// `int sceAvcdecCreateDecoder(type, SceAvcdecCtrl *ctrl, const SceAvcdecQueryDecoderInfo *)`:
-/// the handle goes to `ctrl->handle`.
-pub fn create_decoder(cpu: &mut Cpu, mem: &mut GuestMemory) {
+pub(crate) fn avc_create(mem: &mut GuestMemory, kind: u32, ctrl: u32, info: u32) -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x0080_0001);
-    let (kind, ctrl, info) = (cpu.r[0], cpu.r[1], cpu.r[2]);
     if kind != SCE_VIDEODEC_TYPE_HW_AVCDEC {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_PARAM;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_PARAM;
     }
     if ctrl == 0 || info == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
-    let Some((width, height, _)) = query(cpu, mem, info) else {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_PARAM;
-        return;
+    let Some((width, height, _)) = query(mem, info) else {
+        return SCE_AVCDEC_ERROR_INVALID_PARAM;
     };
     let handle = NEXT.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
     decoders().insert(
@@ -633,21 +659,21 @@ pub fn create_decoder(cpu: &mut Cpu, mem: &mut GuestMemory) {
             pts: (0, 0),
             running: false,
             last_frame: None,
+            order: Default::default(),
             #[cfg(target_os = "macos")]
             vt: vt::VtDecoder::new(),
         },
     );
-    write_u32(cpu, mem, ctrl, handle);
-    cpu.r[0] = 0;
+    wr(mem, ctrl, handle);
     if trace_video() {
         eprintln!(
             "[video] create_decoder kind=0x{kind:x} ctrl=0x{ctrl:08x} {width}x{height} handle=0x{handle:x}"
         );
     }
+    0
 }
 
 fn write_decoded_or_black(
-    cpu: &mut Cpu,
     mem: &mut GuestMemory,
     array: u32,
     width: u32,
@@ -655,15 +681,15 @@ fn write_decoded_or_black(
     frame: Option<&DecodedFrame>,
     pts: (u32, u32),
 ) {
-    let list = read_u32(cpu, mem, array + 8);
-    let picture = read_u32(cpu, mem, list);
+    let list = rd(mem, array + 8);
+    let picture = rd(mem, list);
     if picture == 0 {
         return;
     }
-    let pixel = read_u32(cpu, mem, picture + PIC_PIXEL_TYPE);
-    let pitch = read_u32(cpu, mem, picture + PIC_PITCH).max(width);
-    let rows = read_u32(cpu, mem, picture + PIC_FRAME_HEIGHT).max(height);
-    let plane = read_u32(cpu, mem, picture + PIC_PLANES);
+    let pixel = rd(mem, picture + PIC_PIXEL_TYPE);
+    let pitch = rd(mem, picture + PIC_PITCH).max(width);
+    let rows = rd(mem, picture + PIC_FRAME_HEIGHT).max(height);
+    let plane = rd(mem, picture + PIC_PLANES);
     let out_w = frame.map_or(width, |f| f.width);
     let out_h = frame.map_or(height, |f| f.height);
 
@@ -735,29 +761,34 @@ fn write_decoded_or_black(
             }
             b
         };
-        write(cpu, mem, plane, &bytes);
+        wbytes(mem, plane, &bytes);
     }
-    write_u32(cpu, mem, picture + PIC_HORIZONTAL, out_w);
-    write_u32(cpu, mem, picture + PIC_VERTICAL, out_h);
-    let out_pts = frame.map_or(pts, |f| f.pts);
-    write_u32(cpu, mem, picture + PIC_PTS, out_pts.0);
-    write_u32(cpu, mem, picture + PIC_PTS + 4, out_pts.1);
-    let count = read_u32(cpu, mem, array);
-    write_u32(cpu, mem, array, count + 1);
+    wr(mem, picture + PIC_HORIZONTAL, out_w);
+    wr(mem, picture + PIC_VERTICAL, out_h);
+    // Frames carry the decoder's own counter when the game gave no timestamp; give back its -1.
+    let out_pts = if pts == (u32::MAX, u32::MAX) {
+        pts
+    } else {
+        frame.map_or(pts, |f| f.pts)
+    };
+    wr(mem, picture + PIC_PTS, out_pts.0);
+    wr(mem, picture + PIC_PTS + 4, out_pts.1);
+    let count = rd(mem, array);
+    wr(mem, array, count + 1);
 }
 
-/// `int sceAvcdecDecode(SceAvcdecCtrl *, const SceAvcdecAu *au, SceAvcdecArrayPicture *)`: the
-/// access unit is pts, dts, es buffer.
-pub fn decode(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (ctrl, au, array) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) -> u32 {
     if ctrl == 0 || au == 0 || array == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
-    let handle = read_u32(cpu, mem, ctrl);
-    let pts = (read_u32(cpu, mem, au), read_u32(cpu, mem, au + 4));
-    let es_ptr = read_u32(cpu, mem, au + AU_ES_BUF);
-    let es_size = read_u32(cpu, mem, au + AU_ES_SIZE).min(8 << 20);
+    let handle = rd(mem, ctrl);
+    LAST_DECODE_NS.store(
+        (crate::devices::boot_time().elapsed().as_nanos() as u64).max(1),
+        Ordering::Relaxed,
+    );
+    let pts = (rd(mem, au), rd(mem, au + 4));
+    let es_ptr = rd(mem, au + AU_ES_BUF);
+    let es_size = rd(mem, au + AU_ES_SIZE).min(8 << 20);
     let es = if es_ptr != 0 && es_size > 0 {
         mem.slice(es_ptr, es_size)
             .map(<[u8]>::to_vec)
@@ -769,45 +800,53 @@ pub fn decode(cpu: &mut Cpu, mem: &mut GuestMemory) {
     let (w, h, frame, prev) = {
         let mut map = decoders();
         let Some(d) = map.get_mut(&handle) else {
-            cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_PARAM;
-            return;
+            return SCE_AVCDEC_ERROR_INVALID_PARAM;
         };
+        let key = d.order.key(&parse_annex_b(&es));
         #[cfg(target_os = "macos")]
         let decoded = d.vt.decode(&es, pts);
         #[cfg(not(target_os = "macos"))]
-        let decoded: Option<DecodedFrame> = {
-            let _ = es;
-            None
+        let decoded: Option<DecodedFrame> = None;
+        // Decode order in, display order out.
+        let decoded = match (decoded, key) {
+            (Some(f), Some(k)) => d.order.push(k, f),
+            (f, _) => f,
         };
         if let Some(ref f) = decoded {
+            if trace_video() {
+                static SHOWN: AtomicU32 = AtomicU32::new(0);
+                let n = SHOWN.fetch_add(1, Ordering::Relaxed);
+                if n < 40 || n.is_multiple_of(60) {
+                    eprintln!(
+                        "[video] çıkış {n} sırası {} t={:.4}",
+                        f.pts.1,
+                        crate::devices::boot_time().elapsed().as_secs_f32()
+                    );
+                }
+            }
             d.last_frame = Some(f.clone());
         }
         d.pts = pts;
         d.running = true;
         (d.width, d.height, decoded, d.last_frame.clone())
     };
-    write_decoded_or_black(cpu, mem, array, w, h, frame.as_ref().or(prev.as_ref()), pts);
-    cpu.r[0] = 0;
+    write_decoded_or_black(mem, array, w, h, frame.as_ref().or(prev.as_ref()), pts);
     if trace_video() {
         static CALLS: AtomicU32 = AtomicU32::new(0);
         let idx = CALLS.fetch_add(1, Ordering::Relaxed);
         if idx < 10 {
-            let num_out = read_u32(cpu, mem, array);
-            let num_elm = read_u32(cpu, mem, array + 4);
-            let list = read_u32(cpu, mem, array + 8);
-            let pic = if list != 0 {
-                read_u32(cpu, mem, list)
-            } else {
-                0
-            };
+            let num_out = rd(mem, array);
+            let num_elm = rd(mem, array + 4);
+            let list = rd(mem, array + 8);
+            let pic = if list != 0 { rd(mem, list) } else { 0 };
             let (pixel, pitch, fw, rows, p0, p1) = if pic != 0 {
                 (
-                    read_u32(cpu, mem, pic + PIC_PIXEL_TYPE),
-                    read_u32(cpu, mem, pic + PIC_PITCH),
-                    read_u32(cpu, mem, pic + 12),
-                    read_u32(cpu, mem, pic + PIC_FRAME_HEIGHT),
-                    read_u32(cpu, mem, pic + PIC_PLANES),
-                    read_u32(cpu, mem, pic + PIC_PLANES + 4),
+                    rd(mem, pic + PIC_PIXEL_TYPE),
+                    rd(mem, pic + PIC_PITCH),
+                    rd(mem, pic + 12),
+                    rd(mem, pic + PIC_FRAME_HEIGHT),
+                    rd(mem, pic + PIC_PLANES),
+                    rd(mem, pic + PIC_PLANES + 4),
                 )
             } else {
                 (0, 0, 0, 0, 0, 0)
@@ -821,27 +860,23 @@ pub fn decode(cpu: &mut Cpu, mem: &mut GuestMemory) {
             );
         }
     }
+    0
 }
 
-/// `int sceAvcdecDecodeStop(SceAvcdecCtrl *, SceAvcdecArrayPicture *)`: flush any delayed frames
-/// or yield the last picture held.
-pub fn decode_stop(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (ctrl, array) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn avc_stop(mem: &mut GuestMemory, ctrl: u32, array: u32) -> u32 {
     if ctrl == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
-    let handle = read_u32(cpu, mem, ctrl);
+    let handle = rd(mem, ctrl);
     let snapshot = {
         let mut map = decoders();
         let Some(d) = map.get_mut(&handle) else {
-            cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_PARAM;
-            return;
+            return SCE_AVCDEC_ERROR_INVALID_PARAM;
         };
         #[cfg(target_os = "macos")]
-        let finished = d.vt.finish();
+        let finished = d.order.pop().or_else(|| d.vt.finish());
         #[cfg(not(target_os = "macos"))]
-        let finished: Option<DecodedFrame> = None;
+        let finished: Option<DecodedFrame> = d.order.pop();
         let out = (
             d.running,
             d.width,
@@ -854,67 +889,70 @@ pub fn decode_stop(cpu: &mut Cpu, mem: &mut GuestMemory) {
     };
     let (was_running, w, h, pts, frame) = snapshot;
     if array != 0 {
-        write_u32(cpu, mem, array, 0);
+        wr(mem, array, 0);
         if was_running {
-            write_decoded_or_black(cpu, mem, array, w, h, frame.as_ref(), pts);
+            write_decoded_or_black(mem, array, w, h, frame.as_ref(), pts);
         }
     }
-    cpu.r[0] = 0;
+    0
 }
 
-/// `int sceAvcdecDecodeAvailableSize(SceAvcdecCtrl *)`: room for one picture.
-pub fn decode_available_size(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let ctrl = cpu.r[0];
+pub(crate) fn avc_available_size(mem: &mut GuestMemory, ctrl: u32) -> u32 {
     if ctrl == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
-    let handle = read_u32(cpu, mem, ctrl);
-    cpu.r[0] = decoders()
+    let handle = rd(mem, ctrl);
+    decoders()
         .get(&handle)
         .map_or(SCE_AVCDEC_ERROR_INVALID_PARAM, |d| {
             picture_bytes(d.width, d.height)
-        });
+        })
 }
 
-pub fn decode_flush(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let ctrl = cpu.r[0];
+pub(crate) fn avc_delete(mem: &mut GuestMemory, ctrl: u32) -> u32 {
     if ctrl == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
+        return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
-    let handle = read_u32(cpu, mem, ctrl);
-    let mut map = decoders();
-    cpu.r[0] = match map.get_mut(&handle) {
-        Some(d) => {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = d.vt.finish();
-            }
-            d.running = false;
-            0
-        }
-        None => SCE_AVCDEC_ERROR_INVALID_PARAM,
-    };
-}
-
-pub fn delete_decoder(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let ctrl = cpu.r[0];
-    if ctrl == 0 {
-        cpu.r[0] = SCE_AVCDEC_ERROR_INVALID_POINTER;
-        return;
-    }
-    let handle = read_u32(cpu, mem, ctrl);
-    cpu.r[0] = if decoders().remove(&handle).is_some() {
+    let handle = rd(mem, ctrl);
+    if decoders().remove(&handle).is_some() {
         0
     } else {
         SCE_AVCDEC_ERROR_INVALID_PARAM
-    };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_decoder_checks_its_arguments_and_handles() {
+        let mut mem = GuestMemory::new(0x1000).unwrap();
+        // Query info: 960x544, two reference frames.
+        for (i, v) in [960u32, 544, 2].into_iter().enumerate() {
+            mem.write_u32(0x100 + 4 * i as u32, v).unwrap();
+        }
+        assert_eq!(
+            avc_query_mem_size(&mut mem, 0, 0x100, 0x200),
+            SCE_AVCDEC_ERROR_INVALID_PARAM
+        );
+        assert_eq!(
+            avc_query_mem_size(&mut mem, SCE_VIDEODEC_TYPE_HW_AVCDEC, 0x100, 0x200),
+            0
+        );
+        assert_eq!(mem.read_u32(0x200), Some(0x18_0000));
+        assert_eq!(
+            avc_create(&mut mem, SCE_VIDEODEC_TYPE_HW_AVCDEC, 0x300, 0x100),
+            0
+        );
+        assert_eq!(avc_available_size(&mut mem, 0x300), 960 * 544 * 3 / 2);
+        assert_eq!(
+            avc_available_size(&mut mem, 0),
+            SCE_AVCDEC_ERROR_INVALID_POINTER
+        );
+        assert_eq!(avc_delete(&mut mem, 0x300), 0);
+        assert_eq!(avc_delete(&mut mem, 0x300), SCE_AVCDEC_ERROR_INVALID_PARAM);
+    }
 
     #[test]
     fn parse_annex_b_splits_three_and_four_byte_start_codes() {

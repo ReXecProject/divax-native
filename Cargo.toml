@@ -13,6 +13,7 @@ members = [
     "crates/divax-gfx",
     "crates/divax-metal",
     "crates/divax-audio",
+    "crates/divax-native",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ thiserror = "2"
 slint = "1"
 slint-build = "1"
 divax-core = { path = "crates/divax-core" }
+divax-native = { path = "crates/divax-native" }
 divax-container = { path = "crates/divax-container" }
 divax-loader = { path = "crates/divax-loader" }
 divax-analyze = { path = "crates/divax-analyze" }

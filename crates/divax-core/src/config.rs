@@ -52,6 +52,10 @@ pub struct GraphicsSettings {
     pub driver: String,
     pub anisotropy: bool,
     pub fps_overlay: bool,
+    /// Open the game window full screen (F11 / ⌘F toggles it while playing).
+    pub fullscreen: bool,
+    /// Fewer render passes and a 1× ceiling for weak GPUs.
+    pub low_end: bool,
 }
 
 impl Default for GraphicsSettings {
@@ -59,7 +63,7 @@ impl Default for GraphicsSettings {
         Self {
             resolution: ResolutionMode::Auto,
             scale: 3,
-            max_scale: resolution::MAX_SCALE,
+            max_scale: 4,
             target_fps: 60,
             vsync: true,
             shader_precompile: true,
@@ -67,6 +71,8 @@ impl Default for GraphicsSettings {
             driver: String::from("auto"),
             anisotropy: true,
             fps_overlay: false,
+            fullscreen: false,
+            low_end: false,
         }
     }
 }
@@ -183,6 +189,11 @@ pub struct LibrarySettings {
     pub extra_scan_dir: String,
     /// Folders the library never scans.
     pub ignored_dirs: Vec<String>,
+    /// The user's own key file (`key = value` lines) for PKG and SELF decryption.
+    pub keys_file: String,
+    /// Last package and licence picked, to prefill the installer.
+    pub last_pkg: String,
+    pub last_license: String,
 }
 
 /// A settings file that exists but cannot be read or parsed.

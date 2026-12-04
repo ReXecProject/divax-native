@@ -8,31 +8,20 @@
 //! The lightweight mutex and condition variable keep their state here, keyed by the address of
 //! the work area the guest passes; the guest-visible work area is left alone.
 
-use crate::hle::{arg, cstr};
 use divax_rt::exec::{self, Stop};
 use divax_rt::{Cpu, GuestMemory};
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-const SCE_KERNEL_ERROR_ILLEGAL_COUNT: u32 = 0x8002_000F;
 const SCE_KERNEL_ERROR_WAIT_TIMEOUT: u32 = 0x8002_8005;
 const SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID: u32 = 0x8002_8022;
 const SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE: u32 = 0x8002_8024;
 const SCE_KERNEL_ERROR_NOT_DORMANT: u32 = 0x8002_8028;
-const SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID: u32 = 0x8002_8101;
-const SCE_KERNEL_ERROR_SEMA_OVF: u32 = 0x8002_8103;
-const SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID: u32 = 0x8002_8181;
-const SCE_KERNEL_ERROR_LW_MUTEX_RECURSIVE: u32 = 0x8002_8182;
-const SCE_KERNEL_ERROR_LW_MUTEX_UNLOCK_UDF: u32 = 0x8002_8184;
-const SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_OWN: u32 = 0x8002_8185;
-const SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED: u32 = 0x8002_8186;
-const SCE_KERNEL_ERROR_LW_COND_ERROR: u32 = 0x8002_81C0;
-const LW_MUTEX_ATTR_RECURSIVE: u32 = 0x2;
 
 /// The main thread's UID.
-pub const MAIN_THREAD: u32 = 0x4001_0003;
+pub(crate) const MAIN_THREAD: u32 = divax_rt::system::MAIN_THREAD;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Run {
@@ -48,52 +37,9 @@ struct Thread {
     run: Run,
 }
 
-struct LwMutex {
-    owner: u32,
-    count: u32,
-    recursive: bool,
-    /// Threads waiting for it, longest first.
-    queue: VecDeque<u32>,
-}
-
-impl LwMutex {
-    /// Give it up. The kernel hands a mutex straight to the thread that has waited longest, so the
-    /// thread that released it cannot take it back first. The game relies on this: it sets a flag
-    /// under a mutex its worker waits for, releases it, and takes it again to wait for the worker.
-    fn release(&mut self) {
-        self.count = 0;
-        self.owner = self.queue.pop_front().unwrap_or(0);
-    }
-
-    /// Take it for `me` if it is free or already `me`'s; else join the queue.
-    fn take_or_queue(&mut self, me: u32) -> bool {
-        if self.owner == 0 {
-            self.owner = me;
-        }
-        if self.owner != me && !self.queue.contains(&me) {
-            self.queue.push_back(me);
-        }
-        self.owner == me
-    }
-}
-
-struct LwCond {
-    mutex: u32,
-    waiters: u32,
-    permits: u32,
-}
-
-struct Sema {
-    count: i32,
-    max: i32,
-}
-
 #[derive(Default)]
 pub struct Kernel {
     threads: HashMap<u32, Thread>,
-    lw_mutexes: HashMap<u32, LwMutex>,
-    lw_conds: HashMap<u32, LwCond>,
-    semas: HashMap<u32, Sema>,
     next_uid: u32,
     /// The guest memory, to give each new thread a view of it.
     memory: Option<GuestMemory>,
@@ -120,21 +66,56 @@ fn notify() {
     kernel().1.notify_all();
 }
 
-thread_local! {
-    static CURRENT: Cell<u32> = const { Cell::new(MAIN_THREAD) };
-}
-
 fn current() -> u32 {
-    CURRENT.with(Cell::get)
+    divax_rt::system::thread_id()
 }
 
 /// A view of the guest memory for a new host thread.
-pub fn memory_view() -> Option<GuestMemory> {
+/// `kernel::Platform::spawn`: guest code on a new host thread with its own TLS (ulthreads).
+pub(crate) fn spawn_guest(
+    name: String,
+    id: u32,
+    entry: u32,
+    argument: u32,
+    stack_top: u32,
+    done: Box<dyn FnOnce(u32) + Send>,
+) -> bool {
+    let Some(mut thread_mem) = memory_view() else {
+        return false;
+    };
+    let mut new = Cpu::new();
+    new.fpscr = divax_rt::vfp::FPSCR_VITA_INITIAL;
+    new.r[0] = argument;
+    new.r[13] = stack_top - 16;
+    std::thread::Builder::new()
+        .name(name.clone())
+        .stack_size(64 << 20)
+        .spawn(move || {
+            init_thread_tls(
+                &mut new,
+                &mut thread_mem,
+                id,
+                (stack_top - 0x400, stack_top),
+            );
+            let status = match exec::run(&mut new, &mut thread_mem, entry) {
+                Ok(()) => new.r[0],
+                Err(Stop::ThreadExit { status }) => status,
+                Err(stop) => {
+                    eprintln!("[{name}] durdu: {stop}");
+                    divax_native::ult::SCE_ULT_ERROR_STATE
+                }
+            };
+            done(status);
+        })
+        .is_ok()
+}
+
+pub(crate) fn memory_view() -> Option<GuestMemory> {
     lock().memory.as_ref().map(GuestMemory::view)
 }
 
 /// Remember the guest memory so threads can be started. Called once at boot.
-pub fn init(memory: &GuestMemory) {
+pub(crate) fn init(memory: &GuestMemory) {
     let mut k = lock();
     k.memory = Some(memory.view());
     k.threads.insert(
@@ -159,7 +140,6 @@ impl Kernel {
 /// Wait until `ready` holds or the guest timeout (microseconds at `timeout`, none if 0) runs out.
 /// On a timeout the remaining time is written back as 0 and `Err` is returned.
 fn wait_until(
-    cpu: &mut Cpu,
     mem: &mut GuestMemory,
     timeout: u32,
     mut ready: impl FnMut(&mut Kernel) -> bool,
@@ -183,7 +163,6 @@ fn wait_until(
                 if now >= deadline {
                     drop(guard);
                     let _ = mem.write_u32(timeout, 0);
-                    let _ = cpu;
                     return Err(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
                 }
                 guard = cv
@@ -195,302 +174,27 @@ fn wait_until(
     }
 }
 
-// ---- lightweight mutex ------------------------------------------------------------------------
-
-/// `int sceKernelCreateLwMutex(SceKernelLwMutexWork *work, const char *name, unsigned attr,
-/// int initCount, const SceKernelLwMutexOptParam *opt)`.
-pub fn create_lw_mutex(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (work, attr, init) = (cpu.r[0], cpu.r[2], cpu.r[3]);
-    let owner = if init > 0 { current() } else { 0 };
-    lock().lw_mutexes.insert(
-        work,
-        LwMutex {
-            owner,
-            count: init,
-            recursive: attr & LW_MUTEX_ATTR_RECURSIVE != 0,
-            queue: VecDeque::new(),
-        },
-    );
-    cpu.r[0] = 0;
-}
-
-pub fn delete_lw_mutex(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = lock().lw_mutexes.remove(&cpu.r[0]).is_some();
-    notify();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID
-    };
-}
-
-/// `int sceKernelLockLwMutex(work, int lockCount, unsigned int *timeout)`.
-pub fn lock_lw_mutex(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (work, count, timeout) = (cpu.r[0], cpu.r[1], cpu.r[2]);
-    let me = current();
-    if count == 0 {
-        cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_COUNT;
-        return;
-    }
-    {
-        let k = lock();
-        match k.lw_mutexes.get(&work) {
-            None => {
-                cpu.r[0] = SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID;
-                return;
-            }
-            Some(m) if m.owner == me && !m.recursive => {
-                cpu.r[0] = SCE_KERNEL_ERROR_LW_MUTEX_RECURSIVE;
-                return;
-            }
-            _ => {}
-        }
-    }
-    let result = wait_until(cpu, mem, timeout, |k| {
-        k.lw_mutexes
-            .get_mut(&work)
-            .is_none_or(|m| m.take_or_queue(me))
-    });
-    let (mut k, code) = match result {
-        Ok(k) => (k, 0),
-        Err(code) => (lock(), code),
-    };
-    cpu.r[0] = match k.lw_mutexes.get_mut(&work) {
-        // It may have been handed over just as the wait timed out.
-        Some(m) if m.owner == me => {
-            m.count += count;
-            0
-        }
-        Some(m) => {
-            m.queue.retain(|t| *t != me);
-            code
-        }
-        None => SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID,
-    };
-}
-
-pub fn try_lock_lw_mutex(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (work, count) = (cpu.r[0], cpu.r[1]);
-    let me = current();
-    let mut k = lock();
-    cpu.r[0] = match k.lw_mutexes.get_mut(&work) {
-        None => SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID,
-        Some(m) if m.owner == 0 || (m.owner == me && m.recursive) => {
-            m.owner = me;
-            m.count += count;
-            0
-        }
-        Some(_) => SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_OWN,
-    };
-}
-
-pub fn unlock_lw_mutex(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (work, count) = (cpu.r[0], cpu.r[1]);
-    let me = current();
-    let mut k = lock();
-    cpu.r[0] = match k.lw_mutexes.get_mut(&work) {
-        None => SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID,
-        Some(m) if m.owner != me => SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED,
-        Some(m) if count > m.count => SCE_KERNEL_ERROR_LW_MUTEX_UNLOCK_UDF,
-        Some(m) => {
-            m.count -= count;
-            if m.count == 0 {
-                m.release();
-            }
-            0
-        }
-    };
-    drop(k);
-    notify();
-}
-
-// ---- lightweight condition variable ---------------------------------------------------------
-
-/// `int sceKernelCreateLwCond(SceKernelLwCondWork *work, const char *name, unsigned attr,
-/// SceKernelLwMutexWork *mutex, const SceKernelLwCondOptParam *opt)`.
-pub fn create_lw_cond(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (work, mutex) = (cpu.r[0], cpu.r[3]);
-    lock().lw_conds.insert(
-        work,
-        LwCond {
-            mutex,
-            waiters: 0,
-            permits: 0,
-        },
-    );
-    cpu.r[0] = 0;
-}
-
-pub fn delete_lw_cond(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = lock().lw_conds.remove(&cpu.r[0]).is_some();
-    notify();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_KERNEL_ERROR_LW_COND_ERROR
-    };
-}
-
-/// `int sceKernelWaitLwCond(work, unsigned int *timeout)`: release the associated mutex
-/// entirely, wait for a signal, then take the mutex back with the count it had.
-pub fn wait_lw_cond(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (work, timeout) = (cpu.r[0], cpu.r[1]);
-    let me = current();
-    let (mutex, saved) = {
-        let mut k = lock();
-        let Some(mutex) = k.lw_conds.get(&work).map(|c| c.mutex) else {
-            cpu.r[0] = SCE_KERNEL_ERROR_LW_COND_ERROR;
-            return;
-        };
-        let Some(m) = k.lw_mutexes.get_mut(&mutex).filter(|m| m.owner == me) else {
-            cpu.r[0] = SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED;
-            return;
-        };
-        let saved = m.count;
-        m.release();
-        if let Some(c) = k.lw_conds.get_mut(&work) {
-            c.waiters += 1;
-        }
-        (mutex, saved)
-    };
-    notify();
-    let signalled = wait_until(cpu, mem, timeout, |k| {
-        k.lw_conds.get(&work).is_none_or(|c| c.permits > 0)
-    });
-    let code = match signalled {
-        Ok(mut k) => {
-            if let Some(c) = k.lw_conds.get_mut(&work) {
-                c.permits -= 1;
-                c.waiters -= 1;
-            }
-            0
-        }
-        Err(code) => {
-            if let Some(c) = lock().lw_conds.get_mut(&work) {
-                c.waiters -= 1;
-            }
-            code
-        }
-    };
-    // Re-acquire the mutex whatever happened, as the caller expects to hold it.
-    let mut k = wait_until(cpu, mem, 0, |k| {
-        k.lw_mutexes
-            .get_mut(&mutex)
-            .is_none_or(|m| m.take_or_queue(me))
-    })
-    .unwrap_or_else(|_| lock());
-    if let Some(m) = k.lw_mutexes.get_mut(&mutex) {
-        m.owner = me;
-        m.count = saved;
-    }
-    cpu.r[0] = code;
-}
-
-pub fn signal_lw_cond(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let mut k = lock();
-    cpu.r[0] = match k.lw_conds.get_mut(&cpu.r[0]) {
-        Some(c) => {
-            if c.waiters > c.permits {
-                c.permits += 1;
-            }
-            0
-        }
-        None => SCE_KERNEL_ERROR_LW_COND_ERROR,
-    };
-    drop(k);
-    notify();
-}
-
-pub fn signal_lw_cond_all(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let mut k = lock();
-    cpu.r[0] = match k.lw_conds.get_mut(&cpu.r[0]) {
-        Some(c) => {
-            c.permits = c.waiters;
-            0
-        }
-        None => SCE_KERNEL_ERROR_LW_COND_ERROR,
-    };
-    drop(k);
-    notify();
-}
-
 // ---- semaphores ---------------------------------------------------------------------------
 
-/// `SceUID sceKernelCreateSema(const char *name, SceUInt attr, int initVal, int maxVal, opt)`.
-pub fn create_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (init, max) = (cpu.r[2] as i32, cpu.r[3] as i32);
-    if init < 0 || max < 1 || init > max {
-        cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_COUNT;
-        return;
-    }
-    let mut k = lock();
-    let uid = k.uid();
-    k.semas.insert(uid, Sema { count: init, max });
-    cpu.r[0] = uid;
-}
-
-pub fn delete_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = lock().semas.remove(&cpu.r[0]).is_some();
-    notify();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID
-    };
-}
-
-/// `int sceKernelWaitSema(SceUID semaid, int needCount, SceUInt *timeout)`.
-pub fn wait_sema(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (uid, need, timeout) = (cpu.r[0], cpu.r[1] as i32, cpu.r[2]);
-    let max = lock().semas.get(&uid).map(|s| s.max);
-    match max {
-        None => cpu.r[0] = SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID,
-        Some(max) if need < 1 || need > max => cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_COUNT,
-        Some(_) => {
-            let result = wait_until(cpu, mem, timeout, |k| {
-                k.semas.get(&uid).is_none_or(|s| s.count >= need)
-            });
-            cpu.r[0] = match result {
-                Ok(mut k) => match k.semas.get_mut(&uid) {
-                    Some(s) => {
-                        s.count -= need;
-                        0
-                    }
-                    None => SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID,
-                },
-                Err(code) => code,
-            };
-        }
-    }
-}
-
-/// `int sceKernelSignalSema(SceUID semaid, int signalCount)`.
-pub fn signal_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (uid, n) = (cpu.r[0], cpu.r[1] as i32);
-    let mut k = lock();
-    cpu.r[0] = match k.semas.get_mut(&uid) {
-        None => SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID,
-        Some(s) if n < 1 || s.count + n > s.max => SCE_KERNEL_ERROR_SEMA_OVF,
-        Some(s) => {
-            s.count += n;
-            0
-        }
-    };
-    drop(k);
-    notify();
-}
+/// Semaphores are native (`divax_native::sync`); the import table points there.
+pub use divax_native::sync::{create_sema, delete_sema, signal_sema, wait_sema};
 
 // ---- threads --------------------------------------------------------------------------------
 
-/// `SceUID sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int priority,
-/// SceSize stackSize, SceUInt attr, int cpuAffinityMask, const SceKernelThreadOptParam *opt)`.
-pub fn create_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (name_ptr, entry, stack_size) = (cpu.r[0], cpu.r[1], cpu.r[3]);
+/// The platform's thread creation: a dormant thread named by the guest string at `name`, to run
+/// `entry` on a stack of `stack_size` bytes. Its UID, or an error code.
+pub(crate) fn thread_create(mem: &mut GuestMemory, name: u32, entry: u32, stack_size: u32) -> u32 {
     if stack_size < 0x1000 {
-        cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
-        return;
+        return SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
     }
-    let name = String::from_utf8_lossy(&cstr(cpu, mem, name_ptr, 32)).into_owned();
+    let mut bytes = Vec::new();
+    for at in name..name.saturating_add(32) {
+        match mem.read_u8(at) {
+            Some(0) | None => break,
+            Some(byte) => bytes.push(byte),
+        }
+    }
+    let name = String::from_utf8_lossy(&bytes).into_owned();
     let mut k = lock();
     let uid = k.uid();
     k.threads.insert(
@@ -502,46 +206,38 @@ pub fn create_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
             run: Run::Dormant,
         },
     );
-    cpu.r[0] = uid;
+    uid
 }
 
-/// `int sceKernelStartThread(SceUID thid, SceSize argSize, const void *argBlock)`: the argument
-/// block is copied to the top of the new thread's stack, and the entry gets (argSize, copy).
-pub fn start_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (uid, arg_size, arg_ptr) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+/// The platform's thread start: a host thread runs the guest thread's entry with a copy of the
+/// argument block on its stack. 0, or an error code.
+pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_ptr: u32) -> u32 {
     let (entry, stack_size, name, view) = {
         let mut k = lock();
         let memory = k.memory.as_ref().map(GuestMemory::view);
         let Some(thread) = k.threads.get_mut(&uid) else {
-            cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
-            return;
+            return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
         };
         if thread.run != Run::Dormant {
-            cpu.r[0] = SCE_KERNEL_ERROR_NOT_DORMANT;
-            return;
+            return SCE_KERNEL_ERROR_NOT_DORMANT;
         }
         thread.run = Run::Running;
         (thread.entry, thread.stack_size, thread.name.clone(), memory)
     };
     let Some(mut thread_mem) = view else {
-        cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
-        return;
+        return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
     };
     let size = stack_size.next_multiple_of(0x1000);
-    let Some(base) = crate::hle::alloc_memblock_space(size) else {
-        cpu.r[0] = 0x8002_710B; // SCE_KERNEL_ERROR_NO_MEMORY
-        return;
+    let Some(base) = crate::runtime::alloc_memblock_space(size) else {
+        return 0x8002_710B; // SCE_KERNEL_ERROR_NO_MEMORY
     };
     let mut new = Cpu::new();
     new.fpscr = divax_rt::vfp::FPSCR_VITA_INITIAL;
     let mut sp = base + size;
     if arg_size > 0 && arg_ptr != 0 {
-        let bytes = mem.read_bytes(arg_ptr, arg_size).unwrap_or_else(|| {
-            exec::stop(Stop::Fault {
-                at: cpu.r[14] & !1,
-                addr: arg_ptr,
-            })
-        });
+        let Some(bytes) = mem.read_bytes(arg_ptr, arg_size) else {
+            return 0x8002_0003; // SCE_KERNEL_ERROR_ILLEGAL_ADDR
+        };
         sp = (sp - arg_size) & !0xF;
         let _ = thread_mem.write_bytes(sp, &bytes);
         new.r[1] = sp;
@@ -552,7 +248,7 @@ pub fn start_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
         .name(format!("guest {name}"))
         .stack_size(64 << 20)
         .spawn(move || {
-            CURRENT.with(|c| c.set(uid));
+            divax_rt::system::set_thread_id(uid);
             init_thread_tls(&mut new, &mut thread_mem, uid, (base, base + size));
             let status = match exec::run(&mut new, &mut thread_mem, entry) {
                 Ok(()) => new.r[0],
@@ -567,32 +263,21 @@ pub fn start_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
             }
             notify();
         });
-    cpu.r[0] = if spawned.is_ok() { 0 } else { 0x8002_8000 };
+    if spawned.is_ok() { 0 } else { 0x8002_8000 }
 }
 
-pub fn get_thread_id(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = current();
-}
-
-/// `int sceKernelDelayThread(SceUInt delay)`, microseconds.
-pub fn delay_thread(cpu: &mut Cpu, _: &mut GuestMemory) {
-    std::thread::sleep(Duration::from_micros(u64::from(cpu.r[0])));
-    cpu.r[0] = 0;
-}
-
-/// `int sceKernelWaitThreadEnd(SceUID thid, int *pExitStatus, SceUInt *pTimeout)`.
-pub fn wait_thread_end(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (uid, status_out, timeout) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+/// The platform's wait for a thread's end (`timeout`: microseconds at the address, none if 0):
+/// the exit status, also written to `status_out` if it is not 0; or an error code.
+pub(crate) fn thread_wait_end(mem: &mut GuestMemory, uid: u32, status_out: u32, timeout: u32) -> u32 {
     if !lock().threads.contains_key(&uid) {
-        cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
-        return;
+        return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
     }
-    let result = wait_until(cpu, mem, timeout, |k| {
+    let result = wait_until(mem, timeout, |k| {
         k.threads
             .get(&uid)
             .is_none_or(|t| matches!(t.run, Run::Done(_) | Run::Dormant))
     });
-    cpu.r[0] = match result {
+    match result {
         Ok(k) => match k.threads.get(&uid).map(|t| t.run) {
             Some(Run::Done(status)) => {
                 drop(k);
@@ -604,118 +289,25 @@ pub fn wait_thread_end(cpu: &mut Cpu, mem: &mut GuestMemory) {
             _ => 0,
         },
         Err(code) => code,
-    };
+    }
 }
 
-pub fn delete_thread(cpu: &mut Cpu, _: &mut GuestMemory) {
+/// The platform's thread deletion: a thread that is not running. 0, or an error code.
+pub(crate) fn thread_delete(uid: u32) -> u32 {
     let mut k = lock();
-    cpu.r[0] = match k.threads.get(&cpu.r[0]).map(|t| t.run) {
+    match k.threads.get(&uid).map(|t| t.run) {
         None => SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID,
         Some(Run::Running) => SCE_KERNEL_ERROR_NOT_DORMANT,
         Some(_) => {
-            k.threads.remove(&cpu.r[0]);
+            k.threads.remove(&uid);
             0
         }
-    };
-}
-
-/// `int sceKernelExitDeleteThread(int status)`: ends the calling thread.
-pub fn exit_delete_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let status = arg(cpu, mem, 0);
-    exec::stop(Stop::ThreadExit { status })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn call(f: fn(&mut Cpu, &mut GuestMemory), args: &[u32], mem: &mut GuestMemory) -> u32 {
-        let mut cpu = Cpu::new();
-        cpu.r[..args.len()].copy_from_slice(args);
-        f(&mut cpu, mem);
-        cpu.r[0]
-    }
-
-    #[test]
-    fn an_unlocked_mutex_goes_to_the_waiter_not_back_to_the_unlocker() {
-        let mut mem = GuestMemory::new(0x1000).unwrap();
-        let work = 0x7_1000;
-        assert_eq!(call(create_lw_mutex, &[work, 0, 0, 0], &mut mem), 0);
-        assert_eq!(call(lock_lw_mutex, &[work, 1, 0], &mut mem), 0);
-        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = ran.clone();
-        let other = std::thread::spawn(move || {
-            CURRENT.with(|c| c.set(0x1236));
-            let mut mem = GuestMemory::new(0x1000).unwrap();
-            assert_eq!(call(lock_lw_mutex, &[work, 1, 0], &mut mem), 0);
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(call(unlock_lw_mutex, &[work, 1], &mut mem), 0);
-        });
-        while lock().lw_mutexes[&work].queue.is_empty() {
-            std::thread::yield_now();
-        }
-        // Releasing and taking it again at once: the waiter comes first.
-        assert_eq!(call(unlock_lw_mutex, &[work, 1], &mut mem), 0);
-        assert_eq!(call(lock_lw_mutex, &[work, 1, 0], &mut mem), 0);
-        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(call(unlock_lw_mutex, &[work, 1], &mut mem), 0);
-        other.join().unwrap();
-    }
-
-    #[test]
-    fn lw_mutex_is_exclusive_across_threads() {
-        let mut mem = GuestMemory::new(0x1000).unwrap();
-        let work = 0x7_0000; // only a key; the work area is not touched
-        assert_eq!(call(create_lw_mutex, &[work, 0, 0, 0], &mut mem), 0);
-        assert_eq!(call(lock_lw_mutex, &[work, 1, 0], &mut mem), 0);
-        // Not recursive: the owner locking again is an error, not a deadlock.
-        assert_eq!(
-            call(lock_lw_mutex, &[work, 1, 0], &mut mem),
-            SCE_KERNEL_ERROR_LW_MUTEX_RECURSIVE
-        );
-        let other = std::thread::spawn(move || {
-            CURRENT.with(|c| c.set(0x1234));
-            let mut mem = GuestMemory::new(0x1000).unwrap();
-            call(try_lock_lw_mutex, &[work, 1], &mut mem)
-        })
-        .join()
-        .unwrap();
-        assert_eq!(other, SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_OWN);
-        assert_eq!(call(unlock_lw_mutex, &[work, 1], &mut mem), 0);
-        assert_eq!(
-            call(unlock_lw_mutex, &[work, 1], &mut mem),
-            SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED
-        );
-    }
-
-    #[test]
-    fn sema_wait_blocks_until_signalled_and_times_out() {
-        let mut mem = GuestMemory::new(0x1000).unwrap();
-        let sema = call(create_sema, &[0, 0, 0, 1], &mut mem);
-        let waiter = std::thread::spawn(move || {
-            let mut mem = GuestMemory::new(0x1000).unwrap();
-            call(wait_sema, &[sema, 1, 0], &mut mem)
-        });
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(call(signal_sema, &[sema, 1], &mut mem), 0);
-        assert_eq!(waiter.join().unwrap(), 0);
-        // Overflow and an empty semaphore with a 1 ms timeout.
-        assert_eq!(
-            call(signal_sema, &[sema, 2], &mut mem),
-            SCE_KERNEL_ERROR_SEMA_OVF
-        );
-        mem.write_u32(0x100, 1000).unwrap();
-        assert_eq!(
-            call(wait_sema, &[sema, 1, 0x100], &mut mem),
-            SCE_KERNEL_ERROR_WAIT_TIMEOUT
-        );
-        assert_eq!(mem.read_u32(0x100), Some(0));
     }
 }
 
 /// Start the display queue thread: it runs the game's display callback once per queued entry,
 /// in order, with the entry's copy of the callback data, on a guest thread of its own.
-pub fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32> {
+pub(crate) fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32> {
     let (sender, receiver) = std::sync::mpsc::channel::<u32>();
     let (uid, view) = {
         let mut k = lock();
@@ -731,12 +323,12 @@ pub fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32> {
         );
         (uid, k.memory.as_ref().map(GuestMemory::view))
     };
-    let stack = crate::hle::alloc_memblock_space(0x4000).unwrap_or(0);
+    let stack = crate::runtime::alloc_memblock_space(0x4000).unwrap_or(0);
     std::thread::Builder::new()
         .name("guest SceGxmDisplayQueue".into())
         .stack_size(64 << 20)
         .spawn(move || {
-            CURRENT.with(|c| c.set(uid));
+            divax_rt::system::set_thread_id(uid);
             let Some(mut mem) = view else { return };
             let mut tls = Cpu::new();
             init_thread_tls(&mut tls, &mut mem, uid, (stack, stack + 0x4000));
@@ -761,22 +353,12 @@ pub fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32> {
 // ---- process and thread queries --------------------------------------------------------------
 
 /// The process's UID.
-pub const PROCESS_ID: u32 = 0x0010_0005;
+pub(crate) const PROCESS_ID: u32 = divax_native::system::PROCESS_ID;
 /// `SCE_KERNEL_DEFAULT_PRIORITY_USER`.
-const DEFAULT_PRIORITY: u32 = 0x1000_0100;
+const DEFAULT_PRIORITY: u32 = divax_native::syslib::DEFAULT_PRIORITY;
 
-pub fn get_process_id(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = PROCESS_ID;
-}
-
-pub fn get_thread_current_priority(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = DEFAULT_PRIORITY;
-}
-
-/// `int sceKernelGetThreadInfo(SceUID thid, SceKernelThreadInfo *info)`: thid 0 is the caller.
-/// Fills size, process, name[32], attr, status, entry, stack, stack size and priorities.
-pub fn get_thread_info(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (uid, info) = (cpu.r[0], cpu.r[1]);
+/// `SceKernelThreadInfo` of thread `uid` (0: the caller) to `info`: 0, or an error code.
+pub(crate) fn thread_info_at(mem: &mut GuestMemory, uid: u32, info: u32) -> u32 {
     let uid = if uid == 0 { current() } else { uid };
     let found = {
         let k = lock();
@@ -785,12 +367,10 @@ pub fn get_thread_info(cpu: &mut Cpu, mem: &mut GuestMemory) {
             .map(|t| (t.name.clone(), t.entry, t.stack_size, t.run))
     };
     let Some((name, entry, stack_size, run)) = found else {
-        cpu.r[0] = SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
-        return;
+        return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
     };
     if info == 0 {
-        cpu.r[0] = 0x8002_0006; // SCE_KERNEL_ERROR_ILLEGAL_ADDR
-        return;
+        return 0x8002_0006; // SCE_KERNEL_ERROR_ILLEGAL_ADDR
     }
     let size = mem.read_u32(info).unwrap_or(0).min(0x80);
     let mut out = vec![0u8; size as usize];
@@ -823,7 +403,7 @@ pub fn get_thread_info(cpu: &mut Cpu, mem: &mut GuestMemory) {
         out[8..8 + n].copy_from_slice(&name[..n]);
     }
     let _ = mem.write_bytes(info, &out);
-    cpu.r[0] = 0;
+    0
 }
 
 thread_local! {
@@ -832,17 +412,17 @@ thread_local! {
 }
 
 /// The kernel's part of a thread's TLS area, below the program's (Vita3K's `SCE_KERNEL_TLS_SIZE`).
-pub const KERNEL_TLS_SIZE: u32 = 0x800;
+pub(crate) const KERNEL_TLS_SIZE: u32 = 0x800;
 /// The per-process stack canary (Vita3K's `STACK_CHECK_GUARD`); also `__stack_chk_guard`.
-pub const STACK_CHECK_GUARD: u32 = 0xC325_C2A7;
+pub(crate) const STACK_CHECK_GUARD: u32 = 0xC325_C2A7;
 
 /// Give the calling host thread its guest TLS area, as the Vita kernel does for a new thread:
 /// slots 1–3 and 6–9 (thread id, stack top and bottom, setjmp key, stack guard, priority,
 /// affinity), then a copy of the program's TLS template; TPIDRURO points at the program's part.
-pub fn init_thread_tls(cpu: &mut Cpu, mem: &mut GuestMemory, uid: u32, stack: (u32, u32)) {
-    let (template, filesz, memsz) = crate::hle::tls_template();
+pub(crate) fn init_thread_tls(cpu: &mut Cpu, mem: &mut GuestMemory, uid: u32, stack: (u32, u32)) {
+    let (template, filesz, memsz) = crate::runtime::tls_template();
     let size = KERNEL_TLS_SIZE + memsz.next_multiple_of(16);
-    let area = crate::hle::driver_alloc(size);
+    let area = crate::runtime::driver_alloc(size);
     if area == 0 {
         return;
     }
@@ -867,34 +447,9 @@ pub fn init_thread_tls(cpu: &mut Cpu, mem: &mut GuestMemory, uid: u32, stack: (u
     cpu.tpidruro = area + KERNEL_TLS_SIZE;
 }
 
-/// `void *sceKernelGetTLSAddr(int key)`: slot `key` (0..0x100) of the thread's TLS area.
-pub fn get_tls_addr(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let key = cpu.r[0];
-    let area = TLS_AREA.with(Cell::get);
-    cpu.r[0] = if key >= 0x100 || area == 0 {
-        0
-    } else {
-        area + key * 4
-    };
-}
-
-/// `int sceKernelExitThread(int status)`: ends the calling thread (it can be waited for).
-pub fn exit_thread(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let status = arg(cpu, mem, 0);
-    exec::stop(Stop::ThreadExit { status })
-}
-
-/// `SceUInt64 sceKernelGetSystemTimeWide(void)`: microseconds since boot.
-pub fn get_system_time_wide(cpu: &mut Cpu, _: &mut GuestMemory) {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let micros = START.get_or_init(Instant::now).elapsed().as_micros() as u64;
-    cpu.r[0] = micros as u32;
-    cpu.r[1] = (micros >> 32) as u32;
-}
-
 /// Wait until every guest thread but the main one has ended, or until `deadline`. Returns how many
 /// were still running.
-pub fn wait_other_threads(deadline: Option<Instant>) -> usize {
+pub(crate) fn wait_other_threads(deadline: Option<Instant>) -> usize {
     let (_, cv) = kernel();
     let mut guard = lock();
     loop {
@@ -917,5 +472,31 @@ pub fn wait_other_threads(deadline: Option<Instant>) -> usize {
             .wait_timeout(guard, wait)
             .unwrap_or_else(|e| e.into_inner())
             .0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_threads_are_created_dormant_and_deleted() {
+        let mut mem = GuestMemory::new(0x1000).unwrap();
+        mem.write_bytes(0x100, b"worker\0").unwrap();
+        assert_eq!(
+            thread_create(&mut mem, 0x100, 0x8100_0000, 0x100),
+            SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE
+        );
+        let uid = thread_create(&mut mem, 0x100, 0x8100_0000, 0x4000);
+        assert!(uid < 0x8000_0000);
+        assert_eq!(lock().threads[&uid].name, "worker");
+        // A dormant thread has nothing to wait for.
+        assert_eq!(thread_wait_end(&mut mem, uid, 0, 0), 0);
+        assert_eq!(thread_delete(uid), 0);
+        assert_eq!(thread_delete(uid), SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
+        assert_eq!(
+            thread_wait_end(&mut mem, uid, 0, 0),
+            SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID
+        );
     }
 }

@@ -1,14 +1,18 @@
-//! SceUlt, the user-level thread library, on the host.
+//! SceUlt, the user-level thread library, native.
 //!
 //! On the Vita, ulthreads are cooperative threads multiplexed over a few worker threads, and the
 //! library's mutexes, condition variables and queues live in game-provided memory. Here every
-//! ulthread is a host thread (like kernel threads, see [`crate::kernel`]) and each object is host
+//! ulthread is a host thread started by the platform (`kernel::Platform::spawn`) and each object is host
 //! state keyed by the guest address of its opaque structure. The objects are thread-safe on the
 //! Vita too, so running ulthreads in parallel instead of interleaved keeps the guest's guarantees.
 //! The work areas the game allocates for runtimes and pools are accepted and not used.
+//!
+//! The engine's links to the library are bound here ([`ENGINE`]); the boot layer's import table
+//! points at the same functions.
 
-use crate::hle::arg;
-use divax_rt::exec::{self, Stop};
+use crate::guest::stack_arg;
+use crate::kernel::platform;
+use divax_rt::exec::{self, GuestFn, Stop};
 use divax_rt::{Cpu, GuestMemory};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -129,8 +133,8 @@ pub fn queue_data_pool_destroy(cpu: &mut Cpu, _: &mut GuestMemory) {
 /// is the ulthread's stack.
 pub fn ulthread_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
     let (handle, entry, argument) = (cpu.r[0], cpu.r[2], cpu.r[3]);
-    let context = arg(cpu, mem, 4);
-    let context_size = arg(cpu, mem, 5);
+    let context = stack_arg(cpu, mem, 0);
+    let context_size = stack_arg(cpu, mem, 1);
     if handle == 0 || entry == 0 {
         cpu.r[0] = SCE_ULT_ERROR_NULL;
         return;
@@ -138,7 +142,7 @@ pub fn ulthread_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
     let stack_top = if context != 0 && context_size >= 0x400 {
         (context + context_size) & !0xF
     } else {
-        match crate::hle::alloc_memblock_space(0x10000) {
+        match crate::memory::alloc_space(0x10000) {
             Some(base) => base + 0x10000,
             None => {
                 cpu.r[0] = SCE_ULT_ERROR_AGAIN;
@@ -146,39 +150,16 @@ pub fn ulthread_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
             }
         }
     };
-    let Some(mut thread_mem) = crate::kernel::memory_view() else {
-        cpu.r[0] = SCE_ULT_ERROR_STATE;
-        return;
-    };
     lock().threads.insert(handle, None);
-    let mut new = Cpu::new();
-    new.fpscr = divax_rt::vfp::FPSCR_VITA_INITIAL;
-    new.r[0] = argument;
-    new.r[13] = stack_top - 16;
-    let spawned = std::thread::Builder::new()
-        .name(format!("ulthread 0x{handle:08x}"))
-        .stack_size(64 << 20)
-        .spawn(move || {
-            crate::kernel::init_thread_tls(
-                &mut new,
-                &mut thread_mem,
-                handle,
-                (stack_top - 0x400, stack_top),
-            );
-            let status = match exec::run(&mut new, &mut thread_mem, entry) {
-                Ok(()) => new.r[0],
-                Err(Stop::ThreadExit { status }) => status,
-                Err(stop) => {
-                    eprintln!("[ulthread 0x{handle:08x}] durdu: {stop}");
-                    SCE_ULT_ERROR_STATE
-                }
-            };
-            lock().threads.insert(handle, Some(status));
-            notify();
-        });
-    cpu.r[0] = if spawned.is_ok() {
+    let done = Box::new(move |status: u32| {
+        lock().threads.insert(handle, Some(status));
+        notify();
+    });
+    let name = format!("ulthread 0x{handle:08x}");
+    cpu.r[0] = if (platform().spawn)(name, handle, entry, argument, stack_top, done) {
         0
     } else {
+        lock().threads.remove(&handle);
         SCE_ULT_ERROR_AGAIN
     };
 }
@@ -391,7 +372,7 @@ pub fn cond_signal_all(cpu: &mut Cpu, _: &mut GuestMemory) {
 /// waitingQueuePool, queueDataPool, opt, buildVersion)`: holds as many entries as the data pool.
 pub fn queue_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
     let (handle, data_size) = (cpu.r[0], cpu.r[2]);
-    let pool = arg(cpu, mem, 4);
+    let pool = stack_arg(cpu, mem, 0);
     if handle == 0 || pool == 0 {
         cpu.r[0] = SCE_ULT_ERROR_NULL;
         return;
@@ -504,4 +485,71 @@ pub fn queue_pop(cpu: &mut Cpu, mem: &mut GuestMemory) {
 
 pub fn queue_try_pop(cpu: &mut Cpu, mem: &mut GuestMemory) {
     pop(cpu, mem, false)
+}
+
+/// The engine's links to SceUlt.
+pub static ENGINE: &[(u32, GuestFn)] = &[
+    (0x8144_8860, work_area_size),
+    (0x8144_88c0, accept),
+    (0x8144_8840, accept),
+    (0x8144_88a0, work_area_size),
+    (0x8144_8880, accept),
+    (0x8144_8910, accept),
+    (0x8144_8950, queue_data_pool_work_area_size),
+    (0x8144_8830, queue_data_pool_create),
+    (0x8144_8810, queue_data_pool_destroy),
+    (0x8144_8900, ulthread_create),
+    (0x8144_8890, ulthread_join),
+    (0x8144_87f0, accept),
+    (0x8144_8870, mutex_create),
+    (0x8144_8960, mutex_destroy),
+    (0x8144_87d0, mutex_lock),
+    (0x8144_8930, mutex_try_lock),
+    (0x8144_88d0, mutex_unlock),
+    (0x8144_8920, cond_create),
+    (0x8144_8850, cond_destroy),
+    (0x8144_8820, cond_wait),
+    (0x8144_88e0, cond_signal),
+    (0x8144_8940, cond_signal_all),
+    (0x8144_87e0, queue_create),
+    (0x8144_8970, queue_destroy),
+    (0x8144_88f0, queue_push),
+    (0x8144_88b0, queue_try_push),
+    (0x8144_8800, queue_try_pop),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_holds_its_pool_size_in_order() {
+        let mut mem = GuestMemory::new(0x2000).unwrap();
+        let mut c = Cpu::new();
+        let (pool, queue, data, out) = (0x100, 0x200, 0x300, 0x400);
+        c.r[13] = 0x1f00;
+        c.r[0] = pool;
+        c.r[2] = 2;
+        queue_data_pool_create(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        let _ = mem.write_u32(c.r[13], pool);
+        (c.r[0], c.r[2]) = (queue, 4);
+        queue_create(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        for v in [7u32, 8, 9] {
+            let _ = mem.write_u32(data, v);
+            (c.r[0], c.r[1]) = (queue, data);
+            queue_try_push(&mut c, &mut mem);
+            let want = if v == 9 { SCE_ULT_ERROR_AGAIN } else { 0 };
+            assert_eq!(c.r[0], want, "push {v}");
+        }
+        for v in [7u32, 8] {
+            (c.r[0], c.r[1]) = (queue, out);
+            queue_try_pop(&mut c, &mut mem);
+            assert_eq!((c.r[0], mem.read_u32(out)), (0, Some(v)));
+        }
+        (c.r[0], c.r[1]) = (queue, out);
+        queue_try_pop(&mut c, &mut mem);
+        assert_eq!(c.r[0], SCE_ULT_ERROR_AGAIN);
+    }
 }

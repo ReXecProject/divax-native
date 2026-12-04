@@ -5,22 +5,21 @@
 //! devices live under the emulator's data folder. Error codes and `SceIoStat` contents follow
 //! Vita3K's `io/src/io.cpp`.
 
-use crate::hle::{arg, cstr, read, write, write_u32};
-use divax_rt::{Cpu, GuestMemory};
+use divax_rt::GuestMemory;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-pub const SCE_ERROR_ERRNO_ENOENT: u32 = 0x8001_0002;
-pub const SCE_ERROR_ERRNO_EBADF: u32 = 0x8001_0009;
-pub const SCE_ERROR_ERRNO_EACCES: u32 = 0x8001_000D;
-pub const SCE_ERROR_ERRNO_EEXIST: u32 = 0x8001_0011;
-pub const SCE_ERROR_ERRNO_ENOTDIR: u32 = 0x8001_0014;
-pub const SCE_ERROR_ERRNO_EISDIR: u32 = 0x8001_0015;
-pub const SCE_ERROR_ERRNO_EINVAL: u32 = 0x8001_0016;
-pub const SCE_ERROR_ERRNO_ENOTEMPTY: u32 = 0x8001_005A;
+pub(crate) const SCE_ERROR_ERRNO_ENOENT: u32 = 0x8001_0002;
+pub(crate) const SCE_ERROR_ERRNO_EBADF: u32 = 0x8001_0009;
+pub(crate) const SCE_ERROR_ERRNO_EACCES: u32 = 0x8001_000D;
+pub(crate) const SCE_ERROR_ERRNO_EEXIST: u32 = 0x8001_0011;
+pub(crate) const SCE_ERROR_ERRNO_ENOTDIR: u32 = 0x8001_0014;
+pub(crate) const SCE_ERROR_ERRNO_EISDIR: u32 = 0x8001_0015;
+pub(crate) const SCE_ERROR_ERRNO_EINVAL: u32 = 0x8001_0016;
+pub(crate) const SCE_ERROR_ERRNO_ENOTEMPTY: u32 = 0x8001_005A;
 
 // Open flags.
 const SCE_O_WRONLY: u32 = 0x0002;
@@ -75,13 +74,13 @@ fn io() -> MutexGuard<'static, Io> {
 }
 
 /// Mount a host folder as a read-only device (`app0:`).
-pub fn mount(device: &str, root: &Path) {
+pub(crate) fn mount(device: &str, root: &Path) {
     io().devices
         .insert(device.to_string(), (root.to_path_buf(), false));
 }
 
 /// Mount a host folder as a writable device (`ux0:`, `savedata0:`), creating it if needed.
-pub fn mount_writable(device: &str, root: &Path) {
+pub(crate) fn mount_writable(device: &str, root: &Path) {
     let _ = std::fs::create_dir_all(root);
     io().devices
         .insert(device.to_string(), (root.to_path_buf(), true));
@@ -111,10 +110,6 @@ pub(crate) fn resolve(path: &str) -> Option<(PathBuf, bool)> {
     Some((host, *writable))
 }
 
-fn guest_path(cpu: &mut Cpu, mem: &GuestMemory, addr: u32) -> String {
-    String::from_utf8_lossy(&cstr(cpu, mem, addr, 1024)).into_owned()
-}
-
 fn error_code(error: &std::io::Error) -> u32 {
     use std::io::ErrorKind::*;
     match error.kind() {
@@ -138,17 +133,29 @@ fn new_fd(fd: Fd) -> u32 {
 
 // ---- files ---------------------------------------------------------------------------------
 
-/// `SceUID sceIoOpen(const char *path, int flags, SceMode mode)`.
-pub fn open(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (path_ptr, flags) = (cpu.r[0], cpu.r[1]);
-    let path = guest_path(cpu, mem, path_ptr);
-    cpu.r[0] = match open_path(&path, flags) {
-        Ok(fd) => fd,
-        Err(code) => code,
-    };
-    if trace() {
-        eprintln!("[io] open {path} 0x{flags:x} = 0x{:x}", cpu.r[0]);
+/// A NUL-terminated guest path (at most 1024 bytes); `None` if it runs off mapped memory.
+fn path_at(mem: &GuestMemory, addr: u32) -> Option<String> {
+    let mut out = Vec::new();
+    for at in addr..addr.saturating_add(1024) {
+        match mem.read_u8(at)? {
+            0 => break,
+            byte => out.push(byte),
+        }
     }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Open the guest path at `path` with SceIo `flags`: a descriptor, or an error code. The
+/// platform's file open, for the native layer and `sceIoOpen`.
+pub(crate) fn open_file(mem: &mut GuestMemory, path: u32, flags: u32) -> u32 {
+    let Some(path) = path_at(mem, path) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
+    let fd = open_path(&path, flags).unwrap_or_else(|code| code);
+    if trace() {
+        eprintln!("[io] open {path} 0x{flags:x} = 0x{fd:x}");
+    }
+    fd
 }
 
 fn open_path(path: &str, flags: u32) -> Result<u32, u32> {
@@ -183,10 +190,15 @@ fn open_path(path: &str, flags: u32) -> Result<u32, u32> {
     }))
 }
 
-/// `int sceIoClose(SceUID fd)`.
-pub fn close(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = matches!(io().fds.remove(&cpu.r[0]), Some(Fd::File { .. }));
-    cpu.r[0] = if found { 0 } else { SCE_ERROR_ERRNO_EBADF };
+/// Close a file descriptor: 0, or `EBADF`.
+pub(crate) fn close_file(fd: u32) -> u32 {
+    let mut io = io();
+    if matches!(io.fds.get(&fd), Some(Fd::File { .. })) {
+        io.fds.remove(&fd);
+        0
+    } else {
+        SCE_ERROR_ERRNO_EBADF
+    }
 }
 
 fn with_file<T>(fd: u32, f: impl FnOnce(&mut File) -> Result<T, u32>) -> Result<T, u32> {
@@ -197,14 +209,7 @@ fn with_file<T>(fd: u32, f: impl FnOnce(&mut File) -> Result<T, u32>) -> Result<
     }
 }
 
-fn read_into(
-    cpu: &mut Cpu,
-    mem: &mut GuestMemory,
-    fd: u32,
-    buf: u32,
-    size: u32,
-    at: Option<u64>,
-) -> u32 {
+fn read_into(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u64>) -> u32 {
     let mut bytes = vec![0u8; size as usize];
     let result = with_file(fd, |file| {
         if let Some(offset) = at {
@@ -221,10 +226,8 @@ fn read_into(
         }
     });
     match result {
-        Ok(n) => {
-            write(cpu, mem, buf, &bytes[..n]);
-            n as u32
-        }
+        Ok(n) if n == 0 || mem.write_bytes(buf, &bytes[..n]).is_some() => n as u32,
+        Ok(_) => SCE_ERROR_ERRNO_EINVAL,
         Err(code) => code,
     }
 }
@@ -242,29 +245,40 @@ fn read_full(file: &mut File, bytes: &mut [u8]) -> Result<usize, u32> {
     Ok(done)
 }
 
-/// `SceSSize sceIoRead(SceUID fd, void *buf, SceSize nbyte)`.
-pub fn read_fd(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (fd, buf, size) = (cpu.r[0], cpu.r[1], cpu.r[2]);
-    cpu.r[0] = read_into(cpu, mem, fd, buf, size, None);
+/// Read up to `size` bytes of file `fd` at its position into guest memory at `buf`: the count
+/// read, or an error code.
+pub(crate) fn read_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32) -> u32 {
+    read_into(mem, fd, buf, size, None)
 }
 
-/// `SceSSize sceIoPread(SceUID fd, void *buf, SceSize nbyte, SceOff offset)`: the 64-bit offset
-/// is on the stack.
-pub fn pread(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (fd, buf, size) = (cpu.r[0], cpu.r[1], cpu.r[2]);
-    let offset = u64::from(arg(cpu, mem, 4)) | (u64::from(arg(cpu, mem, 5)) << 32);
-    cpu.r[0] = read_into(cpu, mem, fd, buf, size, Some(offset));
+/// Read up to `size` bytes at `offset` of file `fd` into guest memory at `buf`, leaving the file
+/// position alone: the count read, or an error code.
+pub(crate) fn pread_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, offset: u64) -> u32 {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = vec![0u8; size as usize];
+    let result = with_file(fd, |file| {
+        let mut done = 0;
+        while done < bytes.len() {
+            match file.read_at(&mut bytes[done..], offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(error_code(&e)),
+            }
+        }
+        Ok(done)
+    });
+    match result {
+        Ok(n) if n == 0 || mem.write_bytes(buf, &bytes[..n]).is_some() => n as u32,
+        Ok(_) => SCE_ERROR_ERRNO_EINVAL,
+        Err(code) => code,
+    }
 }
 
-fn write_from(
-    cpu: &mut Cpu,
-    mem: &mut GuestMemory,
-    fd: u32,
-    buf: u32,
-    size: u32,
-    at: Option<u64>,
-) -> u32 {
-    let bytes = read(cpu, mem, buf, size);
+fn write_from(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u64>) -> u32 {
+    let Some(bytes) = mem.read_bytes(buf, size) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
     let result = with_file(fd, |file| {
         let saved = match at {
             Some(offset) => {
@@ -285,31 +299,64 @@ fn write_from(
     result.unwrap_or_else(|code| code)
 }
 
-/// `SceSSize sceIoWrite(SceUID fd, const void *buf, SceSize nbyte)`.
-pub fn write_fd(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (fd, buf, size) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+/// Write `size` bytes from guest memory at `buf` to file `fd` (standard output and error go to
+/// the host's standard error): the count written, or an error code.
+pub(crate) fn write_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32) -> u32 {
     if fd == crate::modules::STDOUT || fd == crate::modules::STDERR {
-        let bytes = read(cpu, mem, buf, size);
+        let bytes = mem.read_bytes(buf, size).unwrap_or_default();
         eprint!("[guest] {}", String::from_utf8_lossy(&bytes));
-        cpu.r[0] = size;
-        return;
+        return size;
     }
-    cpu.r[0] = write_from(cpu, mem, fd, buf, size, None);
+    write_from(mem, fd, buf, size, None)
 }
 
-/// `SceSSize sceIoPwrite(SceUID fd, const void *buf, SceSize nbyte, SceOff offset)`.
-pub fn pwrite(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (fd, buf, size) = (cpu.r[0], cpu.r[1], cpu.r[2]);
-    let offset = u64::from(arg(cpu, mem, 4)) | (u64::from(arg(cpu, mem, 5)) << 32);
-    cpu.r[0] = write_from(cpu, mem, fd, buf, size, Some(offset));
+/// Write `size` bytes from guest memory at `buf` to file `fd` at `offset`, leaving its position.
+pub(crate) fn pwrite_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, offset: u64) -> u32 {
+    write_from(mem, fd, buf, size, Some(offset))
 }
 
-/// `SceOff sceIoLseek(SceUID fd, SceOff offset, int whence)`: the offset is in r2:r3, whence on
-/// the stack; the result is 64-bit in r0:r1.
-pub fn lseek(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let fd = cpu.r[0];
-    let offset = (u64::from(cpu.r[2]) | (u64::from(cpu.r[3]) << 32)) as i64;
-    let whence = arg(cpu, mem, 4);
+/// `kernel::Platform::path_op`: make or remove a directory, remove or rename a file.
+pub(crate) fn path_op(mem: &mut GuestMemory, op: divax_native::kernel::PathOp, path: u32, to: u32) -> u32 {
+    use divax_native::kernel::PathOp;
+    let host = |p: u32| -> Result<PathBuf, u32> {
+        let path = path_at(mem, p).ok_or(SCE_ERROR_ERRNO_EINVAL)?;
+        match resolve(&path) {
+            Some((host, true)) => Ok(host),
+            Some((_, false)) => Err(SCE_ERROR_ERRNO_EACCES),
+            None => Err(SCE_ERROR_ERRNO_ENOENT),
+        }
+    };
+    let done = |r: std::io::Result<()>| r.map_or_else(|e| error_code(&e), |()| 0);
+    let from = match host(path) {
+        Ok(h) => h,
+        Err(code) => return code,
+    };
+    match op {
+        PathOp::Mkdir => done(std::fs::create_dir(from)),
+        PathOp::Rmdir => done(std::fs::remove_dir(from)),
+        PathOp::Remove => done(std::fs::remove_file(from)),
+        PathOp::Rename => match host(to) {
+            Ok(to) => done(std::fs::rename(from, to)),
+            Err(code) => code,
+        },
+    }
+}
+
+/// `kernel::Platform::write_file`: a whole file at a writable guest path, with its directory.
+pub(crate) fn write_guest_file(path: &str, bytes: &[u8]) -> bool {
+    resolve(path)
+        .and_then(|(host, writable)| {
+            if !writable {
+                return None;
+            }
+            std::fs::create_dir_all(host.parent()?).ok()?;
+            std::fs::write(&host, bytes).ok()
+        })
+        .is_some()
+}
+
+/// Move file `fd`'s position: the new position, or an error code sign-extended to 64 bits.
+pub(crate) fn seek_file(fd: u32, offset: i64, whence: u32) -> u64 {
     let result = with_file(fd, |file| {
         let from = match whence {
             0 => SeekFrom::Start(offset.max(0) as u64),
@@ -319,18 +366,10 @@ pub fn lseek(cpu: &mut Cpu, mem: &mut GuestMemory) {
         };
         file.seek(from).map_err(|e| error_code(&e))
     });
-    let value = match result {
+    match result {
         Ok(position) => position,
         Err(code) => u64::from(code) | 0xFFFF_FFFF_0000_0000,
-    };
-    cpu.r[0] = value as u32;
-    cpu.r[1] = (value >> 32) as u32;
-}
-
-/// Calls that reach storage the host already keeps consistent: `sceIoSync`, `sceIoSyncByFd`,
-/// `sceIoIoctl`, `sceIoChstat`.
-pub fn accept(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = 0;
+    }
 }
 
 // ---- stat ----------------------------------------------------------------------------------
@@ -366,10 +405,11 @@ fn stat_bytes(host: &Path) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
-/// `int sceIoGetstat(const char *path, SceIoStat *stat)`.
-pub fn getstat(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (path_ptr, out) = (cpu.r[0], cpu.r[1]);
-    let path = guest_path(cpu, mem, path_ptr);
+/// `SceIoStat` of the guest path at `path` to `out`: 0, or an error code.
+pub(crate) fn stat_path(mem: &mut GuestMemory, path: u32, out: u32) -> u32 {
+    let Some(path) = path_at(mem, path) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
     let result = resolve(&path)
         .ok_or(SCE_ERROR_ERRNO_ENOENT)
         .and_then(|(host, _)| stat_bytes(&host));
@@ -379,18 +419,19 @@ pub fn getstat(cpu: &mut Cpu, mem: &mut GuestMemory) {
             if result.is_ok() { "var" } else { "yok" }
         );
     }
-    cpu.r[0] = match result {
-        Ok(bytes) => {
-            write(cpu, mem, out, &bytes);
-            0
-        }
-        Err(code) => code,
-    };
+    put_stat(mem, out, result)
 }
 
-/// `int sceIoGetstatByFd(SceUID fd, SceIoStat *stat)`.
-pub fn getstat_by_fd(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (fd, out) = (cpu.r[0], cpu.r[1]);
+fn put_stat(mem: &mut GuestMemory, out: u32, result: Result<Vec<u8>, u32>) -> u32 {
+    match result {
+        Ok(bytes) if mem.write_bytes(out, &bytes).is_some() => 0,
+        Ok(_) => SCE_ERROR_ERRNO_EINVAL,
+        Err(code) => code,
+    }
+}
+
+/// `SceIoStat` of open file `fd` to `out`: 0, or an error code.
+pub(crate) fn stat_fd(mem: &mut GuestMemory, fd: u32, out: u32) -> u32 {
     let path = match io().fds.get(&fd) {
         Some(Fd::File { path, .. }) => Some(path.clone()),
         _ => None,
@@ -399,21 +440,16 @@ pub fn getstat_by_fd(cpu: &mut Cpu, mem: &mut GuestMemory) {
         .and_then(|p| resolve(&p))
         .ok_or(SCE_ERROR_ERRNO_EBADF)
         .and_then(|(host, _)| stat_bytes(&host));
-    cpu.r[0] = match result {
-        Ok(bytes) => {
-            write(cpu, mem, out, &bytes);
-            0
-        }
-        Err(code) => code,
-    };
+    put_stat(mem, out, result)
 }
 
 // ---- directories ---------------------------------------------------------------------------
 
-/// `SceUID sceIoDopen(const char *path)`.
-pub fn dopen(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let path_ptr = cpu.r[0];
-    let path = guest_path(cpu, mem, path_ptr);
+/// Open the guest directory at `path`: a descriptor, or an error code.
+pub(crate) fn open_dir(mem: &mut GuestMemory, path: u32) -> u32 {
+    let Some(path) = path_at(mem, path) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
     let result = resolve(&path)
         .ok_or(SCE_ERROR_ERRNO_ENOENT)
         .and_then(|(host, _)| {
@@ -428,12 +464,12 @@ pub fn dopen(cpu: &mut Cpu, mem: &mut GuestMemory) {
     if trace() {
         eprintln!("[io] dopen {path} = {result:x?}");
     }
-    cpu.r[0] = result.unwrap_or_else(|code| code);
+    result.unwrap_or_else(|code| code)
 }
 
-/// `int sceIoDread(SceUID fd, SceIoDirent *entry)`: 1 with an entry, 0 at the end.
-pub fn dread(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (fd, out) = (cpu.r[0], cpu.r[1]);
+/// The next entry of directory `fd` as a `SceIoDirent` to `out`: 1, 0 at the end, or an error
+/// code.
+pub(crate) fn read_dir(mem: &mut GuestMemory, fd: u32, out: u32) -> u32 {
     let entry = {
         let mut io = io();
         match io.fds.get_mut(&fd) {
@@ -445,7 +481,7 @@ pub fn dread(cpu: &mut Cpu, mem: &mut GuestMemory) {
             _ => Err(SCE_ERROR_ERRNO_EBADF),
         }
     };
-    cpu.r[0] = match entry {
+    match entry {
         Err(code) => code,
         Ok(None) => 0,
         Ok(Some((name, host))) => {
@@ -454,82 +490,23 @@ pub fn dread(cpu: &mut Cpu, mem: &mut GuestMemory) {
             name.truncate(255);
             name.resize(256, 0);
             bytes.extend_from_slice(&name);
-            write(cpu, mem, out, &bytes);
-            write_u32(cpu, mem, out + STAT_SIZE + 256, 0);
-            1
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            if mem.write_bytes(out, &bytes).is_some() {
+                1
+            } else {
+                SCE_ERROR_ERRNO_EINVAL
+            }
         }
-    };
-}
-
-/// `int sceIoDclose(SceUID fd)`.
-pub fn dclose(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = matches!(io().fds.remove(&cpu.r[0]), Some(Fd::Dir { .. }));
-    cpu.r[0] = if found { 0 } else { SCE_ERROR_ERRNO_EBADF };
-}
-
-fn writable_path(cpu: &mut Cpu, mem: &GuestMemory, addr: u32) -> Result<PathBuf, u32> {
-    let path = guest_path(cpu, mem, addr);
-    match resolve(&path) {
-        None => Err(SCE_ERROR_ERRNO_ENOENT),
-        Some((_, false)) => Err(SCE_ERROR_ERRNO_EACCES),
-        Some((host, true)) => Ok(host),
     }
 }
 
-/// `int sceIoMkdir(const char *path, SceMode mode)`.
-pub fn mkdir(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let path = cpu.r[0];
-    cpu.r[0] = match writable_path(cpu, mem, path) {
-        Ok(host) => std::fs::create_dir(host).map_or_else(|e| error_code(&e), |()| 0),
-        Err(code) => code,
-    };
-}
-
-/// `int sceIoRmdir(const char *path)`.
-pub fn rmdir(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let path = cpu.r[0];
-    cpu.r[0] = match writable_path(cpu, mem, path) {
-        Ok(host) => std::fs::remove_dir(host).map_or_else(|e| error_code(&e), |()| 0),
-        Err(code) => code,
-    };
-}
-
-/// `int sceIoRemove(const char *path)`.
-pub fn remove(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let path = cpu.r[0];
-    cpu.r[0] = match writable_path(cpu, mem, path) {
-        Ok(host) => std::fs::remove_file(host).map_or_else(|e| error_code(&e), |()| 0),
-        Err(code) => code,
-    };
-}
-
-/// `int sceIoRename(const char *from, const char *to)`.
-pub fn rename(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (from, to) = (cpu.r[0], cpu.r[1]);
-    let from = writable_path(cpu, mem, from);
-    let to = writable_path(cpu, mem, to);
-    cpu.r[0] = match (from, to) {
-        (Ok(a), Ok(b)) => std::fs::rename(a, b).map_or_else(|e| error_code(&e), |()| 0),
-        (Err(code), _) | (_, Err(code)) => code,
-    };
-}
-
-/// `int sceIoDevctl(const char *dev, unsigned cmd, const void *in, SceSize inlen, void *out,
-/// SceSize outlen)`: 0x3001 asks for a device's capacity (`SceIoDevInfo`: max and free size as
-/// 64-bit, cluster size); the answer is a roomy card.
-pub fn devctl(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let command = cpu.r[1];
-    let out = arg(cpu, mem, 4);
-    let out_len = arg(cpu, mem, 5);
-    if command == 0x3001 && out != 0 && out_len >= 0x18 {
-        let mut info = Vec::with_capacity(out_len as usize);
-        info.extend_from_slice(&(16u64 << 30).to_le_bytes());
-        info.extend_from_slice(&(8u64 << 30).to_le_bytes());
-        info.extend_from_slice(&0x8000u32.to_le_bytes());
-        info.resize(out_len.min(0x28) as usize, 0);
-        write(cpu, mem, out, &info);
+/// Close directory `fd`: 0, or `EBADF`.
+pub(crate) fn close_dir(fd: u32) -> u32 {
+    if matches!(io().fds.remove(&fd), Some(Fd::Dir { .. })) {
+        0
+    } else {
+        SCE_ERROR_ERRNO_EBADF
     }
-    cpu.r[0] = 0;
 }
 
 #[cfg(test)]
@@ -550,5 +527,29 @@ mod tests {
         );
         assert!(resolve("tst0:../etc/passwd").is_none());
         assert!(resolve("nope0:x").is_none());
+    }
+
+    #[test]
+    fn platform_file_calls_read_at_an_offset() {
+        let root = std::env::temp_dir().join(format!("divax-io-pread-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("data.bin"), b"0123456789").unwrap();
+        mount("prd0:", &root);
+        let mut mem = GuestMemory::new(0x4000).unwrap();
+        mem.write_bytes(0x100, b"prd0:data.bin\0").unwrap();
+
+        let fd = open_file(&mut mem, 0x100, 0);
+        assert!(fd < 0x8000_0000, "open: 0x{fd:x}");
+        assert_eq!(pread_file(&mut mem, fd, 0x200, 4, 3), 4);
+        assert_eq!(mem.read_bytes(0x200, 4).unwrap(), b"3456");
+        // Past the end: what is left, then nothing.
+        assert_eq!(pread_file(&mut mem, fd, 0x200, 8, 8), 2);
+        assert_eq!(pread_file(&mut mem, fd, 0x200, 8, 20), 0);
+        assert_eq!(stat_fd(&mut mem, fd, 0x300), 0);
+        assert_eq!(mem.read_bytes(0x308, 4).unwrap(), 10u32.to_le_bytes());
+        assert_eq!(close_file(fd), 0);
+        assert_eq!(close_file(fd), SCE_ERROR_ERRNO_EBADF);
+        assert_eq!(pread_file(&mut mem, fd, 0x200, 4, 0), SCE_ERROR_ERRNO_EBADF);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

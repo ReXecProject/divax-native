@@ -130,7 +130,7 @@ fn module(elf: &Elf32, shift: u32) -> Result<(Vec<Function>, Report), String> {
 }
 
 /// Translate `eboot` and the modules in `modules`, and write the workspace into `out`.
-pub fn recompile(eboot: &Path, modules: Option<&Path>, out: &Path) -> Result<(), String> {
+pub fn recompile(eboot: &Path, modules: Option<&Path>, out: &Path) -> Result<usize, String> {
     let started = std::time::Instant::now();
     let mut all = Vec::new();
     let elf = Elf32::open(eboot).map_err(|e| e.to_string())?;
@@ -153,7 +153,9 @@ pub fn recompile(eboot: &Path, modules: Option<&Path>, out: &Path) -> Result<(),
         out.display(),
         started.elapsed().as_secs_f32()
     );
-    Ok(())
+    std::fs::write(out.join("functions.txt"), all.len().to_string())
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(all.len())
 }
 
 fn print(name: &str, r: &Report) {
@@ -194,7 +196,10 @@ fn put(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-fn write(all: &mut [Function], out: &Path) -> std::io::Result<usize> {
+fn write(all: &mut Vec<Function>, out: &Path) -> std::io::Result<usize> {
+    // Engine functions with a native replacement are linked from `divax-native` instead.
+    let replaced: HashSet<u32> = divax_native::replaced().collect();
+    all.retain(|f| !replaced.contains(&f.address));
     all.sort_by_key(|f| f.address);
     let total: usize = all.iter().map(|f| f.size).sum();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

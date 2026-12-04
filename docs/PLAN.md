@@ -481,7 +481,7 @@ ilk senkronizasyon nesnelerini geçip **`sceGxmInitialize`'da** (grafik) duruyor
   bağlar, `sce_process_param` → `sceLibcParam`'ı okur. **Oyun libc ayırıcısını değiştiriyor**
   (`malloc_replace`): SceLibc'nin yaptığı gibi `malloc_init` ve TLS ayırıcısının `init`'i önce
   çağrılıyor, `malloc/free/calloc/realloc/memalign` oyunun kendi fonksiyonlarına gidiyor.
-- **HLE (`divax-boot::hle`, `kernel`):** ada göre kayıt; şu an 140+ import: bellek/dizgi, libc
+- **HLE (`divax-boot::hle`, `kernel`):** *(4 Aralık 2026'da tamamen kaldırıldı; bkz. NATIVE.md, "No HLE left".)* ada göre kayıt; şu an 140+ import: bellek/dizgi, libc
   yığını, C++ çalışma zamanı, SceLibm'in tamamı (hard-float ABI — oyunun kendi çağrılarından
   doğrulandı), zaman, bellek blokları (Vita3K'nın boyut/hizalama kuralları), LwMutex/LwCond/
   semafor/thread (her guest thread bir host thread; tek kilit + tek koşul değişkeni). Hata kodları
@@ -723,6 +723,30 @@ eksik biçimleri tamamlamak; sonra Vulkan.
   - `gxm::transfer_copy` (`sceGxmTransferCopy`) uygulanarak çözülen video karelerinin GXM doku tamponlarına (`0xa4d15000`) aktarılması sağlandı.
 - **Doğrulama:** `cargo test --workspace --offline` (0 hata), `cargo clippy --offline --no-deps -p divax-cli -p divax-metal -p divax-audio -p divax-core -p divax-gfx -p divax-codegen -p divax-rt -- -D warnings` (0 uyarı), `/private/tmp/divax-recomp` artımlı derleme (`8.51 s`, `VideoToolbox`/`CoreMedia`/`CoreVideo`/`GameController` bağlı) ve gerçek macOS `screencapture` ile `--window --fps 60 --scale 2` altında açılış videosu + başlık ekranı **59.5–60.6 fps** hızında, bozulmasız ve tam renkli olarak doğrulandı.
 
+### 3.9.7 Film takılması: oynatıcının 16.667 ms kapısı
+
+- **Sıra:** Açılış filmi `I P B P B …` (B-kareli). VideoToolbox resimleri çözüm sırasıyla verir;
+  `avc_order.rs` POC (tip 0) ile gösterim sırasına dizer (2 resim tutar).
+- **Kök neden:** Oyunun film oynatıcısının kendi saati yok. `0x81289400` her karede bir sonraki
+  resmi alır, ancak `[obj+0x58] − [obj+0x60] < 16 667 000 ns` ise almaz. Bu iki değer, `set_time`
+  (`0x81289692`) üzerinden ardışık iki karenin `sceKernelGetProcessTimeWide` × 1000 zamanıdır.
+  Oyunun kendi 30 fps'inde kapı hep açıktır (1 resim/kare). 60'ta aralık ±0.2 ms titrer ve yarısı
+  rastgele geçer (takılma); 60'ın üstünde hiç geçmez (film donar).
+- **Çözüm (oyun koduna dokunmadan), `devices.rs`:**
+  - `align_movie_frame`, `sceGxmDisplayQueueAddEntry` içinden çağrılır ve son 250 ms'de resim
+    çözüldüyse kareleri her film resmine (33.37 ms) böler.
+  - Her resimde ilk kareden önceki aralık 17.37 ms, diğerleri `16 ms / (n−1)`. Kapı resim başına
+    tam bir kez açılır, eşik iki yandan da ~0.7 ms payla aşılır.
+  - Ortalama hız hedefle aynıdır: 60 → 2, 120 → 4, sınırsız (240) → 8 kare/resim.
+- **Hassas bekleme:** Görüntüleme kuyruğu yoklaması (`sleep(200 µs)`) yerine Condvar kullanılıyor.
+  Kare bekleyen iş parçacığı user-interactive QoS'a alınıyor. Bekleme, time-constraint politikasıyla
+  `mach_wait_until` üzerinden yapılıyor. Varsayılan QoS'ta macOS uykuları 7 ms'ye kadar uzatıyordu.
+- **Ölçüm:** Film boyunca oyun 60.0 / 120.0 / 239.2 fps çalıştı. Resim aralıkları her üç ayarda
+  32–35 ms; kapı geçişleri 60'ta 321/649, 120'de 411/1663.
+- **Hata ayıklama:** `DIVAX_TRACE_VIDEO=1` (`[video]`, `[vblank]`, `[kare]`);
+  `DIVAX_WATCH=0xADDR DIVAX_WATCH_ALL=1` her dolaylı çağrıyı zaman, LR, r0–r3 ve iş parçacığıyla
+  yazar.
+
 ## 4. Aşamalar ve kilometre taşları
 
 Her M maddesi: çıktı + kabul kriteri + tahmini büyüklük (S/M/L/XL).
@@ -793,11 +817,22 @@ recompile arka planda çalışır, GUI donmaz (worker thread + kanal).
 **Kabul:** uçtan uca: dosya seç → sürüm seç → recompile → 8 aşama tiklenir → Tamamlandı → 3 sn →
 oyun penceresi. İptal butonu yarım kalan işi temizler.
 
+**Durum (2026-12-03):** başlatıcı yazıldı (`crates/divax-ui`, `divaxctl install`). PKG kimliği
+anahtarsız okunur (`pkg::identify`), yalnızca EP… / PCSB01007 / 1.00 kabul edilir
+(`divax_core::game::check_identity`); lisans içerik kimliği eşleşmeli, anahtar dosyası
+kullanıcıdan gelir. Kurulum 7 aşamayı `@stage/@progress` satırlarıyla bildirir, başlatıcı tek
+ilerleme çubuğu ve aşama listesi çizer; iptal işlem grubunu (cargo dahil) durdurur. Başarıda
+`install.toml` yazılır, derleme ağacı silinir, kaynaklar `--rebuild` için kalır.
+
 ### M9 — Save yönetimi (M)
 Yedekleme/geri yükleme/silme/import/export, otomatik snapshot + saklama politikası, hash doğrulama,
 atomik geri yükleme, liste görünümü (tarih, oyun süresi, slot sayısı).
 **Kabul:** bir save yedeklenir, oyun içinde değiştirilir, geri yüklenir ve oyun eski duruma döner;
 bozulmuş arşiv reddedilir; eşzamanlı iki yedek çakışmaz.
+
+**Durum (2026-12-03):** `divax_core::game` — yedek (`backups/PCSB01007/<unix>`; en yeni
+`keep_recent` kadar), oyundan çıkışta otomatik yedek, geri yükleme öncesi mevcut kayıtların
+yedeği, kaldırma (isteğe bağlı kayıtlarla). Hash doğrulama ve import/export henüz yok.
 
 ### M10 — Windows/Linux paritesi ve paketleme (L)
 `x86_64` hedefleri, platform backend'leri, `.app`/`MSIX`/`AppImage` paketleri, imzalama notları,

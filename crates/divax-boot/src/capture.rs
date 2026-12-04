@@ -13,9 +13,10 @@ use divax_gfx::stream::{
 use divax_rt::GuestMemory;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 /// A patched program handle's description.
 #[derive(Debug, Clone)]
@@ -86,6 +87,10 @@ struct KeptEntry {
     blob: Blob,
     data: Arc<Vec<u8>>,
     used: u64,
+    /// Frames in a row it was found unchanged.
+    stable: u8,
+    /// Write-watch epoch ([`divax_rt::watch`]) since which the data is known unchanged.
+    watched: Option<u64>,
 }
 
 #[derive(Default)]
@@ -116,10 +121,14 @@ struct Capture {
     surfaces: BTreeMap<u32, u64>,
     /// Data problems already reported.
     reported: BTreeSet<String>,
+    /// Direct mode: frames given to the renderer whose GPU work the engine has not waited for.
+    in_flight: std::collections::VecDeque<u64>,
 }
 
 /// Frames a texture or static buffer is kept for after it was last used.
 const KEPT_FRAMES: u64 = 120;
+/// Frames a kept buffer must stay the same before it is write-watched instead of hashed.
+const STABLE_FRAMES: u8 = 2;
 /// Upper RAM budget for live-capture kept buffers/textures (important for 8 GB systems).
 const KEPT_MAX_BYTES: usize = 128 << 20;
 
@@ -150,11 +159,6 @@ impl divax_gfx::raster::Store for LiveFrame {
 /// How many more frames the renderer has asked for.
 static WANTED: AtomicU32 = AtomicU32::new(0);
 
-/// Ask for one more frame, the next that starts and is not asked for already.
-pub fn request_live() {
-    WANTED.fetch_add(1, Ordering::Release);
-}
-
 /// Ensure at least `min` upcoming frames are requested from the live capture loop.
 pub fn request_live_min(min: u32) {
     WANTED.fetch_max(min, Ordering::AcqRel);
@@ -165,6 +169,172 @@ pub fn enable_live() -> Receiver<LiveFrame> {
     let (send, receive) = std::sync::mpsc::channel();
     capture().live = Some(send);
     receive
+}
+
+// ---- direct mode ---------------------------------------------------------------------------
+//
+// The GPU reads the game's memory itself (one buffer over the whole guest space, no copy), the
+// way the Vita's GPU does: a frame carries addresses, not data. The engine rotates what it
+// writes per frame through three buffers, so before it starts frame k+1 the GPU must be done
+// with frame k-2: the
+// display-queue entry of frame k waits for that ([`end_frame`]).
+//
+// Measured: the engine's per-frame vertex ring has three parts it takes in turn (`0xa2700030`,
+// `0xa2800030`, `0xa2900030`, then the first again), so frame k+1 overwrites what frame k-2
+// drew from: the GPU may still be on frame k-1 then. `DIVAX_FRAMES_AHEAD=1` waits for k-1.
+
+static DIRECT: AtomicBool = AtomicBool::new(false);
+static GUEST: OnceLock<GuestMemory> = OnceLock::new();
+
+/// Frames whose GPU work is done (or which were dropped unrendered), until the engine has waited.
+fn done() -> &'static (Mutex<BTreeSet<u64>>, Condvar) {
+    static D: OnceLock<(Mutex<BTreeSet<u64>>, Condvar)> = OnceLock::new();
+    D.get_or_init(|| (Mutex::new(BTreeSet::new()), Condvar::new()))
+}
+
+/// Frames the GPU may still be drawing when the engine starts the next one.
+fn frames_ahead() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("DIVAX_FRAMES_AHEAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=2).contains(n))
+            .unwrap_or(2)
+    })
+}
+
+/// Draw from guest memory directly: every frame goes to the renderer, with no data copied.
+pub fn enable_direct() {
+    DIRECT.store(true, Ordering::Release);
+}
+
+pub(crate) fn direct() -> bool {
+    DIRECT.load(Ordering::Acquire)
+}
+
+/// The guest space (host base, size) once the game has drawn.
+pub fn guest_region() -> Option<(*mut u8, usize)> {
+    GUEST.get().map(|m| (m.base(), m.size()))
+}
+
+/// The renderer is done with frame `index`: the GPU finished it, or it was dropped.
+pub fn frame_done(index: u64) {
+    let (set, changed) = done();
+    set.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+    changed.notify_all();
+}
+
+/// Wait until frame `index` is done. A renderer that stops answering (window closed, an error)
+/// must not hang the game: after a while it goes on.
+fn wait_done(index: u64) {
+    let (set, changed) = done();
+    let mut s = set.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    while !s.contains(&index) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                eprintln!("[gxm] kare {index}: GPU 250 ms içinde bitirmedi, beklenmeden devam");
+            }
+            break;
+        }
+        s = changed
+            .wait_timeout(s, deadline - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    *s = s.split_off(&(index + 1));
+}
+
+/// A texture's contents' version: the same number while its memory is unchanged.
+///
+/// Not write-watched: protecting pages the GPU has mapped makes it rebuild its page tables, a
+/// half-second stall. Checked at its first use in a frame instead: a sparse sample every frame
+/// catches a texture loaded over another at once; a full hash, every frame for textures seen
+/// changing (movie pictures, glyph atlases) and every [`FULL_EVERY`] frames for the rest, catches
+/// small edits.
+pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
+    struct Entry {
+        version: u64,
+        hash: u64,
+        sample: u64,
+        frame: u64,
+        next_full: u64,
+        changes: u32,
+        changed: u64,
+    }
+    const FULL_EVERY: u64 = 60;
+    /// Frames unchanged before a changing texture is checked like the rest again.
+    const CALM: u64 = 300;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static T: OnceLock<Mutex<HashMap<(u32, u32), Entry>>> = OnceLock::new();
+    let Some(mem) = GUEST.get() else {
+        return 0;
+    };
+    let Some(bytes) = mem.slice(address, size) else {
+        return 0;
+    };
+    let mut t = T
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if t.len() > 8192 {
+        t.retain(|_, e| frame.saturating_sub(e.frame) <= KEPT_FRAMES);
+    }
+    // Spread the full checks of textures over frames.
+    let jitter = u64::from(address >> 12) % FULL_EVERY;
+    if let Some(e) = t.get_mut(&(address, size)) {
+        if e.frame == frame {
+            return e.version;
+        }
+        e.frame = frame;
+        let sample = sample_hash(bytes);
+        let changing = e.changes >= 2 && frame.saturating_sub(e.changed) < CALM;
+        if changing || sample != e.sample || frame >= e.next_full {
+            e.next_full = frame + FULL_EVERY;
+            let hash = divax_gfx::fast_hash(bytes);
+            if hash != e.hash {
+                e.hash = hash;
+                e.version = NEXT.fetch_add(1, Ordering::Relaxed);
+                e.changes = e.changes.saturating_add(1);
+                e.changed = frame;
+            }
+        }
+        e.sample = sample;
+        return e.version;
+    }
+    let version = NEXT.fetch_add(1, Ordering::Relaxed);
+    t.insert(
+        (address, size),
+        Entry {
+            version,
+            hash: divax_gfx::fast_hash(bytes),
+            sample: sample_hash(bytes),
+            frame,
+            next_full: frame + 1 + jitter,
+            changes: 0,
+            changed: 0,
+        },
+    );
+    version
+}
+
+/// A hash of every 1024th word of `bytes`, and the last: cheap, and different for nearly any
+/// new picture.
+fn sample_hash(bytes: &[u8]) -> u64 {
+    let mut h = bytes.len() as u64;
+    for at in (0..bytes.len().saturating_sub(7))
+        .step_by(1024)
+        .chain([bytes.len().saturating_sub(8)])
+    {
+        if let Some(w) = bytes.get(at..at + 8) {
+            let w = u64::from_le_bytes(w.try_into().unwrap_or_default());
+            h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(27);
+        }
+    }
+    h
 }
 
 fn capture() -> MutexGuard<'static, Capture> {
@@ -190,6 +360,34 @@ fn dump_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("divax-dump"))
 }
 
+/// Where the programs the game registers are kept (the shader cache's `programs`), if anywhere.
+static PROGRAM_DIR: OnceLock<PathBuf> = OnceLock::new();
+static REGISTERED: AtomicU64 = AtomicU64::new(0);
+
+/// Keep every program the game registers in `dir`, as `<hash>.gxp`.
+pub fn keep_programs_in(dir: PathBuf) {
+    let _ = PROGRAM_DIR.set(dir);
+}
+
+/// How many programs the game has registered so far.
+pub fn registered_programs() -> u64 {
+    REGISTERED.load(Ordering::Relaxed)
+}
+
+/// The game registered the program at `header` with a shader patcher.
+pub(crate) fn registered(mem: &GuestMemory, header: u32) {
+    let hash = gxp_hash(mem, header);
+    REGISTERED.fetch_add(1, Ordering::Relaxed);
+    if let Some(dir) = PROGRAM_DIR.get() {
+        let file = dir.join(format!("{hash:016x}.gxp"));
+        if !file.is_file()
+            && let Some(bytes) = capture().gxp.get(&hash).cloned()
+        {
+            let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(file, bytes.as_slice()));
+        }
+    }
+}
+
 /// The GXP at `header`: its hash, keeping its bytes for dumps.
 fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
     let size = mem
@@ -212,7 +410,7 @@ fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
 }
 
 /// A vertex program patched from `gxp` with `count` 8-byte attributes and 4-byte streams.
-pub fn patched_vertex(mem: &GuestMemory, handle: u32, gxp: u32, attributes: &[u8], streams: &[u8]) {
+pub(crate) fn patched_vertex(mem: &GuestMemory, handle: u32, gxp: u32, attributes: &[u8], streams: &[u8]) {
     let hash = gxp_hash(mem, gxp);
     let attributes = attributes
         .as_chunks::<8>()
@@ -246,7 +444,7 @@ pub fn patched_vertex(mem: &GuestMemory, handle: u32, gxp: u32, attributes: &[u8
     );
 }
 
-pub fn patched_fragment(
+pub(crate) fn patched_fragment(
     mem: &GuestMemory,
     handle: u32,
     gxp: u32,
@@ -267,17 +465,17 @@ pub fn patched_fragment(
     );
 }
 
-pub fn released(handle: u32) {
+pub(crate) fn released(handle: u32) {
     capture().patched.remove(&handle);
 }
 
 /// Change the state of context `ctx` for the draws that follow.
-pub fn with_state(ctx: u32, f: impl FnOnce(&mut ContextState)) {
+pub(crate) fn with_state(ctx: u32, f: impl FnOnce(&mut ContextState)) {
     f(capture().contexts.entry(ctx).or_default());
 }
 
 /// `sceGxmBeginScene`: a new scene on `color` (and `depth`).
-pub fn begin_scene(color: ColorSurface, depth: Option<DepthSurface>) {
+pub(crate) fn begin_scene(color: ColorSurface, depth: Option<DepthSurface>) {
     let mut c = capture();
     let now = c.next;
     // Only what the live renderer will draw: frames it is not given are not there to sample.
@@ -292,7 +490,7 @@ pub fn begin_scene(color: ColorSurface, depth: Option<DepthSurface>) {
     c.scene_open = true;
 }
 
-pub fn end_scene() {
+pub(crate) fn end_scene() {
     capture().scene_open = false;
 }
 
@@ -491,11 +689,32 @@ fn kept_buffer(
 ) -> Option<Blob> {
     let now = c.next;
     let recording = c.recording.as_mut()?;
+    // Not written since it was last read: no need to hash it again.
+    if let Some(entry) = c.kept.get_mut(&key)
+        && let Some(epoch) = entry.watched
+        && !divax_rt::watch::written_since(mem, key.0, key.1, epoch)
+    {
+        entry.used = now;
+        recording.data.insert(entry.blob.hash, entry.data.clone());
+        if cache_in_frame {
+            recording.cached.insert(key, entry.blob);
+        }
+        return Some(entry.blob);
+    }
+    // Data that stayed the same for a few frames is watched from here on. The pages are made
+    // read-only before they are read, so that no write after the read goes unseen.
+    let watched = if c.kept.get(&key).is_some_and(|e| e.stable >= STABLE_FRAMES) {
+        divax_rt::watch::protect(mem, key.0, key.1)
+    } else {
+        None
+    };
     let slice = mem.slice(key.0, key.1)?;
     let hash = fast_hash64(slice);
     let (blob, data) = match c.kept.get_mut(&key) {
         Some(entry) if entry.blob.hash == hash => {
             entry.used = now;
+            entry.stable = entry.stable.saturating_add(1);
+            entry.watched = watched;
             (entry.blob, entry.data.clone())
         }
         old => {
@@ -515,6 +734,8 @@ fn kept_buffer(
                     blob,
                     data: data.clone(),
                     used: now,
+                    stable: 0,
+                    watched,
                 },
             );
             (blob, data)
@@ -527,7 +748,7 @@ fn kept_buffer(
     Some(blob)
 }
 
-pub fn draw(mem: &GuestMemory, call: DrawCall) {
+pub(crate) fn draw(mem: &GuestMemory, call: DrawCall) {
     let mut c = capture();
     let v_hash = match c.patched.get(&call.vertex_program) {
         Some(Patched::Vertex(v)) => Some(v.hash),
@@ -542,6 +763,13 @@ pub fn draw(mem: &GuestMemory, call: DrawCall) {
         c.frame_new_programs += usize::from(c.seen_programs.insert(h));
     }
     let dumping = c.dump.contains(&c.next);
+    let direct = direct() && !dumping;
+    if direct {
+        GUEST.get_or_init(|| mem.view());
+        if c.recording.is_none() {
+            c.recording = Some(Recording::default());
+        }
+    }
     if !dumping && c.recording.is_none() {
         return;
     }
@@ -575,7 +803,9 @@ pub fn draw(mem: &GuestMemory, call: DrawCall) {
         state,
         data: Vec::new(),
     };
-    draw.data = draw_data(&mut c, mem, &draw);
+    if !direct {
+        draw.data = draw_data(&mut c, mem, &draw);
+    }
     if !c.scene_open || c.frame.scenes.is_empty() {
         c.frame.scenes.push(Scene::default());
     }
@@ -585,7 +815,7 @@ pub fn draw(mem: &GuestMemory, call: DrawCall) {
 }
 
 /// A display-queue entry: the frame ends. Dumped if asked for.
-pub fn end_frame(index: u64, displayed: u32) {
+pub(crate) fn end_frame(index: u64, displayed: u32) {
     let mut c = capture();
     let mut frame = std::mem::take(&mut c.frame);
     let draws = std::mem::take(&mut c.frame_draws);
@@ -643,6 +873,21 @@ pub fn end_frame(index: u64, displayed: u32) {
         if c.live.as_ref().is_some_and(|l| l.send(live).is_err()) {
             c.live = None;
         }
+    }
+    if direct() && c.live.is_some() {
+        // Every frame goes to the renderer. Before the engine writes the next frame, the GPU
+        // must be done with the frame whose buffers that one reuses ([`frames_ahead`]).
+        c.in_flight.push_back(index);
+        let mut wait = Vec::new();
+        while c.in_flight.len() > frames_ahead() {
+            wait.extend(c.in_flight.pop_front());
+        }
+        c.recording = Some(Recording::default());
+        drop(c);
+        for p in wait {
+            wait_done(p);
+        }
+        return;
     }
     let wanted = || WANTED.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     if c.live.is_some() && wanted().is_ok() {
@@ -711,6 +956,31 @@ mod tests {
                 "single-byte change at offset {offset} must change fast_hash64"
             );
         }
+    }
+
+    #[test]
+    fn a_texture_loaded_over_another_has_a_new_version_at_once_and_an_edit_within_a_while() {
+        let mem = GuestMemory::new(1 << 20).unwrap();
+        let _ = GUEST.set(mem.view());
+        let mem = GUEST.get().unwrap();
+        let (address, size) = (0x1_0000u32, 0x4_0000u32);
+        let write = |at: u32, v: u8| unsafe { *mem.base().add(at as usize) = v };
+        for i in 0..size {
+            write(address + i, (i % 251) as u8);
+        }
+        let v0 = texture_version(address, size, 1);
+        assert_eq!(texture_version(address, size, 1), v0);
+        assert_eq!(texture_version(address, size, 2), v0);
+        // Another picture: every byte differs.
+        for i in 0..size {
+            write(address + i, (i % 241) as u8 ^ 0x5a);
+        }
+        let v1 = texture_version(address, size, 3);
+        assert_ne!(v1, v0);
+        // One byte that no sample reads: seen by the next full check.
+        write(address + 5, 0xee);
+        let seen = (4..4 + 61).any(|f| texture_version(address, size, f) != v1);
+        assert!(seen);
     }
 
     #[test]

@@ -1,140 +1,210 @@
 <p align="center">
   <strong>DivaX Native</strong><br>
-  <em>Clean-room PS Vita ARMv7/Thumb-2 static recompiler, HLE runtime, and Metal renderer in 100% Rust.</em>
+  <em>Project DIVA X (PS Vita) statically recompiled to native Rust, running on Apple Silicon with Metal.</em>
 </p>
 
 <p align="center">
   <img alt="language" src="https://img.shields.io/badge/rust-100%25-orange">
   <img alt="graphics" src="https://img.shields.io/badge/graphics-Metal%20%C2%B7%20VideoToolbox-teal">
-  <img alt="platforms" src="https://img.shields.io/badge/platforms-macOS%20Apple%20Silicon%20%C2%B7%20Windows%20%C2%B7%20Linux-lightgrey">
+  <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey">
   <img alt="licence" src="https://img.shields.io/badge/licence-GPL--2.0--or--later-green">
 </p>
 
 ---
 
-> **Notice — Bring Your Own Game (No Game Assets Included)**
->
-> This repository contains **zero** copyrighted game files, ROMs, encrypted packages, system firmware, or proprietary Sony decryption keys. You must provide your own legally dumped/owned PS Vita game files (`eboot.elf` + decrypted `app0/` + modules, or your own `.pkg` / `work.bin` alongside user-supplied keys via `DIVAX_KEYS_FILE`) to statically recompile and run a title.
+> **Bring your own game.** This repository contains no game files, packages, firmware or
+> decryption keys. You install the game from your own European `.pkg`, its licence (`work.bin`)
+> and your own key file. Everything that is derived from the game stays on your Mac.
 
-> **Not Affiliated / Legal Disclaimer**
->
-> DivaX Native is an independent, clean-room static recompilation and research project. It is **not affiliated with, endorsed by, sponsored by, or associated with** Sony Interactive Entertainment Inc., SEGA Corporation, Crypton Future Media, Inc., or any other game publisher or rights holder. "PlayStation", "PS Vita", "DualSense", "Xbox", and "Nintendo Switch" are trademarks of their respective owners.
-
----
-
-## Overview
-
-DivaX Native translates PS Vita ARMv7 / Thumb-2 / VFPv3 / NEON executables into native Rust source code (`unsafe fn` per discovered guest function), links them against a clean-room Rust HLE runtime and Metal GPU backend, and runs them natively on macOS Apple Silicon at higher internal resolutions (`1×–6×`) and 60 / 120 fps.
-
-### Key Features
-
-- **Static Recompilation Pipeline (`divax-analyze`, `divax-codegen`, `divax-rt`)**
-  - Discovers functions from ELF exports, direct/indirect calls, prologues, and jump tables (`tbb`/`tbh`).
-  - Decodes Thumb-2, ARMv7, scalar VFPv3, Advanced SIMD (NEON), and atomic exclusives (`LDREX`/`STREX`/`CLREX`) into IR and emits compilable Rust crates.
-  - Cross-checked against a reference interpreter and differential round-trip execution tests.
-- **Clean-Room HLE Runtime (`divax-boot`)**
-  - Host implementations of kernel threads, mutexes/lw-mutexes, condvars, semaphores, memory blocks, `SceIo` / `SceFios2`, `SceCtrl`, `SceDisplay`, `SceGxm`, `SceAudio`, `SceNgs`, `SceJpeg`, and `SceAppUtil`/`SceSaveDataDialog`.
-  - Hardware-accelerated H.264 video decoding on macOS via `VideoToolbox.framework` + `CoreMedia` + `CoreVideo` (`sceAvcdec*` + `sceGxmTransferCopy`).
-- **Metal GPU Renderer (`divax-gfx`, `divax-metal`)**
-  - Translates Vita USSE shaders into Metal Shading Language (`MSL`) with safe NaN/Inf math mode.
-  - Hardware `BC1` / `BC2` / `BC3` unswizzling, `YUV420P2` / `YUV420P3` video texture decoding (BT.601 & BT.709), LRU texture & static buffer caches, and `--low-end` memory budgets.
-- **Ultra-Low Latency Input & PlayStation-Remapped Gamepad Support (`divax-cli`)**
-  - Lock-free atomic rising-edge input latching (`0 ms` release latency) and `5 ms` AudioQueue slices (`15 ms` ring).
-  - Native macOS `GameController.framework` 1000 Hz polling with automatic PlayStation positional button remapping across **DualSense / DualShock**, **Xbox**, and **Nintendo Switch** controllers (`--gamepad-layout <auto|ps|xbox|switch>`).
+> **Not affiliated.** DivaX Native is an independent research project. It is not affiliated with,
+> endorsed by or associated with Sony Interactive Entertainment, SEGA or Crypton Future Media.
+> "PlayStation" and "PS Vita" are trademarks of their owners.
 
 ---
 
-## Workspace Structure
+## What it is
 
-| Crate | Purpose |
+DivaX Native turns the PS Vita game *Hatsune Miku: Project DIVA X* (European release, `PCSB01007`)
+into a native macOS program:
+
+- **No emulation.** All 20,968 guest functions (the game, `libc` and `libfios2`) are translated
+  ahead of time into Rust and compiled for Apple Silicon. Nothing is interpreted at run time.
+- **No HLE.** The PS Vita system layer is gone. The engine's own subsystems are rewritten in Rust
+  and linked in place of their recompiled code:
+  - graphics device, shaders and textures;
+  - sound mixer;
+  - threads and locks;
+  - files and save data;
+  - input and timers.
+
+  Every import stub is either linked to a bundled module or bound to native code. A stub that is
+  neither stops the run instead of being emulated. A full play session makes zero system calls.
+- **Metal renderer.** The game's USSE shaders are translated to Metal Shading Language. It renders
+  at 1×–6× the Vita's 960 × 544, at 60 FPS, or 120 / unlimited FPS during songs.
+- **Shader cache.** Shaders are prepared at install time and compiled before the first frame, so
+  gameplay does not stutter on new effects.
+- **Hardware movies.** H.264 movies are decoded with VideoToolbox.
+
+## Requirements
+
+- A Mac with Apple Silicon (M1 or later), macOS 13 or later.
+- The Rust toolchain from [rustup.rs](https://rustup.rs). The game is compiled on your Mac during
+  installation.
+- Free disk space of twice the package size plus 6 GB during installation (about 2.6 GB
+  afterwards).
+- Your own files:
+
+  | File | What it is |
+  | :--- | :--- |
+  | `*.pkg` | The European base game, version 1.00 (content ID `EP…`, title `PCSB01007`) |
+  | `work.bin` (or `.rif`) | The licence for that package |
+  | `keys.txt` | Your PKG and SELF decryption keys, as `key = value` lines |
+
+  The launcher looks for `keys.txt` next to the package or the licence and keeps a copy in the data
+  folder, so the install form asks only for the package and the licence.
+
+## Quick start
+
+```sh
+./scripts/bundle-macos.sh
+open "target/DivaX Native.app"
+```
+
+1. **Install:** choose the package and the licence, then press **Install**. The steps are listed
+   under "How installation works"; most of the time goes to the native build.
+2. **Library:** press **Play**. Saves are backed up after every session and can be restored from
+   this page.
+3. **Graphics and Controls:** set resolution, frame rate, VSync, gamepad layout and dead zone. The
+   game reads them when it starts.
+
+The same installation can run without the launcher:
+
+```sh
+./target/release/divaxctl install --pkg game.pkg --license work.bin
+./target/release/divaxctl install --rebuild    # rebuild only, e.g. after updating DivaX
+```
+
+## How installation works
+
+| # | Stage | What happens |
+| :-: | :--- | :--- |
+| 0 | Check | The package's plaintext header is read; only the European v1.00 base game is accepted. The licence must match it. |
+| 1 | Extract | The package's files are unpacked (still PFS-encrypted). |
+| 2 | Decrypt files | The application tree is decrypted with the licence's key. |
+| 3 | Decrypt program | `eboot.bin` and the bundled modules become plain ELF files. |
+| 4 | Recompile | The analyser finds every function; the code generator writes a Rust workspace. |
+| 5 | Build | `cargo` compiles that workspace with the DivaX runtime into one native program. |
+| 6 | Finish | The program is put in place and the build tree is removed. |
+| 7 | Shader cache | The game boots once without a window to collect its shader programs, and every known shader variant is compiled. |
+
+Everything goes to `~/Library/Application Support/DivaXNative/`:
+
+| Path | Contents |
 | :--- | :--- |
-| [`crates/divax-core`](crates/divax-core) | Shared configuration (`Settings`, `GamepadLayout`, `ResolutionMode`) and display/path helpers |
-| [`crates/divax-container`](crates/divax-container) | Clean-room PKG, PFS, SELF, SFO, and RIF readers (external keys via `DIVAX_KEYS_FILE`) |
-| [`crates/divax-loader`](crates/divax-loader) | ELF32 ARM loader, relocation patcher, and VitaSDK NID resolver |
-| [`crates/divax-analyze`](crates/divax-analyze) | Function discovery and ARMv7/Thumb-2 decoding |
-| [`crates/divax-codegen`](crates/divax-codegen) | IR lowering, liveness analysis, and Rust source emitter |
-| [`crates/divax-rt`](crates/divax-rt) | 4 GiB flat guest memory, `Cpu` state, ALU, VFPv3, and NEON semantics |
-| [`crates/divax-boot`](crates/divax-boot) | HLE OS/hardware services, GXM capture, VideoToolbox H.264, and audio/input pacing |
-| [`crates/divax-gfx`](crates/divax-gfx) | GXP parser, USSE-to-MSL translator, texture decoders, and software reference renderer |
-| [`crates/divax-metal`](crates/divax-metal) | Metal GPU renderer and `CAMetalLayer` presentation backend |
-| [`crates/divax-audio`](crates/divax-audio) | Low-latency macOS `AudioQueue` output |
-| [`crates/divax-ui`](crates/divax-ui) | Slint desktop launcher UI |
-| [`crates/divax-cli`](crates/divax-cli) | `divaxctl` CLI, live window loop, and `GameController` gamepad daemon |
+| `library/PCSB01007/` | The decrypted game, the native program and the shader cache |
+| `vita/ux0/user/00/savedata/` | Save data |
+| `backups/` | Save backups |
+| `config.toml` | Settings |
+| `logs/` | One log per install and per game session |
 
----
+## Architecture
 
-## Getting Started (Add Your Own Game)
+```
+ .pkg + work.bin ──► divax-container ──► divax-loader ──► divax-analyze ──► divax-codegen
+                     (PKG/PFS/SELF)      (ELF, NIDs,      (functions,       (IR → Rust,
+                                          relocations)     jump tables)      one fn each)
+                                                                                │
+                                                                                ▼
+ ┌──────────────────────────── the native program (cargo build) ─────────────────────────────┐
+ │ generated game code ──calls──► divax-native  (engine subsystems, system layer)            │
+ │        │                           │                                                      │
+ │        ▼                           ▼                                                      │
+ │ divax-rt  (guest memory,     divax-boot  (loader, platform: files, threads, display,      │
+ │  CPU state, ALU/VFP/NEON,     input, movies, GXM frontend)                                │
+ │  dispatch)                         │                                                      │
+ │                                    ▼                                                      │
+ │                      divax-gfx ──► divax-metal (USSE → MSL, Metal, shader cache)          │
+ │                      divax-audio (Core Audio output)                                      │
+ └───────────────────────────────────────────────────────────────────────────────────────────┘
+          ▲
+ divax-ui (Slint launcher) ──► divaxctl install / the program's `run` and `precache`
+```
 
-### 1. Prerequisites
+### Crates
 
-- **macOS (Apple Silicon)** with Xcode Command Line Tools (for Metal, VideoToolbox, CoreMedia, CoreVideo, and GameController frameworks)
-- **Rust 1.88+** (`rustup` stable toolchain)
+| Crate | Role |
+| :--- | :--- |
+| [`divax-container`](crates/divax-container) | PKG, PFS, SELF, SFO and RIF readers. Keys come only from the user's key file. |
+| [`divax-loader`](crates/divax-loader) | ELF32 loading, SCE module info, NID imports and exports, relocations. |
+| [`divax-analyze`](crates/divax-analyze) | Function discovery over ARM and Thumb-2: calls, prologues, jump tables. |
+| [`divax-codegen`](crates/divax-codegen) | Decoder, IR, reference interpreter and Rust emitter for Thumb-2, ARMv7, VFPv3 and NEON. |
+| [`divax-rt`](crates/divax-rt) | Guest address space, CPU state, the shared ALU/VFP/NEON semantics, call dispatch. |
+| [`divax-native`](crates/divax-native) | The native layer: the engine's graphics device, shaders, sound, sync, files, memory, save data, ULT, kernel and the remaining system calls. |
+| [`divax-boot`](crates/divax-boot) | Boots the program: loads modules, binds every import, runs `module_start`; implements the platform the native layer calls (files, threads, display pacing, input, movies, GXM frontend). |
+| [`divax-gfx`](crates/divax-gfx) | GXP parser, USSE → MSL translator, texture decoders, a software reference renderer. |
+| [`divax-metal`](crates/divax-metal) | Metal renderer, window layer and the persistent shader cache. |
+| [`divax-audio`](crates/divax-audio) | Low-latency Core Audio output. |
+| [`divax-core`](crates/divax-core) | Settings, paths, install layout, save backups. |
+| [`divax-cli`](crates/divax-cli) | `divaxctl` (install, inspect, recompile) and the game program's entry point (`run`, `precache`, window, gamepad). |
+| [`divax-ui`](crates/divax-ui) | The Slint launcher. |
 
-### 2. Build the Toolchain
+### Design notes
+
+- **One function per guest function.** Calls inside a module are direct Rust calls; indirect
+  calls and calls between modules go through a table lookup. Guest returns are Rust returns.
+- **Native replacements keep the guest's symbols.** A replaced engine function (`g_<address>`) is
+  left out of the generated code, so every caller lands in `divax-native`. Import stubs are bound
+  by address the same way.
+- **Timing without patches.** During a song the dance, stage and notes follow the music's
+  clock, so 120 and unlimited FPS keep songs at the right speed without changing game code.
+  The menus step much of their animation once a frame, and the movie player only takes a
+  picture when frames are at least 16.7 ms apart, so outside songs the game always runs at
+  60 FPS. A song counts as playing while the engine's PV clock advances (it asks for the
+  refresh rate from one known call site).
+- **Shader cache.** Every pipeline the renderer builds is recorded with its inputs (programs,
+  vertex layout, blend state, surface format) in `library/PCSB01007/shaders/`. At start-up all
+  recorded variants are compiled before the first frame. A seed list of known variants ships with
+  DivaX; it holds only hashes and pipeline state, no game data.
+
+More detail: [`docs/NATIVE.md`](docs/NATIVE.md) (the native layer, step by step, with
+measurements) and [`docs/PLAN.md`](docs/PLAN.md) (the recompiler).
+
+## Running from the command line
+
+```sh
+P="$HOME/Library/Application Support/DivaXNative/library/PCSB01007"
+cd "$P" && ./bin/divax run --file exec/eboot.elf --app app0 --modules exec/modules --window
+```
+
+| Option | Meaning |
+| :--- | :--- |
+| `--window` | Open the Metal window (otherwise the game runs headless) |
+| `--fps <60\|120\|0>` | Frame rate; `0` is unlimited (up to 240) |
+| `--scale <auto\|1..6>` | Render scale (1× = 960 × 544) |
+| `--fullscreen` | Start in full screen (F11 or ⌃⌘F toggles) |
+| `--no-vsync` | Turn VSync off |
+| `--low-end` | 1× and smaller GPU caches |
+| `--gamepad-layout <auto\|ps\|xbox\|switch>` | Button layout |
+
+Diagnostics:
+
+| Variable | Effect |
+| :--- | :--- |
+| `DIVAX_LOG_FPS=1` | Log the frame rate once a second |
+| `DIVAX_SHADER_CACHE=0` | Do not use the shader cache |
+| `DIVAX_TRACE_VIDEO=1` | Log movie decoding and pacing |
+| `DIVAX_TRACE_SOUND=1` | Log the sound system's voices |
+
+## Development
 
 ```sh
 cargo build --release
+cargo test --workspace --release
 ```
 
-Verify the workspace tests:
+After changing `divax-native`, `divax-boot`, `divax-rt` or `divax-metal`, rebuild the installed
+game with `divaxctl install --rebuild`. The game program links those crates.
 
-```sh
-cargo test --workspace
-```
+## Licence
 
-### 3. Prepare Your Own Game Files
-
-Provide your own legally dumped/decrypted PS Vita game files in a working directory (outside this repository):
-- Decrypted executable ELF (`eboot.elf`)
-- Decrypted application tree (`app0/` directory)
-- Game/system modules (`modules/` directory, if applicable)
-
-*(If you are starting from your own `.pkg` and `work.bin`, you can supply container keys externally via `DIVAX_KEYS_FILE=/path/to/keys.toml` and use `divaxctl decrypt`, `divaxctl pfs`, and `divaxctl self`.)*
-
-### 4. Statically Recompile Your Game
-
-Generate a standalone Rust workspace from your game's `eboot.elf`:
-
-```sh
-./target/release/divaxctl recompile \
-  --file /path/to/your/eboot.elf \
-  --modules /path/to/your/modules \
-  --out /tmp/divax-recomp
-```
-
-Build the generated native binary (`-j 3` is recommended on 8 GB Macs):
-
-```sh
-cargo build --release -j 3 --manifest-path /tmp/divax-recomp/Cargo.toml
-```
-
-### 5. Run Natively
-
-Launch the statically recompiled binary in windowed mode with Metal rendering, 60 fps pacing, automatic scaling, and PlayStation-remapped gamepad support:
-
-```sh
-/tmp/divax-recomp/target/release/divax run \
-  --file /path/to/your/eboot.elf \
-  --app /path/to/your/app0 \
-  --modules /path/to/your/modules \
-  --window --fps 60 --scale auto --gamepad-layout auto
-```
-
-#### Useful Runtime Flags & Environment Variables
-
-| Option / Env | Description |
-| :--- | :--- |
-| `--window` | Open native macOS Metal window |
-| `--fps <N>` | Target display cadence (`60`, `120`, or `0` for unlimited) |
-| `--scale <auto\|1..6>` | Internal render resolution multiplier (`1×` = 960×544, `2×` = 1920×1088) |
-| `--low-end` | Lower GPU texture (`128 MiB`) and static buffer (`32 MiB`) cache budgets at `1×` |
-| `--no-vsync` | Disable display sync for minimum possible frame latency |
-| `--gamepad-layout <auto\|ps\|xbox\|switch>` | Force or auto-detect PlayStation positional button mapping (`DIVAX_GAMEPAD_LAYOUT`) |
-| `--software` | Force CPU reference renderer instead of Metal |
-| `DIVAX_UX0=/path/to/ux0` | Override virtual `ux0:` save/user data directory |
-
----
-
-## License
-
-Licensed under **GPL-2.0-or-later**. See [`Cargo.toml`](Cargo.toml).
+GPL-2.0-or-later. See [`Cargo.toml`](Cargo.toml).

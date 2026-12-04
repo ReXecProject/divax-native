@@ -5,15 +5,25 @@
 //! programs from the GXP binaries themselves. Drawing is recorded, not rendered: turning scenes
 //! into Vulkan work is M5/M6. Semantics and error codes follow Vita3K's `modules/SceGxm`.
 
-use crate::hle::{guest_call, read_u32, write_u32};
+use divax_native::guest::abi::{read_u32, write_u32};
+use crate::runtime::guest_call;
+pub use divax_native::gfx::Object;
+
+fn rd(mem: &GuestMemory, addr: u32) -> u32 {
+    mem.read_u32(addr).unwrap_or(0)
+}
+
+fn wr(mem: &mut GuestMemory, addr: u32, value: u32) {
+    let _ = mem.write_u32(addr, value);
+}
 use divax_rt::{Cpu, GuestMemory};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
-pub const SCE_GXM_ERROR_UNINITIALIZED: u32 = 0x805B_0000;
-pub const SCE_GXM_ERROR_ALREADY_INITIALIZED: u32 = 0x805B_0001;
-pub const SCE_GXM_ERROR_INVALID_VALUE: u32 = 0x805B_0003;
-pub const SCE_GXM_ERROR_INVALID_POINTER: u32 = 0x805B_0004;
+pub(crate) const SCE_GXM_ERROR_UNINITIALIZED: u32 = 0x805B_0000;
+pub(crate) const SCE_GXM_ERROR_ALREADY_INITIALIZED: u32 = 0x805B_0001;
+pub(crate) const SCE_GXM_ERROR_INVALID_VALUE: u32 = 0x805B_0003;
+pub(crate) const SCE_GXM_ERROR_INVALID_POINTER: u32 = 0x805B_0004;
 
 /// `SceGxmInitializeParams`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,26 +94,42 @@ pub struct Context {
 /// `SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE`.
 const MINIMUM_CONTEXT_HOST_MEM_SIZE: u32 = 2048;
 
-pub fn gxm() -> MutexGuard<'static, Gxm> {
+pub(crate) fn gxm() -> MutexGuard<'static, Gxm> {
     static GXM: OnceLock<Mutex<Gxm>> = OnceLock::new();
     GXM.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// `int sceGxmInitialize(const SceGxmInitializeParams *params)`.
-pub fn initialize(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let p = cpu.r[0];
+/// Signalled each time the display queue shows an entry. Waiters block on it instead of polling:
+/// a short `sleep` can run milliseconds long on macOS, which made the game's frames (and the movie
+/// player's clock, read right after) come at uneven times.
+fn display_shown() -> &'static Condvar {
+    static SHOWN: Condvar = Condvar::new();
+    &SHOWN
+}
+
+/// Block until `done` holds for the GXM state.
+fn wait_display(done: impl Fn(&Gxm) -> bool) {
+    let mut g = gxm();
+    while !done(&g) {
+        g = display_shown()
+            .wait_timeout(g, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+pub(crate) fn initialize_with(mem: &mut GuestMemory, p: u32) -> u32 {
     if p == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     let params = InitParams {
-        flags: read_u32(cpu, mem, p),
-        display_queue_max_pending: read_u32(cpu, mem, p + 4),
-        display_queue_callback: read_u32(cpu, mem, p + 8),
-        display_queue_callback_data_size: read_u32(cpu, mem, p + 12),
-        parameter_buffer_size: read_u32(cpu, mem, p + 16),
+        flags: rd(mem, p),
+        display_queue_max_pending: rd(mem, p + 4),
+        display_queue_callback: rd(mem, p + 8),
+        display_queue_callback_data_size: rd(mem, p + 12),
+        parameter_buffer_size: rd(mem, p + 16),
     };
     let flags_ok = matches!(params.flags, 0 | 0x1_0000 | 0x2_0000);
     let queue_ok = params.display_queue_max_pending * params.display_queue_callback_data_size
@@ -112,100 +138,106 @@ pub fn initialize(cpu: &mut Cpu, mem: &mut GuestMemory) {
             || (1..=16).contains(&params.display_queue_max_pending)
                 && params.display_queue_callback_data_size != 0);
     if !flags_ok || params.parameter_buffer_size & 0x3FFFF != 0 || !queue_ok {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
     let mut g = gxm();
     if g.params.is_some() {
-        cpu.r[0] = SCE_GXM_ERROR_ALREADY_INITIALIZED;
-        return;
+        return SCE_GXM_ERROR_ALREADY_INITIALIZED;
     }
     g.params = Some(params);
-    cpu.r[0] = 0;
+    0
 }
 
-/// `int sceGxmCreateContext(const SceGxmContextParams *params, SceGxmContext **context)`. The
-/// params are hostMem, hostMemSize, then (address, size) for the VDM, vertex, fragment and
-/// fragment USSE ring buffers, and the fragment USSE ring's offset. The context handle is the
-/// 8-byte aligned host memory, as on the console; its state is kept here.
-pub fn create_context(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (p, out) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn create_context_with(mem: &mut GuestMemory, p: u32, out: u32) -> u32 {
     if p == 0 || out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
-    let field = |cpu: &mut Cpu, i: u32| read_u32(cpu, mem, p + 4 * i);
-    let host = field(cpu, 0);
+    let field = |i: u32| rd(mem, p + 4 * i);
+    let host = field(0);
     if host == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
-    if field(cpu, 1) < MINIMUM_CONTEXT_HOST_MEM_SIZE {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+    if field(1) < MINIMUM_CONTEXT_HOST_MEM_SIZE {
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
     let context = Context {
-        vdm_ring: (field(cpu, 2), field(cpu, 3)),
-        vertex_ring: (field(cpu, 4), field(cpu, 5)),
-        fragment_ring: (field(cpu, 6), field(cpu, 7)),
-        fragment_usse_ring: (field(cpu, 8), field(cpu, 9), field(cpu, 10)),
+        vdm_ring: (field(2), field(3)),
+        vertex_ring: (field(4), field(5)),
+        fragment_ring: (field(6), field(7)),
+        fragment_usse_ring: (field(8), field(9), field(10)),
         ..Context::default()
     };
     let handle = (host + 7) & !7;
     gxm().contexts.insert(handle, context);
-    crate::hle::write_u32(cpu, mem, out, handle);
-    cpu.r[0] = 0;
+    wr(mem, out, handle);
+    0
 }
 
-pub fn destroy_context(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = gxm().contexts.remove(&cpu.r[0]).is_some();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_GXM_ERROR_INVALID_POINTER
-    };
-}
-
-pub fn terminate(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let mut g = gxm();
-    cpu.r[0] = if g.params.take().is_some() {
+pub(crate) fn terminate_driver() -> u32 {
+    if gxm().params.take().is_some() {
         0
     } else {
         SCE_GXM_ERROR_UNINITIALIZED
-    };
+    }
 }
 
-/// `int sceGxmMapMemory(void *base, SceSize size, SceGxmMemoryAttribFlags attr)`.
-pub fn map_memory(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (base, size) = (cpu.r[0], cpu.r[1]);
+/// Release a GXM object by handle (contexts, render targets and sync objects by address, USSE
+/// maps by base).
+pub(crate) fn destroy_object(kind: Object, handle: u32) -> u32 {
+    let mut g = gxm();
+    let (found, missing) = match kind {
+        Object::Context => (
+            g.contexts.remove(&handle).is_some(),
+            SCE_GXM_ERROR_INVALID_POINTER,
+        ),
+        Object::RenderTarget => (
+            g.render_targets.remove(&handle).is_some(),
+            SCE_GXM_ERROR_INVALID_POINTER,
+        ),
+        Object::SyncObject => (
+            g.sync_objects.remove(&handle),
+            SCE_GXM_ERROR_INVALID_POINTER,
+        ),
+        Object::VertexUsse => (
+            g.vertex_usse.remove(&handle).is_some(),
+            SCE_GXM_ERROR_INVALID_VALUE,
+        ),
+        Object::FragmentUsse => (
+            g.fragment_usse.remove(&handle).is_some(),
+            SCE_GXM_ERROR_INVALID_VALUE,
+        ),
+    };
+    if found { 0 } else { missing }
+}
+
+pub(crate) fn map_memory_at(base: u32, size: u32) -> u32 {
     if base == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     // 4 KiB granularity, as Vita3K: round the range out to whole pages.
     let start = base & !0xFFF;
     let end = (base + size + 0xFFF) & !0xFFF;
     gxm().mapped.insert(start, end - start);
-    cpu.r[0] = 0;
+    0
 }
 
-pub fn unmap_memory(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let base = cpu.r[0] & !0xFFF;
-    cpu.r[0] = if gxm().mapped.remove(&base).is_some() {
+pub(crate) fn unmap_memory_at(base: u32) -> u32 {
+    if gxm().mapped.remove(&(base & !0xFFF)).is_some() {
         0
     } else {
         SCE_GXM_ERROR_INVALID_VALUE
-    };
+    }
 }
 
-/// `int sceGxmMap{Vertex,Fragment}UsseMemory(void *base, SceSize size, unsigned *offset)`: the
-/// offset the USSE sees for the block. The real value is a GPU-side address nothing on the CPU
-/// interprets; like Vita3K, the guest address itself.
-fn map_usse(cpu: &mut Cpu, mem: &mut GuestMemory, fragment: bool) {
-    let (base, size, offset) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+pub(crate) fn map_usse_at(
+    mem: &mut GuestMemory,
+    fragment: bool,
+    base: u32,
+    size: u32,
+    offset: u32,
+) -> u32 {
     if base == 0 || offset == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     {
         let mut g = gxm();
@@ -216,41 +248,15 @@ fn map_usse(cpu: &mut Cpu, mem: &mut GuestMemory, fragment: bool) {
         };
         table.insert(base, size);
     }
-    crate::hle::write_u32(cpu, mem, offset, base);
-    cpu.r[0] = 0;
-}
-
-pub fn map_vertex_usse(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    map_usse(cpu, mem, false)
-}
-
-pub fn map_fragment_usse(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    map_usse(cpu, mem, true)
-}
-
-pub fn unmap_vertex_usse(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = gxm().vertex_usse.remove(&cpu.r[0]).is_some();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_GXM_ERROR_INVALID_VALUE
-    };
-}
-
-pub fn unmap_fragment_usse(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = gxm().fragment_usse.remove(&cpu.r[0]).is_some();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_GXM_ERROR_INVALID_VALUE
-    };
+    wr(mem, offset, base);
+    0
 }
 
 // ---- driver-side allocations -----------------------------------------------------------------
 
 /// Guest memory for an object the GXM library owns (render targets, sync objects, ...).
 fn driver_alloc(size: u32) -> u32 {
-    crate::hle::driver_alloc(size)
+    crate::runtime::driver_alloc(size)
 }
 
 /// Memory through a shader patcher's host allocation callback, as the library does; the driver
@@ -271,85 +277,62 @@ fn patcher_free(cpu: &mut Cpu, mem: &mut GuestMemory, patcher: &Patcher, block: 
 
 // ---- render targets, surfaces, sync objects ---------------------------------------------------
 
-/// `int sceGxmGetRenderTargetMemSize(const SceGxmRenderTargetParams *params, unsigned *size)`.
-pub fn get_render_target_mem_size(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (p, out) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn render_target_mem_size(mem: &mut GuestMemory, p: u32, out: u32) -> u32 {
     if p == 0 || out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
-    write_u32(cpu, mem, out, 64 * 1024);
-    cpu.r[0] = 0;
+    wr(mem, out, 64 * 1024);
+    0
 }
 
-/// `int sceGxmCreateRenderTarget(const SceGxmRenderTargetParams *params, SceGxmRenderTarget **rt)`:
-/// params are flags, width:u16, height:u16, scenesPerFrame:u16, multisampleMode:u16,
-/// multisampleLocations, driverMemBlock.
-pub fn create_render_target(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (p, out) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn create_render_target_with(mem: &mut GuestMemory, p: u32, out: u32) -> u32 {
     if p == 0 || out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
-    let flags = read_u32(cpu, mem, p);
+    let flags = rd(mem, p);
     if flags & 0xFFFF_00EC != 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
-    let size = read_u32(cpu, mem, p + 4);
-    let block = read_u32(cpu, mem, p + 16);
+    let size = rd(mem, p + 4);
+    let block = rd(mem, p + 16);
     let handle = driver_alloc(32);
     gxm()
         .render_targets
         .insert(handle, (size & 0xFFFF, size >> 16, block));
-    write_u32(cpu, mem, out, handle);
-    cpu.r[0] = 0;
+    wr(mem, out, handle);
+    0
 }
 
-pub fn destroy_render_target(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = gxm().render_targets.remove(&cpu.r[0]).is_some();
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_GXM_ERROR_INVALID_POINTER
-    };
-}
-
-pub fn render_target_get_driver_mem_block(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (rt, out) = (cpu.r[0], cpu.r[1]);
-    let block = gxm().render_targets.get(&rt).map(|t| t.2);
-    match block {
+pub(crate) fn render_target_driver_block(mem: &mut GuestMemory, rt: u32, out: u32) -> u32 {
+    match gxm().render_targets.get(&rt).map(|t| t.2) {
         Some(block) if out != 0 => {
-            write_u32(cpu, mem, out, block);
-            cpu.r[0] = 0;
+            wr(mem, out, block);
+            0
         }
-        _ => cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER,
+        _ => SCE_GXM_ERROR_INVALID_POINTER,
     }
 }
 
-/// `int sceGxmColorSurfaceInit(SceGxmColorSurface *surface, format, type, scaleMode,
-/// outputRegisterSize, width, height, strideInPixels, void *data)`. The surface is opaque to the
-/// game; this layer keeps format, type, size, stride and data address in its first 32 bytes.
-pub fn color_surface_init(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let surface = cpu.r[0];
-    let (format, kind, scale) = (cpu.r[1], cpu.r[2], cpu.r[3]);
-    let register_size = crate::hle::arg(cpu, mem, 4);
-    let width = crate::hle::arg(cpu, mem, 5);
-    let height = crate::hle::arg(cpu, mem, 6);
-    let stride = crate::hle::arg(cpu, mem, 7);
-    let data = crate::hle::arg(cpu, mem, 8);
+pub(crate) fn color_surface_init_with(mem: &mut GuestMemory, surface: u32, args: [u32; 8]) -> u32 {
+    let [
+        format,
+        kind,
+        scale,
+        register_size,
+        width,
+        height,
+        stride,
+        data,
+    ] = args;
     if surface == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     if width == 0 || width > 4096 || height == 0 || height > 4096 || stride < width || data & 3 != 0
     {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
     if stride & 1 != 0 {
-        cpu.r[0] = 0x805B_0005; // SCE_GXM_ERROR_INVALID_ALIGNMENT
-        return;
+        return 0x805B_0005; // SCE_GXM_ERROR_INVALID_ALIGNMENT
     }
     for (i, word) in [
         format,
@@ -364,24 +347,19 @@ pub fn color_surface_init(cpu: &mut Cpu, mem: &mut GuestMemory) {
     .into_iter()
     .enumerate()
     {
-        write_u32(cpu, mem, surface + 4 * i as u32, word);
+        wr(mem, surface + 4 * i as u32, word);
     }
-    cpu.r[0] = 0;
+    0
 }
 
-/// `int sceGxmDepthStencilSurfaceInit(surface, format, type, strideInSamples, depth, stencil)`.
-pub fn depth_stencil_surface_init(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (surface, format, kind, stride) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let depth = crate::hle::arg(cpu, mem, 4);
-    let stencil = crate::hle::arg(cpu, mem, 5);
+pub(crate) fn depth_stencil_surface_init_with(mem: &mut GuestMemory, surface: u32, args: [u32; 5]) -> u32 {
+    let [format, kind, stride, depth, stencil] = args;
     if surface == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     // SCE_GXM_TILE_SIZEX = 32
     if stride == 0 || stride % 32 != 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
     // zlsControl (format and type), depth, stencil, background depth 1.0, stride.
     for (i, word) in [
@@ -394,148 +372,53 @@ pub fn depth_stencil_surface_init(cpu: &mut Cpu, mem: &mut GuestMemory) {
     .into_iter()
     .enumerate()
     {
-        write_u32(cpu, mem, surface + 4 * i as u32, word);
+        wr(mem, surface + 4 * i as u32, word);
     }
-    cpu.r[0] = 0;
+    0
 }
 
-pub fn sync_object_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let out = cpu.r[0];
+pub(crate) fn sync_object_create_at(mem: &mut GuestMemory, out: u32) -> u32 {
     if out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     let handle = driver_alloc(16);
     gxm().sync_objects.insert(handle);
-    write_u32(cpu, mem, out, handle);
-    cpu.r[0] = 0;
-}
-
-pub fn sync_object_destroy(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = gxm().sync_objects.remove(&cpu.r[0]);
-    cpu.r[0] = if found {
-        0
-    } else {
-        SCE_GXM_ERROR_INVALID_POINTER
-    };
+    wr(mem, out, handle);
+    0
 }
 
 // ---- GXP programs ------------------------------------------------------------------------
 
-/// Offsets in a GXP program header (Vita3K's `SceGxmProgram`).
-const PROGRAM_PARAMETER_COUNT: u32 = 0x24;
-const PROGRAM_PARAMETERS_OFFSET: u32 = 0x28;
 const PROGRAM_DEFAULT_UNIFORM_BUFFER_COUNT: u32 = 0x64;
-/// A parameter entry is 16 bytes: name offset (from the entry), a 16-bit field of category:4,
-/// type:4, component count:4, container index:4, then semantic, semantic index, array size,
-/// resource index.
-const PARAMETER_SIZE: u32 = 16;
-
-fn parameter_address(cpu: &mut Cpu, mem: &GuestMemory, program: u32, index: u32) -> u32 {
-    let offset = read_u32(cpu, mem, program + PROGRAM_PARAMETERS_OFFSET);
-    program + PROGRAM_PARAMETERS_OFFSET + offset + index * PARAMETER_SIZE
-}
-
-pub fn program_get_parameter_count(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let program = cpu.r[0];
-    cpu.r[0] = read_u32(cpu, mem, program + PROGRAM_PARAMETER_COUNT);
-}
-
-/// `const SceGxmProgramParameter *sceGxmProgramGetParameter(const SceGxmProgram *, unsigned i)`.
-pub fn program_get_parameter(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (program, index) = (cpu.r[0], cpu.r[1]);
-    let count = read_u32(cpu, mem, program + PROGRAM_PARAMETER_COUNT);
-    cpu.r[0] = if index < count {
-        parameter_address(cpu, mem, program, index)
-    } else {
-        0
-    };
-}
-
-/// `const SceGxmProgramParameter *sceGxmProgramFindParameterByName(program, const char *name)`.
-pub fn program_find_parameter_by_name(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (program, name_ptr) = (cpu.r[0], cpu.r[1]);
-    if program == 0 || name_ptr == 0 {
-        cpu.r[0] = 0;
-        return;
-    }
-    let name = crate::hle::cstr(cpu, mem, name_ptr, 256);
-    let count = read_u32(cpu, mem, program + PROGRAM_PARAMETER_COUNT);
-    for i in 0..count {
-        let parameter = parameter_address(cpu, mem, program, i);
-        let offset = read_u32(cpu, mem, parameter) as i32;
-        let own = crate::hle::cstr(cpu, mem, parameter.wrapping_add_signed(offset), 256);
-        if own == name {
-            cpu.r[0] = parameter;
-            return;
-        }
-    }
-    cpu.r[0] = 0;
-}
-
-fn parameter_bits(cpu: &mut Cpu, mem: &GuestMemory, parameter: u32) -> u32 {
-    read_u32(cpu, mem, parameter + 4)
-}
-
-pub fn parameter_get_category(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let p = cpu.r[0];
-    cpu.r[0] = parameter_bits(cpu, mem, p) & 0xF;
-}
-
-pub fn parameter_get_type(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let p = cpu.r[0];
-    cpu.r[0] = (parameter_bits(cpu, mem, p) >> 4) & 0xF;
-}
-
-pub fn parameter_get_component_count(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let p = cpu.r[0];
-    cpu.r[0] = (parameter_bits(cpu, mem, p) >> 8) & 0xF;
-}
-
-pub fn parameter_get_array_size(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let p = cpu.r[0];
-    cpu.r[0] = read_u32(cpu, mem, p + 8);
-}
-
-pub fn parameter_get_resource_index(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let p = cpu.r[0];
-    cpu.r[0] = read_u32(cpu, mem, p + 12);
-}
 
 // ---- shader patcher -----------------------------------------------------------------------
 
-/// `int sceGxmShaderPatcherCreate(const SceGxmShaderPatcherParams *params, SceGxmShaderPatcher
-/// **patcher)`: params start with userData, hostAllocCallback, hostFreeCallback.
-pub fn shader_patcher_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (p, out) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn shader_patcher_create_with(cpu: &mut Cpu, mem: &mut GuestMemory, p: u32, out: u32) -> u32 {
     if p == 0 || out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     let patcher = Patcher {
-        user_data: read_u32(cpu, mem, p),
-        host_alloc: read_u32(cpu, mem, p + 4),
-        host_free: read_u32(cpu, mem, p + 8),
+        user_data: rd(mem, p),
+        host_alloc: rd(mem, p + 4),
+        host_free: rd(mem, p + 8),
     };
     let handle = patcher_alloc(cpu, mem, &patcher, 64);
     if handle == 0 {
-        cpu.r[0] = 0x805B_0002; // SCE_GXM_ERROR_OUT_OF_MEMORY
-        return;
+        return 0x805B_0002; // SCE_GXM_ERROR_OUT_OF_MEMORY
     }
     gxm().patchers.insert(handle, patcher);
-    write_u32(cpu, mem, out, handle);
-    cpu.r[0] = 0;
+    wr(mem, out, handle);
+    0
 }
 
-pub fn shader_patcher_destroy(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let handle = cpu.r[0];
+pub(crate) fn shader_patcher_destroy_with(cpu: &mut Cpu, mem: &mut GuestMemory, handle: u32) -> u32 {
     let patcher = gxm().patchers.remove(&handle);
     match patcher {
         Some(patcher) => {
             patcher_free(cpu, mem, &patcher, handle);
-            cpu.r[0] = 0;
+            0
         }
-        None => cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER,
+        None => SCE_GXM_ERROR_INVALID_POINTER,
     }
 }
 
@@ -543,37 +426,40 @@ fn patcher_of(handle: u32) -> Option<Patcher> {
     gxm().patchers.get(&handle).copied()
 }
 
-/// `int sceGxmShaderPatcherRegisterProgram(patcher, const SceGxmProgram *header, SceGxmShaderPatcherId *id)`.
-pub fn shader_patcher_register_program(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, header, out) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+/// The renderer frontend: register a program with a patcher; its id goes to `out`.
+pub(crate) fn register_program(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+    header: u32,
+    out: u32,
+) -> u32 {
     let Some(patcher) = patcher_of(handle).filter(|_| header != 0 && out != 0) else {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     };
     let id = patcher_alloc(cpu, mem, &patcher, 16);
     write_u32(cpu, mem, id, header);
     gxm().registered.insert(id, header);
+    crate::capture::registered(mem, header);
     write_u32(cpu, mem, out, id);
-    cpu.r[0] = 0;
+    0
 }
 
-pub fn shader_patcher_unregister_program(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, id) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn unregister_program_with(cpu: &mut Cpu, mem: &mut GuestMemory, handle: u32, id: u32) -> u32 {
     let found = gxm().registered.remove(&id).is_some();
     if let (true, Some(patcher)) = (found, patcher_of(handle)) {
         patcher_free(cpu, mem, &patcher, id);
     }
-    cpu.r[0] = if found {
+    if found {
         0
     } else {
         SCE_GXM_ERROR_INVALID_POINTER
-    };
+    }
 }
 
-/// `const SceGxmProgram *sceGxmShaderPatcherGetProgramFromId(SceGxmShaderPatcherId id)`.
-pub fn shader_patcher_get_program_from_id(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let id = cpu.r[0];
-    cpu.r[0] = gxm().registered.get(&id).copied().unwrap_or(0);
+/// The renderer frontend: the program a patcher id stands for (0: none).
+pub(crate) fn program_from_id(id: u32) -> u32 {
+    gxm().registered.get(&id).copied().unwrap_or(0)
 }
 
 /// A patched program: the cache returns the same handle for the same inputs, with a reference
@@ -616,16 +502,18 @@ fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
     })
 }
 
-/// `sceGxmShaderPatcherCreateVertexProgram(patcher, id, attributes, attributeCount, streams,
-/// streamCount, SceGxmVertexProgram **out)`: attributes are 8 bytes, streams 4 bytes each.
-pub fn shader_patcher_create_vertex_program(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, id, attributes, attribute_count) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let streams = crate::hle::arg(cpu, mem, 4);
-    let stream_count = crate::hle::arg(cpu, mem, 5);
-    let out = crate::hle::arg(cpu, mem, 6);
+/// The renderer frontend: a vertex program for `[attributes, attribute count, streams, stream
+/// count]`, to `out`.
+pub(crate) fn create_vertex_program(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+    id: u32,
+    [attributes, attribute_count, streams, stream_count]: [u32; 4],
+    out: u32,
+) -> u32 {
     if out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     let a = mem
         .read_bytes(attributes, attribute_count * 8)
@@ -641,18 +529,21 @@ pub fn shader_patcher_create_vertex_program(cpu: &mut Cpu, mem: &mut GuestMemory
             crate::capture::patched_vertex(mem, program, header, &a, &s);
         }
     }
+    cpu.r[0]
 }
 
-/// `sceGxmShaderPatcherCreateFragmentProgram(patcher, id, outputFormat, multisampleMode,
-/// const SceGxmBlendInfo *blend, const SceGxmProgram *vertexProgram, SceGxmFragmentProgram **out)`.
-pub fn shader_patcher_create_fragment_program(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, id, format, msaa) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let blend = crate::hle::arg(cpu, mem, 4);
-    let vertex = crate::hle::arg(cpu, mem, 5);
-    let out = crate::hle::arg(cpu, mem, 6);
+/// The renderer frontend: a fragment program for `[output format, multisample mode, blend info,
+/// vertex program]`, to `out`.
+pub(crate) fn create_fragment_program(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+    id: u32,
+    [format, msaa, blend, vertex]: [u32; 4],
+    out: u32,
+) -> u32 {
     if out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     let blend_word = if blend != 0 {
         u64::from(read_u32(cpu, mem, blend))
@@ -676,22 +567,27 @@ pub fn shader_patcher_create_fragment_program(cpu: &mut Cpu, mem: &mut GuestMemo
             crate::capture::patched_fragment(mem, program, header, format, msaa, blend);
         }
     }
+    cpu.r[0]
 }
 
-pub fn shader_patcher_add_ref_program(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let program = cpu.r[1];
+/// The renderer frontend: one more reference to a patched program.
+pub(crate) fn add_ref_program(program: u32) -> u32 {
     let mut g = gxm();
-    cpu.r[0] = match g.programs.get_mut(&program) {
+    match g.programs.get_mut(&program) {
         Some((_, refs, _)) => {
             *refs += 1;
             0
         }
         None => SCE_GXM_ERROR_INVALID_POINTER,
-    };
+    }
 }
 
-pub fn shader_patcher_release_program(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, program) = (cpu.r[0], cpu.r[1]);
+pub(crate) fn release_program_with(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+    program: u32,
+) -> u32 {
     let freed = {
         let mut g = gxm();
         match g.programs.get_mut(&program) {
@@ -713,68 +609,52 @@ pub fn shader_patcher_release_program(cpu: &mut Cpu, mem: &mut GuestMemory) {
     {
         patcher_free(cpu, mem, &patcher, program);
     }
-    cpu.r[0] = if freed.is_some() {
+    if freed.is_some() {
         0
     } else {
         SCE_GXM_ERROR_INVALID_POINTER
-    };
+    }
 }
 
 // ---- context state, scenes and draws -----------------------------------------------------------
 
-fn with_context(cpu: &mut Cpu, f: impl FnOnce(&mut Context)) {
-    let handle = cpu.r[0];
-    let mut g = gxm();
-    match g.contexts.get_mut(&handle) {
-        Some(c) => {
-            f(c);
-            cpu.r[0] = 0;
+/// The renderer frontend: the program a context's next draws use.
+pub(crate) fn set_program(ctx: u32, fragment: bool, program: u32) -> u32 {
+    match gxm().contexts.get_mut(&ctx) {
+        Some(c) if fragment => {
+            c.fragment_program = program;
+            0
         }
-        None => cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER,
+        Some(c) => {
+            c.vertex_program = program;
+            0
+        }
+        None => SCE_GXM_ERROR_INVALID_POINTER,
     }
-}
-
-pub fn set_vertex_program(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let program = cpu.r[1];
-    with_context(cpu, |c| c.vertex_program = program);
-}
-
-pub fn set_fragment_program(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let program = cpu.r[1];
-    with_context(cpu, |c| c.fragment_program = program);
-}
-
-/// Render state this layer does not render yet: accepted and ignored until M5/M6.
-pub fn set_state(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = 0;
 }
 
 fn program_header(program: u32) -> Option<u32> {
     gxm().programs.get(&program).map(|p| p.0)
 }
 
-/// `int sceGxmReserve{Vertex,Fragment}DefaultUniformBuffer(context, void **buffer)`: space in the
-/// context's ring buffer for the current program's default uniforms, consumed by the next draw.
-fn reserve_default_uniform(cpu: &mut Cpu, mem: &mut GuestMemory, fragment: bool) {
-    let (handle, out) = (cpu.r[0], cpu.r[1]);
+/// The renderer frontend: space in the context's ring buffer for the current program's default
+/// uniforms, consumed by the next draw (0 if the program has none).
+pub(crate) fn reserve_uniforms(mem: &GuestMemory, handle: u32, fragment: bool) -> Result<u32, u32> {
     let Some(context) = gxm().contexts.get(&handle).cloned() else {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return Err(SCE_GXM_ERROR_INVALID_POINTER);
     };
-    if out == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
-    }
     let program = if fragment {
         context.fragment_program
     } else {
         context.vertex_program
     };
     let Some(header) = program_header(program) else {
-        cpu.r[0] = 0x805B_0008; // SCE_GXM_ERROR_NULL_PROGRAM
-        return;
+        return Err(0x805B_0008); // SCE_GXM_ERROR_NULL_PROGRAM
     };
-    let size = read_u32(cpu, mem, header + PROGRAM_DEFAULT_UNIFORM_BUFFER_COUNT) * 4;
+    let size = mem
+        .read_u32(header + PROGRAM_DEFAULT_UNIFORM_BUFFER_COUNT)
+        .unwrap_or(0)
+        * 4;
     let (ring, ring_size) = if fragment {
         context.fragment_ring
     } else {
@@ -794,68 +674,57 @@ fn reserve_default_uniform(cpu: &mut Cpu, mem: &mut GuestMemory, fragment: bool)
         }
         ring + used
     };
-    {
-        let mut g = gxm();
-        if let Some(c) = g.contexts.get_mut(&handle) {
-            if fragment {
-                c.fragment_used = used;
-                c.fragment_reserved = size;
-                c.fragment_uniforms = (address, size);
-            } else {
-                c.vertex_used = used;
-                c.vertex_reserved = size;
-                c.vertex_uniforms = (address, size);
-            }
+    let mut g = gxm();
+    if let Some(c) = g.contexts.get_mut(&handle) {
+        if fragment {
+            c.fragment_used = used;
+            c.fragment_reserved = size;
+            c.fragment_uniforms = (address, size);
+        } else {
+            c.vertex_used = used;
+            c.vertex_reserved = size;
+            c.vertex_uniforms = (address, size);
         }
     }
-    write_u32(cpu, mem, out, address);
-    cpu.r[0] = 0;
+    Ok(address)
 }
 
-pub fn reserve_vertex_default_uniform_buffer(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    reserve_default_uniform(cpu, mem, false)
-}
-
-pub fn reserve_fragment_default_uniform_buffer(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    reserve_default_uniform(cpu, mem, true)
-}
-
-/// `int sceGxmSetUniformDataF(void *buffer, const SceGxmProgramParameter *parameter,
-/// unsigned componentOffset, unsigned componentCount, const float *data)`, with Vita3K's layout:
-/// the parameter starts at `resource_index * 4`; a vector or scalar array is packed (scalars 4
-/// bytes apart); an array of vectors aligns each element to 8 bytes (floats) or 4 (integers).
-pub fn set_uniform_data_f(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (buffer, parameter, offset, count) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let data = crate::hle::arg(cpu, mem, 4);
+/// The renderer frontend: `count` floats from `data` into a uniform buffer, as the parameter's
+/// type and layout say.
+pub(crate) fn write_uniforms_f(
+    mem: &mut GuestMemory,
+    buffer: u32,
+    parameter: u32,
+    offset: u32,
+    count: u32,
+    data: u32,
+) -> u32 {
     if buffer == 0 || parameter == 0 || data == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     if count == 0 {
-        cpu.r[0] = 0;
-        return;
+        return 0;
     }
-    let bits = parameter_bits(cpu, mem, parameter);
+    let word = |mem: &GuestMemory, a: u32| mem.read_u32(a).unwrap_or(0);
+    let bits = word(mem, parameter + 4);
     let (category, kind, components) = (bits & 0xF, (bits >> 4) & 0xF, (bits >> 8) & 0xF);
     if category != 1 {
         // SCE_GXM_PARAMETER_CATEGORY_UNIFORM
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
-    let array_size = read_u32(cpu, mem, parameter + 8);
-    let resource = read_u32(cpu, mem, parameter + 12);
+    let array_size = word(mem, parameter + 8);
+    let resource = word(mem, parameter + 12);
     let base = buffer.wrapping_add(resource.wrapping_mul(4));
     // Fast path for F32 where destination layout is tightly packed 4 bytes per scalar:
     // either scalar/non-array OR 2/4-component vectors aligned to 8 bytes (`stride == components * 4`).
-    if kind == 0 && (array_size == 1 || components == 1 || matches!(components, 2 | 4)) {
-        if let Some(len) = count.checked_mul(4)
-            && mem
-                .copy_within(data, base.wrapping_add(offset.wrapping_mul(4)), len)
-                .is_some()
-        {
-            cpu.r[0] = 0;
-            return;
-        }
+    if kind == 0
+        && (array_size == 1 || components == 1 || matches!(components, 2 | 4))
+        && let Some(len) = count.checked_mul(4)
+        && mem
+            .copy_within(data, base.wrapping_add(offset.wrapping_mul(4)), len)
+            .is_some()
+    {
+        return 0;
     }
     let encode = |v: f32, out: &mut [u8; 4]| -> usize {
         match kind {
@@ -907,7 +776,7 @@ pub fn set_uniform_data_f(cpu: &mut Cpu, mem: &mut GuestMemory) {
     if array_size == 1 || components == 1 {
         let step = if components == 1 { 4 } else { comp_size };
         for i in 0..count {
-            let v = f32::from_bits(read_u32(cpu, mem, data + 4 * i));
+            let v = f32::from_bits(word(mem, data + 4 * i));
             let n = encode(v, &mut tmp);
             let at = base + (offset + i) * step;
             let _ = mem.write_bytes(at, &tmp[..n]);
@@ -917,14 +786,14 @@ pub fn set_uniform_data_f(cpu: &mut Cpu, mem: &mut GuestMemory) {
         let align = if is_float { 8 } else { 4 };
         let stride = element.next_multiple_of(align);
         for i in 0..count {
-            let v = f32::from_bits(read_u32(cpu, mem, data + 4 * i));
+            let v = f32::from_bits(word(mem, data + 4 * i));
             let n = encode(v, &mut tmp);
             let c = offset + i;
             let at = base + (c / components) * stride + (c % components) * comp_size;
             let _ = mem.write_bytes(at, &tmp[..n]);
         }
     }
-    cpu.r[0] = 0;
+    0
 }
 
 /// IEEE half precision, round to nearest even.
@@ -960,12 +829,14 @@ fn half(v: f32) -> u16 {
     sign | ((e as u16) << 10) | m as u16
 }
 
-/// `int sceGxmBeginScene(context, flags, renderTarget, validRegion, vertexSync, fragmentSync,
-/// colorSurface, depthStencil)`.
-pub fn begin_scene(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let handle = cpu.r[0];
-    let color_ptr = crate::hle::arg(cpu, mem, 6);
-    let depth_ptr = crate::hle::arg(cpu, mem, 7);
+fn surfaces(
+    mem: &GuestMemory,
+    color_ptr: u32,
+    depth_ptr: u32,
+) -> (
+    divax_gfx::stream::ColorSurface,
+    Option<divax_gfx::stream::DepthSurface>,
+) {
     let word = |p: u32, i: u32| mem.read_u32(p + 4 * i).unwrap_or(0);
     let color = if color_ptr != 0 {
         divax_gfx::stream::ColorSurface {
@@ -988,11 +859,26 @@ pub fn begin_scene(cpu: &mut Cpu, mem: &mut GuestMemory) {
         stencil_data: word(depth_ptr, 2),
         stride_samples: word(depth_ptr, 4),
     });
+    (color, depth)
+}
+
+/// The renderer frontend: a scene on a color surface (and depth/stencil), both as the game's
+/// `SceGxmColorSurface` / `SceGxmDepthStencilSurface` at these addresses.
+pub(crate) fn begin_scene_at(mem: &GuestMemory, handle: u32, color_ptr: u32, depth_ptr: u32) -> u32 {
+    let (color, depth) = surfaces(mem, color_ptr, depth_ptr);
+    begin_scene_on(handle, color, depth)
+}
+
+fn begin_scene_on(
+    handle: u32,
+    color: divax_gfx::stream::ColorSurface,
+    depth: Option<divax_gfx::stream::DepthSurface>,
+) -> u32 {
     if gxm().contexts.get(&handle).is_some_and(|c| !c.in_scene) {
         crate::capture::begin_scene(color, depth);
     }
     let mut g = gxm();
-    cpu.r[0] = match g.contexts.get_mut(&handle) {
+    match g.contexts.get_mut(&handle) {
         None => SCE_GXM_ERROR_INVALID_POINTER,
         Some(c) if c.in_scene => 0x805B_0007, // SCE_GXM_ERROR_WITHIN_SCENE
         Some(c) => {
@@ -1000,24 +886,11 @@ pub fn begin_scene(cpu: &mut Cpu, mem: &mut GuestMemory) {
             c.scenes += 1;
             0
         }
-    };
-}
-
-/// A `SceGxmNotification` { address, value }: the GPU writes the value when the work is done.
-/// Nothing is rendered yet, so the work is done at once.
-fn notify(cpu: &mut Cpu, mem: &mut GuestMemory, notification: u32) {
-    if notification != 0 {
-        let address = read_u32(cpu, mem, notification);
-        let value = read_u32(cpu, mem, notification + 4);
-        if address != 0 {
-            write_u32(cpu, mem, address, value);
-        }
     }
 }
 
-/// `int sceGxmEndScene(context, const SceGxmNotification *vertex, const SceGxmNotification *fragment)`.
-pub fn end_scene(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, vertex, fragment) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+/// The renderer frontend: the end of the context's scene.
+pub(crate) fn end_scene_on(handle: u32) -> u32 {
     let code = {
         let mut g = gxm();
         match g.contexts.get_mut(&handle) {
@@ -1031,17 +904,20 @@ pub fn end_scene(cpu: &mut Cpu, mem: &mut GuestMemory) {
     };
     if code == 0 {
         crate::capture::end_scene();
-        notify(cpu, mem, vertex);
-        notify(cpu, mem, fragment);
     }
-    cpu.r[0] = code;
+    code
 }
 
-/// `int sceGxmDraw(context, primType, indexType, const void *indexData, unsigned indexCount)`:
-/// counted, and the reserved default uniforms are consumed.
-pub fn draw(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (handle, primitive, index_format, indices) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let index_count = crate::hle::arg(cpu, mem, 4);
+/// The renderer frontend: a draw with the context's current state.
+pub(crate) fn draw_with(
+    mem: &GuestMemory,
+    handle: u32,
+    primitive: u32,
+    index_format: u32,
+    indices: u32,
+    index_count: u32,
+) -> u32 {
+    let mut code = 0;
     let call = {
         let mut g = gxm();
         match g.contexts.get_mut(&handle) {
@@ -1062,11 +938,10 @@ pub fn draw(cpu: &mut Cpu, mem: &mut GuestMemory) {
                 c.fragment_used += c.fragment_reserved;
                 c.vertex_reserved = 0;
                 c.fragment_reserved = 0;
-                cpu.r[0] = 0;
                 Some(call)
             }
             None => {
-                cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
+                code = SCE_GXM_ERROR_INVALID_POINTER;
                 None
             }
         }
@@ -1074,7 +949,74 @@ pub fn draw(cpu: &mut Cpu, mem: &mut GuestMemory) {
     if let Some(call) = call {
         crate::capture::draw(mem, call);
     }
+    code
 }
+
+/// The renderer frontend for the native engine layer (`divax_native::gfx`).
+pub(crate) static FRONTEND: divax_native::gfx::Frontend = divax_native::gfx::Frontend {
+    set_program,
+    present,
+    register_program,
+    program_from_id,
+    create_vertex_program,
+    create_fragment_program,
+    add_ref_program,
+    set_texture_sampler,
+    init_texture,
+    reserve_uniforms,
+    write_uniforms_f,
+    set_vertex_stream: |ctx, index, data| {
+        crate::capture::with_state(ctx, |s| {
+            s.set_vertex_stream(index, data);
+        })
+    },
+    set_texture: |mem, ctx, index, texture| {
+        let t = read_texture(mem, texture);
+        crate::capture::with_state(ctx, |s| {
+            s.set_texture(index, t);
+        })
+    },
+    set_polygon_mode: |ctx, mode| crate::capture::with_state(ctx, |s| s.state.polygon_mode = mode),
+    set_cull_mode: |ctx, mode| crate::capture::with_state(ctx, |s| s.state.cull_mode = mode),
+    set_depth_func: |ctx, func| crate::capture::with_state(ctx, |s| s.state.depth_func = func),
+    set_depth_write: |ctx, on| crate::capture::with_state(ctx, |s| s.state.depth_write = on),
+    set_viewport: |ctx, offset, scale| {
+        crate::capture::with_state(ctx, |s| {
+            s.state.viewport = divax_gfx::stream::Viewport {
+                enabled: true,
+                offset,
+                scale,
+            };
+        })
+    },
+    set_region_clip: |ctx, mode, rect| {
+        crate::capture::with_state(ctx, |s| s.state.region_clip = (mode, rect))
+    },
+    draw: draw_with,
+    begin_scene: begin_scene_at,
+    end_scene: end_scene_on,
+    setup: divax_native::gfx::Setup {
+        initialize: initialize_with,
+        create_context: create_context_with,
+        map_memory: map_memory_at,
+        unmap_memory: unmap_memory_at,
+        map_usse: map_usse_at,
+        render_target_mem_size,
+        create_render_target: create_render_target_with,
+        color_surface_init: color_surface_init_with,
+        depth_stencil_surface_init: depth_stencil_surface_init_with,
+        sync_object_create: sync_object_create_at,
+        shader_patcher_create: shader_patcher_create_with,
+        destroy: destroy_object,
+        terminate: terminate_driver,
+        render_target_driver_block,
+        shader_patcher_destroy: shader_patcher_destroy_with,
+        release_program: release_program_with,
+        unregister_program: unregister_program_with,
+        display_finish,
+        set_two_sided: |ctx, on| crate::capture::with_state(ctx, |s| s.state.two_sided = on),
+    },
+};
 
 // ---- textures ------------------------------------------------------------------------------
 
@@ -1082,23 +1024,30 @@ pub fn draw(cpu: &mut Cpu, mem: &mut GuestMemory) {
 /// width | height << 16, and a word of type (bits 0..3, `SceGxmTextureType >> 29`), min (4..5),
 /// mag (6..7) and mip (8) filters, U (9..11) and V (12..14) address modes, mip count (15..18),
 /// and for linear strided textures the stride / 4 (19..31).
-pub const TEX_FORMAT: u32 = 0;
-pub const TEX_DATA: u32 = 4;
-pub const TEX_SIZE: u32 = 8;
-pub const TEX_BITS: u32 = 12;
+pub(crate) const TEX_FORMAT: u32 = 0;
+pub(crate) const TEX_DATA: u32 = 4;
+pub(crate) const TEX_SIZE: u32 = 8;
+pub(crate) const TEX_BITS: u32 = 12;
 
-fn texture_init_kind(cpu: &mut Cpu, mem: &mut GuestMemory, kind: u32) {
-    let (texture, data, format, width) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let height = crate::hle::arg(cpu, mem, 4);
-    // Mip count for most kinds; the byte stride for linear strided textures.
-    let extra = crate::hle::arg(cpu, mem, 5);
+/// The renderer frontend: describe a texture object. `kind` is the `SceGxmTextureType`; `extra`
+/// is the mip count, or the byte stride for linear strided textures. Returns GXM's result code.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn init_texture(
+    mem: &mut GuestMemory,
+    texture: u32,
+    kind: u32,
+    data: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    extra: u32,
+) -> u32 {
+    let kind = kind >> 29;
     if texture == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
+        return SCE_GXM_ERROR_INVALID_VALUE;
     }
     let mut bits = kind & 0xF;
     if kind == TEXTURE_LINEAR_STRIDED {
@@ -1110,70 +1059,48 @@ fn texture_init_kind(cpu: &mut Cpu, mem: &mut GuestMemory, kind: u32) {
         .into_iter()
         .enumerate()
     {
-        write_u32(cpu, mem, texture + 4 * i as u32, word);
+        if mem.write_u32(texture + 4 * i as u32, word).is_none() {
+            return SCE_GXM_ERROR_INVALID_POINTER;
+        }
     }
-    cpu.r[0] = 0;
+    0
 }
 
-/// `SceGxmTextureType >> 29`.
-pub const TEXTURE_SWIZZLED: u32 = 0;
-pub const TEXTURE_CUBE: u32 = 2;
-pub const TEXTURE_LINEAR: u32 = 3;
-pub const TEXTURE_TILED: u32 = 4;
-pub const TEXTURE_LINEAR_STRIDED: u32 = 6;
+pub(crate) const TEXTURE_LINEAR_STRIDED: u32 = 6;
 
-pub fn texture_init_linear(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_init_kind(cpu, mem, TEXTURE_LINEAR)
-}
-pub fn texture_init_linear_strided(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_init_kind(cpu, mem, TEXTURE_LINEAR_STRIDED)
-}
-pub fn texture_init_swizzled(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_init_kind(cpu, mem, TEXTURE_SWIZZLED)
-}
-pub fn texture_init_tiled(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_init_kind(cpu, mem, TEXTURE_TILED)
-}
-pub fn texture_init_cube(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_init_kind(cpu, mem, TEXTURE_CUBE)
-}
-
-/// `sceGxmTextureSet{Min,Mag,Mip}Filter / {U,V}AddrMode(SceGxmTexture *texture, value)`.
-fn texture_set_bits(cpu: &mut Cpu, mem: &mut GuestMemory, shift: u32, width: u32) {
-    let (texture, value) = (cpu.r[0], cpu.r[1]);
-    if texture == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
-    }
+fn put_texture_bits(mem: &mut GuestMemory, texture: u32, shift: u32, width: u32, value: u32) {
     let mask = ((1 << width) - 1) << shift;
-    let bits = read_u32(cpu, mem, texture + TEX_BITS);
-    write_u32(
-        cpu,
-        mem,
+    let bits = mem.read_u32(texture + TEX_BITS).unwrap_or(0);
+    let _ = mem.write_u32(
         texture + TEX_BITS,
         (bits & !mask) | ((value << shift) & mask),
     );
-    cpu.r[0] = 0;
 }
 
-pub fn texture_set_min_filter(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_set_bits(cpu, mem, 4, 2)
-}
-pub fn texture_set_mag_filter(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_set_bits(cpu, mem, 6, 2)
-}
-pub fn texture_set_mip_filter(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_set_bits(cpu, mem, 8, 1)
-}
-pub fn texture_set_u_addr_mode(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_set_bits(cpu, mem, 9, 3)
-}
-pub fn texture_set_v_addr_mode(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    texture_set_bits(cpu, mem, 12, 3)
+/// The renderer frontend: one sampler setting of a texture object. The LOD bias is not modelled
+/// (as `sceGxmTextureSetLodBias` here).
+pub(crate) fn set_texture_sampler(
+    mem: &mut GuestMemory,
+    texture: u32,
+    sampler: divax_native::gfx::Sampler,
+    value: u32,
+) {
+    use divax_native::gfx::Sampler;
+    let (shift, width) = match sampler {
+        Sampler::MinFilter => (4, 2),
+        Sampler::MagFilter => (6, 2),
+        Sampler::MipFilter => (8, 1),
+        Sampler::UAddress => (9, 3),
+        Sampler::VAddress => (12, 3),
+        Sampler::LodBias => return,
+    };
+    if texture != 0 {
+        put_texture_bits(mem, texture, shift, width, value);
+    }
 }
 
 /// A texture object as the draw stream describes it.
-pub fn read_texture(mem: &GuestMemory, texture: u32) -> divax_gfx::stream::Texture {
+pub(crate) fn read_texture(mem: &GuestMemory, texture: u32) -> divax_gfx::stream::Texture {
     let w = |o: u32| mem.read_u32(texture + o).unwrap_or(0);
     let (size, bits) = (w(TEX_SIZE), w(TEX_BITS));
     let kind = bits & 0xF;
@@ -1204,102 +1131,22 @@ pub fn read_texture(mem: &GuestMemory, texture: u32) -> divax_gfx::stream::Textu
 
 // ---- draw state -------------------------------------------------------------------------------
 
-/// `sceGxmSetVertexStream(context, unsigned index, const void *data)`.
-pub fn set_vertex_stream(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let (ctx, index, data) = (cpu.r[0], cpu.r[1], cpu.r[2]);
-    crate::capture::with_state(ctx, |s| {
-        s.set_vertex_stream(index, data);
-    });
-    cpu.r[0] = 0;
-}
-
-/// `sceGxmSetFragmentTexture(context, unsigned index, const SceGxmTexture *texture)`: the
-/// texture's contents at this moment.
-pub fn set_fragment_texture(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (ctx, index, texture) = (cpu.r[0], cpu.r[1], cpu.r[2]);
-    if texture == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
-    }
-    let t = read_texture(mem, texture);
-    crate::capture::with_state(ctx, |s| {
-        s.set_texture(index, t);
-    });
-    cpu.r[0] = 0;
-}
-
-/// `sceGxmSetViewport(context, float xOffset, float xScale, float yOffset, float yScale, float
-/// zOffset, float zScale)`: the floats are in s0..s5 (hard-float ABI).
-pub fn set_viewport(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let ctx = cpu.r[0];
-    let f = |n: u8| f32::from_bits(cpu.s(n));
-    let (offset, scale) = ([f(0), f(2), f(4)], [f(1), f(3), f(5)]);
-    crate::capture::with_state(ctx, |s| {
-        s.state.viewport = divax_gfx::stream::Viewport {
-            enabled: true,
-            offset,
-            scale,
-        };
-    });
-    cpu.r[0] = 0;
-}
-
-/// `sceGxmSetRegionClip(context, mode, xMin, yMin, xMax, yMax)`.
-pub fn set_region_clip(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (ctx, mode, x0, y0) = (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]);
-    let x1 = crate::hle::arg(cpu, mem, 4);
-    let y1 = crate::hle::arg(cpu, mem, 5);
-    crate::capture::with_state(ctx, |s| s.state.region_clip = (mode, [x0, y0, x1, y1]));
-    cpu.r[0] = 0;
-}
-
-/// One-value state setters: `(context, value)`.
-fn set_one(cpu: &mut Cpu, f: impl FnOnce(&mut divax_gfx::stream::State, u32)) {
-    let (ctx, value) = (cpu.r[0], cpu.r[1]);
-    crate::capture::with_state(ctx, |s| f(&mut s.state, value));
-    cpu.r[0] = 0;
-}
-
-pub fn set_cull_mode(cpu: &mut Cpu, _: &mut GuestMemory) {
-    set_one(cpu, |s, v| s.cull_mode = v)
-}
-pub fn set_two_sided_enable(cpu: &mut Cpu, _: &mut GuestMemory) {
-    set_one(cpu, |s, v| s.two_sided = v != 0)
-}
-pub fn set_front_depth_func(cpu: &mut Cpu, _: &mut GuestMemory) {
-    set_one(cpu, |s, v| s.depth_func = v)
-}
-/// `SCE_GXM_DEPTH_WRITE_ENABLED` is 0, disabled 0x0010_0000.
-pub fn set_front_depth_write_enable(cpu: &mut Cpu, _: &mut GuestMemory) {
-    set_one(cpu, |s, v| s.depth_write = v == 0)
-}
-pub fn set_front_polygon_mode(cpu: &mut Cpu, _: &mut GuestMemory) {
-    set_one(cpu, |s, v| s.polygon_mode = v)
-}
-
 // ---- display queue ---------------------------------------------------------------------------
 
-/// `int sceGxmDisplayQueueAddEntry(SceGxmSyncObject *old, SceGxmSyncObject *new, const void
-/// *callbackData)`: a copy of the callback data goes to the display queue thread, which calls the
-/// game's display callback with it in order — the frame the game asks to show.
-pub fn display_queue_add_entry(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (old, new, data) = (cpu.r[0], cpu.r[1], cpu.r[2]);
+/// The renderer frontend: queue the frame for display (see [`display_queue_add_entry`]).
+pub(crate) fn present(mem: &mut GuestMemory, old: u32, new: u32, data: u32) -> u32 {
     let Some(params) = gxm().params else {
-        cpu.r[0] = SCE_GXM_ERROR_UNINITIALIZED;
-        return;
+        return SCE_GXM_ERROR_UNINITIALIZED;
     };
     if params.display_queue_callback == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_UNINITIALIZED;
-        return;
+        return SCE_GXM_ERROR_UNINITIALIZED;
     }
     if old == 0 || new == 0 || (data == 0 && params.display_queue_callback_data_size != 0) {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return SCE_GXM_ERROR_INVALID_POINTER;
     }
     // Wait for a free slot, as the firmware does.
-    while gxm().display_pending >= params.display_queue_max_pending.max(1) {
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
+    let max_pending = params.display_queue_max_pending.max(1);
+    wait_display(|g| g.display_pending < max_pending);
     let size = params.display_queue_callback_data_size;
     {
         let index = {
@@ -1307,7 +1154,7 @@ pub fn display_queue_add_entry(cpu: &mut Cpu, mem: &mut GuestMemory) {
             g.frames_queued + u64::from(g.display_pending)
         };
         let shown = if data != 0 {
-            read_u32(cpu, mem, data)
+            mem.read_u32(data).unwrap_or(0)
         } else {
             0
         };
@@ -1328,148 +1175,54 @@ pub fn display_queue_add_entry(cpu: &mut Cpu, mem: &mut GuestMemory) {
     if let Some(queue) = &g.display {
         let _ = queue.send(copy);
     }
-    cpu.r[0] = 0;
+    drop(g);
+    crate::devices::align_movie_frame();
+    0
 }
 
 /// Called by the display queue thread after a callback returns.
-pub fn display_entry_done() {
+pub(crate) fn display_entry_done() {
     let mut g = gxm();
     g.display_pending = g.display_pending.saturating_sub(1);
     g.frames_queued += 1;
+    display_shown().notify_all();
     if g.frames_queued == 1 {
         eprintln!("[gxm] ilk kare görüntüleme kuyruğundan geçti");
     }
 }
 
-/// `int sceGxmDisplayQueueFinish(void)`: wait until every queued entry has been shown.
-pub fn display_queue_finish(cpu: &mut Cpu, _: &mut GuestMemory) {
-    while gxm().display_pending > 0 {
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
-    cpu.r[0] = 0;
+/// Wait until every queued frame is on screen.
+pub(crate) fn display_finish() {
+    wait_display(|g| g.display_pending == 0);
 }
 
-fn transfer_pixel_bytes(format: u32) -> Option<u32> {
-    Some(match format {
-        0x0000_0000 => 1,                                                         // U8_R
-        0x0001_0000..=0x0004_0000 | 0x0007_0000..=0x000a_0000 | 0x000f_0000 => 2, // 16-bit / YUV422 / RAW16
-        0x0005_0000 => 3,                                                         // U8U8U8_BGR
-        0x0006_0000 | 0x000d_0000 | 0x0011_0000 => 4,                             // 32-bit / RAW32
-        0x0012_0000 => 8,                                                         // RAW64
-        0x0013_0000 => 16,                                                        // RAW128
-        _ => return None,
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// `int sceGxmTransferCopy(width, height, colorKeyValue, colorKeyMask, colorKeyMode,
-/// srcFormat, srcType, srcAddress, srcX, srcY, srcStride,
-/// destFormat, destType, destAddress, destX, destY, destStride,
-/// syncObject, syncFlags, notification)`.
-pub fn transfer_copy(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let width = cpu.r[0];
-    let height = cpu.r[1];
-    let color_key_mode = crate::hle::arg(cpu, mem, 4);
-    let src_format = crate::hle::arg(cpu, mem, 5);
-    let src_type = crate::hle::arg(cpu, mem, 6);
-    let src_addr = crate::hle::arg(cpu, mem, 7);
-    let src_x = crate::hle::arg(cpu, mem, 8);
-    let src_y = crate::hle::arg(cpu, mem, 9);
-    let src_stride = crate::hle::arg(cpu, mem, 10) as i32;
-    let dest_format = crate::hle::arg(cpu, mem, 11);
-    let dest_type = crate::hle::arg(cpu, mem, 12);
-    let dest_addr = crate::hle::arg(cpu, mem, 13);
-    let dest_x = crate::hle::arg(cpu, mem, 14);
-    let dest_y = crate::hle::arg(cpu, mem, 15);
-    let dest_stride = crate::hle::arg(cpu, mem, 16) as i32;
-    let notification = crate::hle::arg(cpu, mem, 19);
-
-    if src_addr == 0 || dest_addr == 0 {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+    #[test]
+    fn init_texture_keeps_mips_or_stride() {
+        let mut mem = GuestMemory::new(0x1000).unwrap();
+        assert_eq!(init_texture(&mut mem, 0x100, 0, 0x8000, 7, 256, 128, 9), 0);
+        let t = read_texture(&mem, 0x100);
+        assert_eq!((t.format, t.data, t.width, t.height), (7, 0x8000, 256, 128));
+        assert_eq!((t.texture_type, t.mip_count), (0, 9));
+        assert_eq!(
+            init_texture(&mut mem, 0x100, 0xc000_0000, 0x8000, 7, 100, 4, 512),
+            0
+        );
+        let t = read_texture(&mem, 0x100);
+        assert_eq!(
+            (t.texture_type, t.stride, t.mip_count),
+            (TEXTURE_LINEAR_STRIDED, 512, 1)
+        );
+        assert_eq!(
+            init_texture(&mut mem, 0x100, 0, 0x8000, 7, 0, 4, 1),
+            SCE_GXM_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            init_texture(&mut mem, 0, 0, 0x8000, 7, 4, 4, 1),
+            SCE_GXM_ERROR_INVALID_POINTER
+        );
     }
-    const LINEAR: u32 = 0;
-    const TILED: u32 = 0x0040_0000;
-    const SWIZZLED: u32 = 0x0080_0000;
-    if (src_type == TILED && dest_type == SWIZZLED)
-        || (src_type == SWIZZLED && dest_type == TILED)
-        || (src_type == SWIZZLED && dest_type == SWIZZLED)
-    {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
-    }
-    let Some(src_bpp) = transfer_pixel_bytes(src_format) else {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
-    };
-    let Some(dst_bpp) = transfer_pixel_bytes(dest_format) else {
-        cpu.r[0] = SCE_GXM_ERROR_INVALID_VALUE;
-        return;
-    };
-
-    if width > 0 && height > 0 && src_bpp == dst_bpp {
-        let bpp = src_bpp;
-        let row_bytes = width * bpp;
-        if src_type == LINEAR && dest_type == LINEAR && color_key_mode == 0 {
-            if src_stride == row_bytes as i32
-                && dest_stride == row_bytes as i32
-                && src_x == 0
-                && dest_x == 0
-                && src_y == 0
-                && dest_y == 0
-            {
-                let _ = mem.copy_within(src_addr, dest_addr, row_bytes * height);
-            } else {
-                for y in 0..height {
-                    let s_off =
-                        i64::from(src_y + y) * i64::from(src_stride) + i64::from(src_x * bpp);
-                    let d_off =
-                        i64::from(dest_y + y) * i64::from(dest_stride) + i64::from(dest_x * bpp);
-                    let s = src_addr.wrapping_add_signed(s_off as i32);
-                    let d = dest_addr.wrapping_add_signed(d_off as i32);
-                    let _ = mem.copy_within(s, d, row_bytes);
-                }
-            }
-        } else {
-            let offset_of = |dx: u32, dy: u32, kind: u32, stride: i32| -> i64 {
-                match kind {
-                    TILED => {
-                        let stride_px = i64::from(stride) / i64::from(bpp);
-                        let in_tile = i64::from((dy % 32) * 32 + (dx % 32));
-                        let tile = (stride_px / 32) * i64::from(dy / 32) + i64::from(dx / 32);
-                        (tile * 1024 + in_tile) * i64::from(bpp)
-                    }
-                    SWIZZLED => {
-                        let m = divax_gfx::texture::morton(
-                            dx,
-                            dy,
-                            width.next_power_of_two(),
-                            height.next_power_of_two(),
-                        );
-                        i64::from(m * bpp)
-                    }
-                    _ => i64::from(dy) * i64::from(stride) + i64::from(dx * bpp),
-                }
-            };
-            for y in 0..height {
-                for x in 0..width {
-                    let s = src_addr.wrapping_add_signed(offset_of(
-                        src_x + x,
-                        src_y + y,
-                        src_type,
-                        src_stride,
-                    ) as i32);
-                    let d = dest_addr.wrapping_add_signed(offset_of(
-                        dest_x + x,
-                        dest_y + y,
-                        dest_type,
-                        dest_stride,
-                    ) as i32);
-                    let _ = mem.copy_within(s, d, bpp);
-                }
-            }
-        }
-    }
-
-    notify(cpu, mem, notification);
-    cpu.r[0] = 0;
 }

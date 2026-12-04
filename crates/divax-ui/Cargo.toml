@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 divax-core.workspace = true
+divax-container.workspace = true
 slint.workspace = true
 
 [build-dependencies]

@@ -18,7 +18,9 @@ pub mod fast;
 pub mod memory;
 pub mod neon;
 pub mod ops;
+pub mod system;
 pub mod vfp;
+pub mod watch;
 
 pub use cpu::{Cpu, Reg};
 pub use memory::GuestMemory;

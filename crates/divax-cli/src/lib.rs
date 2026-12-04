@@ -7,6 +7,7 @@
 mod gamepad;
 #[cfg(target_os = "macos")]
 mod gpu;
+pub mod install;
 mod recompile;
 mod window;
 
@@ -26,8 +27,12 @@ static FUNCTIONS: std::sync::OnceLock<&'static [(u32, divax_rt::exec::GuestFn)]>
 
 /// Run the command line, with `functions` as the recompiled game.
 pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCode {
-    let _ = FUNCTIONS.set(functions);
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The engine functions replaced by native code are left out of the generated crates.
+    let mut table = functions.to_vec();
+    table.extend(divax_native::functions());
+    let _ = FUNCTIONS.set(table.leak());
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    use_key_file(&mut args);
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {
             help();
@@ -46,9 +51,11 @@ pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCo
         Some("decode") => decode_file(&args[1..]),
         Some("codegen") => codegen_file(&args[1..]),
         Some("recompile") => recompile_game(&args[1..]),
+        Some("install") => install::command(&args[1..]),
         Some("census") => census(&args[1..]),
         Some("reloc") => reloc(&args[1..]),
         Some("run") => run_guest(&args[1..]),
+        Some("precache") => precache(&args[1..]),
         #[cfg(target_os = "macos")]
         Some("msl") => gpu::translate(&args[1..]),
         #[cfg(target_os = "macos")]
@@ -72,6 +79,44 @@ pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCo
             eprintln!("`{command}` henüz uygulanmadı: {milestone} kilometre taşına ait.");
             ExitCode::from(2)
         }
+    }
+}
+
+/// The user's key file: `--keys <file>` (taken out of `args`), else `DIVAX_KEYS_FILE`, else the one
+/// picked in the launcher, else `keys.txt` in the data folder, else a `keys.txt` beside the package
+/// or the licence. Keys are never part of this program.
+fn use_key_file(args: &mut Vec<String>) {
+    let mut chosen = None;
+    if let Some(i) = args.iter().position(|a| a == "--keys") {
+        if i + 1 < args.len() {
+            chosen = Some(PathBuf::from(args.remove(i + 1)));
+        }
+        args.remove(i);
+    }
+    if chosen.is_none() && std::env::var_os("DIVAX_KEYS_FILE").is_some() {
+        return;
+    }
+    let paths = Paths::resolve();
+    let chosen = chosen.or_else(|| {
+        let saved = Settings::load(&paths.config).ok()?.library.keys_file;
+        Some(PathBuf::from(saved)).filter(|p| p.is_file())
+    });
+    let chosen = chosen.or_else(|| Some(paths.root.join("keys.txt")).filter(|p| p.is_file()));
+    // Then a `keys.txt` beside the package or the licence, which is kept in the data folder so it
+    // is needed only once.
+    let chosen = chosen.or_else(|| {
+        let beside = |flag: &str| {
+            let i = args.iter().position(|a| a == flag)?;
+            let file = Path::new(args.get(i + 1)?).parent()?.join("keys.txt");
+            file.is_file().then_some(file)
+        };
+        let found = beside("--pkg").or_else(|| beside("--license"))?;
+        let kept = paths.root.join("keys.txt");
+        Some(if std::fs::copy(&found, &kept).is_ok() { kept } else { found })
+    });
+    if let Some(file) = chosen {
+        // SAFETY: called first thing in `main`, before any other thread exists.
+        unsafe { std::env::set_var("DIVAX_KEYS_FILE", file) };
     }
 }
 
@@ -136,6 +181,7 @@ struct Options {
     window: bool,
     software: bool,
     low_end: bool,
+    fullscreen: bool,
     fps: Option<u32>,
     scale: Option<String>,
     vsync: Option<bool>,
@@ -159,6 +205,7 @@ impl Options {
             window: false,
             software: false,
             low_end: false,
+            fullscreen: false,
             fps: None,
             scale: None,
             vsync: None,
@@ -188,6 +235,11 @@ impl Options {
                 }
                 "--low-end" => {
                     options.low_end = true;
+                    index += 1;
+                    continue;
+                }
+                "--fullscreen" => {
+                    options.fullscreen = true;
                     index += 1;
                     continue;
                 }
@@ -262,7 +314,7 @@ fn peek(args: &[String]) -> ExitCode {
         eprintln!("--pkg gerekli");
         return ExitCode::from(2);
     };
-    match pkg::peek(&path) {
+    match pkg::identify(&path) {
         Ok(info) => {
             println!("{}", info.summary());
             println!("  toplam boyut  {} bayt", info.total_size);
@@ -1485,8 +1537,8 @@ fn table_cases(elf: &divax_loader::Elf32, address: u32, halfword: bool) -> Vec<u
     cases
 }
 
-/// `imports`: every imported function by library, with its name, and how many the HLE layer
-/// implements.
+/// `imports`: every imported function by library, with its name, and how many the native layer
+/// binds.
 fn list_imports(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         return ExitCode::from(2);
@@ -1502,7 +1554,7 @@ fn list_imports(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let names = divax_loader::NidMap::bundled();
-    let implemented = divax_boot::hle::implemented();
+    let native: std::collections::HashSet<u32> = divax_native::replaced().collect();
     // With `--modules`, what the bundled modules that run as guest code export counts too.
     let mut lle = std::collections::HashSet::new();
     if let Some(dir) = &options.modules {
@@ -1523,16 +1575,16 @@ fn list_imports(args: &[String]) -> ExitCode {
     let mut done = 0;
     for library in &module.imports {
         let name_of = |nid: u32| names.name(&library.library, nid).unwrap_or("?");
-        let provided = |nid: u32| {
-            lle.contains(&(library.library.clone(), nid)) || implemented.contains(name_of(nid))
+        let provided = |nid: u32, stub: u32| {
+            lle.contains(&(library.library.clone(), nid)) || native.contains(&stub)
         };
-        let have = library.functions.iter().filter(|f| provided(f.nid)).count();
+        let have = library.functions.iter().filter(|f| provided(f.nid, f.stub)).count();
         println!("{} ({}/{})", library.library, have, library.functions.len());
         for function in &library.functions {
             let name = name_of(function.nid);
             let mark = if lle.contains(&(library.library.clone(), function.nid)) {
                 "↪"
-            } else if implemented.contains(name) {
+            } else if native.contains(&function.stub) {
                 "✔"
             } else {
                 " "
@@ -1542,7 +1594,7 @@ fn list_imports(args: &[String]) -> ExitCode {
         total += library.functions.len();
         done += have;
     }
-    println!("toplam {done} / {total} import uygulandı");
+    println!("toplam {done} / {total} import bağlı");
     ExitCode::SUCCESS
 }
 
@@ -1771,7 +1823,9 @@ fn run_guest(args: &[String]) -> ExitCode {
         .or_else(|| std::env::var("DIVAX_FPS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(saved.graphics.target_fps);
     divax_boot::devices::set_target_fps(target_fps);
-    let low_end = options.low_end || std::env::var("DIVAX_LOW_END").is_ok_and(|v| v == "1");
+    let low_end = options.low_end
+        || saved.graphics.low_end
+        || std::env::var("DIVAX_LOW_END").is_ok_and(|v| v == "1");
     let scale_arg = options.scale.or_else(|| std::env::var("DIVAX_SCALE").ok());
     let display = DisplayInfo::primary_or_fallback();
     let max_scale = saved
@@ -1836,11 +1890,83 @@ fn run_guest(args: &[String]) -> ExitCode {
                 low_end,
                 gamepad_layout,
                 deadzone: saved.input.deadzone,
+                fullscreen: options.fullscreen || saved.graphics.fullscreen,
+                mouse_touch: saved.input.touch_enabled,
             },
             move || boot_guest(path, config),
         );
     }
     ExitCode::from(boot_guest(path, config))
+}
+
+/// Shader variants known to be drawn in the game (derived from play sessions: program hashes and
+/// pipeline state only, no game data). The cache compiles the ones whose programs it has.
+pub const SHADER_SEED: &str = include_str!("../shaders/PCSB01007.jsonl");
+
+/// The installed game's shader cache, unless `DIVAX_SHADER_CACHE=0`.
+pub fn shader_cache_dir() -> Option<PathBuf> {
+    if std::env::var_os("DIVAX_SHADER_CACHE").is_some_and(|v| v == "0") {
+        return None;
+    }
+    Some(divax_core::game::Layout::new(&Paths::resolve()).shaders)
+}
+
+/// `precache`: fill the shader cache before the first start. The game boots without a window
+/// until it has registered its shader programs (it registers them all while it starts), those are
+/// kept in the cache, and every known variant is compiled once so the system's Metal cache holds
+/// it. Progress goes to stdout as `@programs <n>` and `@warm <done> <total>`.
+fn precache(args: &[String]) -> ExitCode {
+    let Some(options) = Options::parse(args) else {
+        return ExitCode::from(2);
+    };
+    let Some(path) = options.input else {
+        eprintln!("--file is required");
+        return ExitCode::from(2);
+    };
+    let Some(dir) = shader_cache_dir() else {
+        return ExitCode::SUCCESS;
+    };
+    divax_boot::capture::keep_programs_in(dir.join("programs"));
+    divax_boot::devices::set_target_fps(60);
+    let mut config = divax_boot::Config::from_env();
+    config.app0 = options.app.or(config.app0);
+    config.modules = options.modules.or(config.modules);
+    if config.ux0.is_none() {
+        config.ux0 = Some(Paths::resolve().display_root().join("vita/ux0"));
+    }
+    std::thread::spawn(move || boot_guest(path, config));
+    // Registration is over once the count has not moved for a while.
+    let started = std::time::Instant::now();
+    let (mut last, mut still) = (0, std::time::Instant::now());
+    while started.elapsed() < std::time::Duration::from_secs(90) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let n = divax_boot::capture::registered_programs();
+        if n != last {
+            (last, still) = (n, std::time::Instant::now());
+            println!("@programs {n}");
+        } else if n > 0 && still.elapsed() > std::time::Duration::from_secs(6) {
+            break;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut renderer = match divax_metal::Renderer::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        renderer.set_shader_cache(&dir);
+        let ready = renderer.warm(SHADER_SEED, |done, total| {
+            if done == total || done % 16 == 0 {
+                println!("@warm {done} {total}");
+            }
+        });
+        println!("@ready {ready}");
+    }
+    // The guest is still running; the process ends here.
+    std::process::exit(0);
 }
 
 /// Boot on a thread of its own, report how it ended, and give the process's exit code.
@@ -1883,7 +2009,7 @@ fn recompile_game(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     match recompile::recompile(&path, options.modules.as_deref(), &out) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

@@ -3,7 +3,7 @@
 //! It decodes with the same decoder and executes with the same executor ([`divax_codegen::exec`])
 //! the compiled code is checked against, so a function behaves the same whichever way it runs.
 //! A call made from interpreted code goes back through the dispatcher, so it reaches a compiled
-//! callee, an import's HLE handler, or the interpreter again; a return returns. Every other branch
+//! callee, a native function, or the interpreter again; a return returns. Every other branch
 //! just continues interpreting at its target — a tail call or a jump inside the function alike.
 
 use divax_codegen::decode::decode_thumb;
@@ -44,13 +44,8 @@ fn step_limit() -> u64 {
     })
 }
 
-/// Instructions interpreted so far on this thread.
-pub fn steps() -> u64 {
-    STEPS.with(std::cell::Cell::get)
-}
-
 /// Run the function at `entry` until it returns. Installed as the dispatcher's fallback.
-pub fn interpret(cpu: &mut Cpu, mem: &mut GuestMemory, entry: u32) {
+pub(crate) fn interpret(cpu: &mut Cpu, mem: &mut GuestMemory, entry: u32) {
     STACK.with(|s| s.borrow_mut().push(entry & !1));
     // Popped on return and on a stop's unwind alike.
     struct Pop;

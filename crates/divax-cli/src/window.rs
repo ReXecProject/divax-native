@@ -41,6 +41,10 @@ pub struct WindowOptions {
     pub low_end: bool,
     pub gamepad_layout: divax_core::GamepadLayout,
     pub deadzone: f32,
+    /// Open full screen (borderless, on the current display).
+    pub fullscreen: bool,
+    /// The mouse acts as the touch screen (left: one finger, right: two).
+    pub mouse_touch: bool,
 }
 
 struct Shown {
@@ -175,6 +179,9 @@ struct App {
     mouse_left: bool,
     mouse_right: bool,
     key_stick_dirs: u8,
+    fullscreen: bool,
+    mouse_touch: bool,
+    modifiers: winit::keyboard::ModifiersState,
 }
 
 fn pointer_to_vita(pos: (f64, f64), win: (u32, u32)) -> (u16, u16) {
@@ -253,9 +260,22 @@ impl ApplicationHandler<Event> for App {
         if self.screen.is_some() {
             return;
         }
-        let attributes = Window::default_attributes()
+        // Sized from the screen, not a fixed 960 × 544: most of the display with the Vita's aspect.
+        let (width, height) = events
+            .primary_monitor()
+            .map(|m| {
+                let logical = m.size().to_logical::<f64>(m.scale_factor());
+                divax_core::resolution::window_size((logical.width, logical.height), 0.8)
+            })
+            .unwrap_or((960.0, 544.0));
+        let mut attributes = Window::default_attributes()
             .with_title("DivaX — ilk kare bekleniyor")
-            .with_inner_size(winit::dpi::LogicalSize::new(960, 544));
+            .with_inner_size(winit::dpi::LogicalSize::new(width, height))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(480, 272));
+        if self.fullscreen {
+            attributes =
+                attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
         let window = match events.create_window(attributes) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -358,7 +378,7 @@ impl ApplicationHandler<Event> for App {
                     self.sync_mouse_touch();
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput { state, button, .. } if self.mouse_touch => {
                 let down = state == ElementState::Pressed;
                 match button {
                     MouseButton::Left => {
@@ -372,9 +392,24 @@ impl ApplicationHandler<Event> for App {
                     _ => {}
                 }
             }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
+                    let toggle = key == KeyCode::F11
+                        || (key == KeyCode::KeyF
+                            && self.modifiers.super_key()
+                            && self.modifiers.control_key());
+                    if toggle {
+                        if down && let Some((window, _)) = &self.screen {
+                            self.fullscreen = window.fullscreen().is_none();
+                            window.set_fullscreen(
+                                self.fullscreen
+                                    .then_some(winit::window::Fullscreen::Borderless(None)),
+                            );
+                        }
+                        return;
+                    }
                     match key {
                         KeyCode::Space => devices::set_star_input(false, down),
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => {
@@ -389,6 +424,49 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Dynamic resolution: one scale down when frames keep missing the frame-rate budget, one up
+/// (never past the window's ceiling) when they keep finishing in well under half of it.
+#[derive(Default)]
+struct Pacer {
+    average: f32,
+    frames: u32,
+    slow: u32,
+    fast: u32,
+}
+
+impl Pacer {
+    fn step(&mut self, seconds: f32, scale: u32, ceiling: u32) -> Option<u32> {
+        let fps = match divax_boot::devices::target_fps() {
+            0 => 120,
+            f => f,
+        };
+        let budget = 1.0 / fps as f32;
+        self.frames += 1;
+        self.average += (seconds - self.average) * if self.frames < 10 { 0.5 } else { 0.05 };
+        // Shader compilation and scene loads spike; judge only after things settle.
+        if self.frames < 60 {
+            return None;
+        }
+        if self.average > budget * 1.25 {
+            self.slow += 1;
+        } else {
+            self.slow = 0;
+        }
+        if self.average < budget * 0.45 {
+            self.fast += 1;
+        } else {
+            self.fast = 0;
+        }
+        if self.slow >= 45 && scale > divax_core::resolution::MIN_SCALE {
+            Some(scale - 1)
+        } else if self.fast >= 600 && scale < ceiling {
+            Some(scale + 1)
+        } else {
+            None
         }
     }
 }
@@ -467,8 +545,25 @@ fn render_gpu(
     options: WindowOptions,
 ) -> Result<(), String> {
     let mut renderer = divax_metal::Renderer::new()?;
+    // The GPU reads the game's memory directly; `DIVAX_COPY_FRAMES=1` copies each frame's data
+    // instead (the old capture path).
+    let direct = std::env::var_os("DIVAX_COPY_FRAMES").is_none_or(|v| v == "0");
+    if direct {
+        divax_boot::capture::enable_direct();
+        renderer.on_completed(divax_boot::capture::frame_done);
+    }
     renderer.set_low_end(options.low_end);
     renderer.set_scale(options.scale);
+    // Every shader variant seen before (and the seed list) is compiled now, not mid-frame.
+    if let Some(dir) = crate::shader_cache_dir() {
+        let started = Instant::now();
+        renderer.set_shader_cache(&dir);
+        let ready = renderer.warm(crate::SHADER_SEED, |_, _| {});
+        eprintln!(
+            "[pencere] gölgelendirici önbelleği: {ready} değişke hazır ({:.2} s)",
+            started.elapsed().as_secs_f32()
+        );
+    }
     eprintln!(
         "[pencere] GPU: {} · ölçek {}x · vsync {}{}",
         renderer.device_name(),
@@ -494,6 +589,8 @@ fn render_gpu(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(1);
+    let mut ceiling = options.scale;
+    let mut pacer = Pacer::default();
     // Keep 2 requested frames ahead so the guest records frame N+1 while frame N renders,
     // preventing alternating dropped frames (~30.1 fps) and swapchain flicker.
     divax_boot::capture::request_live_min(2);
@@ -502,9 +599,18 @@ fn render_gpu(
             return Ok(());
         };
         while let Ok(newer) = frames.try_recv() {
+            // Not drawn: the engine may reuse its memory.
+            divax_boot::capture::frame_done(live.frame.index);
             live = newer;
         }
         divax_boot::capture::request_live_min(2);
+        if direct
+            && !renderer.has_guest()
+            && let Some((base, size)) = divax_boot::capture::guest_region()
+            && let Err(e) = renderer.set_guest(base, size, divax_boot::capture::texture_version)
+        {
+            eprintln!("[pencere] {e}");
+        }
         for size in target.try_iter() {
             if let Target::Size(width, height) = size {
                 layer.resize(width, height);
@@ -514,8 +620,9 @@ fn render_gpu(
                         height_px: height,
                         scale_factor: 1.0,
                     };
-                    let next = divax_core::resolution::auto_scale(&info, options.max_scale);
-                    renderer.set_scale(next);
+                    ceiling = divax_core::resolution::auto_scale(&info, options.max_scale);
+                    renderer.set_scale(ceiling);
+                    pacer = Pacer::default();
                 }
             }
         }
@@ -567,7 +674,38 @@ fn render_gpu(
             outcome
         };
         let seconds = started.elapsed().as_secs_f32();
-        let _ = outcome;
+        // Shaders compiled in the middle of the game are what the shader cache is for: with
+        // `DIVAX_LOG_FPS`, each frame that had to compile one is reported with its time.
+        if outcome.compiled > 0 && std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0") {
+            eprintln!(
+                "[pencere] kare {index}: {} gölgelendirici/işlem hattı derlendi ({:.1} ms)",
+                outcome.compiled,
+                seconds * 1000.0
+            );
+        }
+        // A movie's pictures are decoded and uploaded each frame whatever the scale: not a
+        // reason to draw the game smaller.
+        let movie = divax_boot::video::playing();
+        if movie {
+            pacer = Pacer::default();
+        }
+        if options.auto_scale
+            && !movie
+            && let Some(next) = pacer.step(
+                // The scale is what the GPU pays for: judged on its time when there is one.
+                renderer.gpu_seconds().unwrap_or(seconds),
+                renderer.scale(),
+                ceiling,
+            )
+        {
+            eprintln!(
+                "[pencere] dinamik çözünürlük: {}x → {next}x (GPU {:.1} ms)",
+                renderer.scale(),
+                pacer.average * 1000.0
+            );
+            renderer.set_scale(next);
+            pacer = Pacer::default();
+        }
         send(Shown {
             frame: index,
             seconds,
@@ -590,7 +728,7 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
     };
     #[cfg(target_os = "macos")]
     divax_metal::stay_awake();
-    divax_boot::devices::set_audible(true);
+    divax_native::sound::set_audible(true);
     crate::gamepad::spawn(options.gamepad_layout, options.deadzone);
     let frames = divax_boot::capture::enable_live();
     let shown = events.create_proxy();
@@ -625,6 +763,7 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
         let _ = ended.send_event(Event::Ended(guest()));
     });
     let log_fps = std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0");
+    let (fullscreen, mouse_touch) = (options.fullscreen, options.mouse_touch);
     let mut app = App {
         backend,
         screen: None,
@@ -639,6 +778,9 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
         mouse_left: false,
         mouse_right: false,
         key_stick_dirs: 0,
+        fullscreen,
+        mouse_touch,
+        modifiers: Default::default(),
     };
     if let Err(e) = events.run_app(&mut app) {
         fail(&e);

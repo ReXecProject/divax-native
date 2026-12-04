@@ -4,13 +4,13 @@
 //! Generated code is one Rust function per guest function. Calls to a function in the same module
 //! are direct Rust calls; everything else — calls through registers, tail calls, calls into another
 //! generated module — goes through [`call`], which looks the address up in the installed
-//! [`Program`]. A call to an import stub runs the high-level (HLE) handler registered for the
-//! import's NID instead.
+//! [`Program`]. An import stub goes to the bundled module that exports it or to the native function
+//! bound at its address; there is no import dispatch by NID.
 //!
 //! Guest returns are Rust returns: a function leaves with r15 holding where it returned to, and the
 //! caller checks that this is the instruction after its call. Anything that cannot continue —
-//! an untranslated instruction, a guest memory fault, a jump to an address with no code, an import
-//! with no handler — stops the guest thread with a [`Stop`] value carried by an unwind, which
+//! an untranslated instruction, a guest memory fault, a jump to an address with no code, an unbound
+//! import — stops the guest thread with a [`Stop`] value carried by an unwind, which
 //! [`run`] catches. Nothing else in the process is affected.
 
 use crate::{Cpu, GuestMemory};
@@ -20,11 +20,6 @@ use std::sync::OnceLock;
 
 /// A recompiled guest function.
 pub type GuestFn = unsafe fn(&mut Cpu, &mut GuestMemory);
-
-/// An HLE implementation of an imported function. It reads its arguments from the registers and
-/// stack like the real one, writes results to r0/r1, and returns; the return to the guest caller
-/// is done for it.
-pub type Hle = fn(&mut Cpu, &mut GuestMemory);
 
 /// Why a guest thread stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +33,7 @@ pub enum Stop {
     /// A callee came back somewhere other than the instruction after the call (longjmp, a
     /// corrupted return address).
     UnexpectedReturn { expected: u32, got: u32 },
-    /// An import stub was called whose NID has no HLE handler yet.
+    /// An import stub was called that is neither linked to a module nor bound natively.
     MissingImport { stub: u32, nid: u32, name: String },
     /// The guest asked to exit (sceKernelExitProcess and friends).
     Exit { code: u32 },
@@ -115,13 +110,12 @@ impl Hasher for AddressHasher {
     }
 }
 
-/// Everything the dispatcher needs: the translated functions, the import stubs, and the HLE
-/// handlers.
+/// Everything the dispatcher needs: the translated functions, the import stubs, their links to
+/// other modules' exports, and the native functions bound in their place.
 #[derive(Default)]
 pub struct Program {
     functions: Vec<(u32, GuestFn)>,
     imports: ByAddress<Import>,
-    hle: ByAddress<Hle>,
     /// Import stubs bound to a function another loaded module exports: stub → its entry.
     links: ByAddress<u32>,
     /// The interpreter, and the code ranges (one per module) it may run.
@@ -129,6 +123,9 @@ pub struct Program {
     code: Vec<(u32, u32)>,
     /// The functions of each code range by half-word, built by [`install`].
     tables: Vec<(u32, Vec<Option<GuestFn>>)>,
+    /// Functions at addresses outside every code range: import stubs a module's call is bound
+    /// to natively (it takes the place of the import), built by [`install`].
+    bound: ByAddress<GuestFn>,
 }
 
 /// Runs a function that has no compiled translation (an interpreter): called like a function,
@@ -157,12 +154,6 @@ impl Program {
                 name: name.into(),
             },
         );
-        self
-    }
-
-    /// Register an HLE handler for a NID.
-    pub fn hle(mut self, nid: u32, handler: Hle) -> Self {
-        self.hle.insert(nid, handler);
         self
     }
 
@@ -204,8 +195,36 @@ pub fn install(mut program: Program) -> bool {
             }
             program.tables.push((lo, table));
         }
+        let bound: Vec<(u32, GuestFn)> = program
+            .functions
+            .iter()
+            .copied()
+            .filter(|(address, _)| {
+                !program
+                    .code
+                    .iter()
+                    .any(|(lo, hi)| (lo..hi).contains(&address))
+            })
+            .collect();
+        program.bound.extend(bound);
     }
     PROGRAM.set(program).is_ok()
+}
+
+/// Import stubs neither linked to another module nor bound to native code: a call to one stops
+/// the run with [`Stop::MissingImport`]. `(stub, name)`, by address.
+pub fn unbound_imports() -> Vec<(u32, String)> {
+    let Some(program) = PROGRAM.get() else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u32, String)> = program
+        .imports
+        .iter()
+        .filter(|(stub, _)| !program.links.contains_key(stub) && !program.bound.contains_key(stub))
+        .map(|(stub, i)| (*stub, i.name.clone()))
+        .collect();
+    out.sort();
+    out
 }
 
 /// Stop the current guest thread.
@@ -215,8 +234,49 @@ pub fn stop(stop: Stop) -> ! {
 
 /// Transfer control to `target` as a call: run the function there (or the import's handler)
 /// and come back. The caller has set LR.
+/// `DIVAX_WATCH=0xADDR`: report each distinct caller (LR) of an indirectly called guest function.
+fn watch(cpu: &Cpu, target: u32) {
+    static WATCH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let watched = WATCH.get_or_init(|| {
+        let v = std::env::var("DIVAX_WATCH").ok()?;
+        u32::from_str_radix(v.trim_start_matches("0x"), 16)
+            .ok()
+            .map(|a| a & !1)
+    });
+    if *watched != Some(target) {
+        return;
+    }
+    if std::env::var_os("DIVAX_WATCH_ALL").is_some() {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let t = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        eprintln!(
+            "[watch] t={t:.4} lr 0x{:08x} r0 0x{:08x} r1 0x{:08x} r2 0x{:08x} r3 0x{:08x} {}",
+            cpu.r[14],
+            cpu.r[0],
+            cpu.r[1],
+            cpu.r[2],
+            cpu.r[3],
+            std::thread::current().name().unwrap_or("?")
+        );
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&cpu.r[14]) {
+        seen.push(cpu.r[14]);
+        eprintln!(
+            "[watch] 0x{target:08x} ← lr 0x{:08x} r0 0x{:08x} r1 0x{:08x}",
+            cpu.r[14], cpu.r[0], cpu.r[1]
+        );
+    }
+}
+
 pub fn call(cpu: &mut Cpu, mem: &mut GuestMemory, target: u32) {
     let target = target & !1;
+    watch(cpu, target);
     if let Some(program) = PROGRAM.get() {
         for (lo, table) in &program.tables {
             if let Some(&slot) = table.get((target.wrapping_sub(*lo) / 2) as usize) {
@@ -236,43 +296,19 @@ pub fn call(cpu: &mut Cpu, mem: &mut GuestMemory, target: u32) {
             call(cpu, mem, entry);
             return;
         }
-        if let Some(import) = program.imports.get(&target) {
-            match program.hle.get(&import.nid) {
-                Some(handler) => {
-                    let args = [cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3]];
-                    if trace_enter() {
-                        eprintln!(
-                            "[import →] {}(0x{:x}, 0x{:x}, 0x{:x}, 0x{:x})  [{}]",
-                            import.name,
-                            args[0],
-                            args[1],
-                            args[2],
-                            args[3],
-                            std::thread::current().name().unwrap_or("?")
-                        );
-                    }
-                    handler(cpu, mem);
-                    if trace_imports(&import.name) {
-                        eprintln!(
-                            "[import] {}(0x{:x}, 0x{:x}, 0x{:x}, 0x{:x}) = 0x{:x}  ← 0x{:08x}",
-                            import.name,
-                            args[0],
-                            args[1],
-                            args[2],
-                            args[3],
-                            cpu.r[0],
-                            cpu.r[14] & !1
-                        );
-                    }
-                    cpu.r[15] = cpu.r[14] & !1;
-                }
-                None => stop(Stop::MissingImport {
-                    stub: target,
-                    nid: import.nid,
-                    name: import.name.clone(),
-                }),
-            }
+        if let Some(&f) = program.bound.get(&target) {
+            let back = cpu.r[14] & !1;
+            // Safety: as for the tables above.
+            unsafe { f(cpu, mem) };
+            cpu.r[15] = back;
             return;
+        }
+        if let Some(import) = program.imports.get(&target) {
+            stop(Stop::MissingImport {
+                stub: target,
+                nid: import.nid,
+                name: import.name.clone(),
+            });
         }
         if let Some(fallback) = program.fallback
             && program
@@ -287,29 +323,6 @@ pub fn call(cpu: &mut Cpu, mem: &mut GuestMemory, target: u32) {
     let from = cpu.r[14] & !1;
     cpu.r[15] = target;
     stop(Stop::UnknownTarget { target, from });
-}
-
-/// `DIVAX_TRACE_IMPORTS`: print every HLE call with its arguments and result.
-fn trace_imports(name: &str) -> bool {
-    static TRACED: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    let traced = TRACED.get_or_init(|| {
-        let value = std::env::var("DIVAX_TRACE_IMPORTS").ok()?;
-        Some(match value.as_str() {
-            "1" | "enter" => Vec::new(),
-            names => names.split(',').map(str::to_string).collect(),
-        })
-    });
-    match traced {
-        None => false,
-        Some(names) => names.is_empty() || names.iter().any(|n| name.contains(n.as_str())),
-    }
-}
-
-/// `DIVAX_TRACE_IMPORTS=enter`: also print each HLE call as it starts, with the host thread, to
-/// see where a thread blocks.
-fn trace_enter() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DIVAX_TRACE_IMPORTS").is_ok_and(|v| v == "enter"))
 }
 
 /// Where a guest call made by [`run`] returns to: an address no code lives at.

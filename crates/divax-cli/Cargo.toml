@@ -15,6 +15,7 @@ name = "divaxctl"
 path = "src/main.rs"
 
 [dependencies]
+divax-native.workspace = true
 divax-core.workspace = true
 divax-container.workspace = true
 divax-loader.workspace = true
@@ -25,6 +26,7 @@ divax-boot.workspace = true
 divax-gfx.workspace = true
 divax-metal.workspace = true
 serde_json = "1"
+sha2.workspace = true
 toml.workspace = true
 winit.workspace = true
 softbuffer.workspace = true

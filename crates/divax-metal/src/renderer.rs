@@ -2,6 +2,7 @@
 
 use crate::WindowLayer;
 use divax_gfx::gxp::{Category, Kind, Program};
+use crate::shader_cache::{ShaderCache, Variant};
 use divax_gfx::msl::{self, Function};
 use divax_gfx::raster::{SURFACE_LIFE, Store, secondary_attributes};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
@@ -82,6 +83,23 @@ struct PipelineKey {
     depth: bool,
 }
 
+/// A rectangle: x0, y0, x1, y1 (exclusive).
+type Rect = [usize; 4];
+
+const EVERYWHERE: Rect = [0, 0, usize::MAX, usize::MAX];
+
+fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    Some(match a {
+        None => b,
+        Some(a) => [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ],
+    })
+}
+
 /// A colour surface.
 struct Target {
     desc: ColorSurface,
@@ -158,7 +176,75 @@ struct Ready {
     indices: (Object<dyn MTLBuffer>, usize, MTLIndexType, usize),
 }
 
+/// The game's memory as one GPU buffer, mapped without a copy (direct mode).
+pub struct GuestView {
+    base: *const u8,
+    size: usize,
+    buffer: Object<dyn MTLBuffer>,
+    /// A texture's contents' version at (address, size, frame): equal while unchanged.
+    version: fn(u32, u32, u64) -> u64,
+}
+
+/// Bytes a draw reads: from a recorded blob, or straight from guest memory.
+enum Bytes {
+    Blob(std::sync::Arc<Vec<u8>>, usize, usize),
+    Guest(*const u8, usize),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Blob(b, at, len) => &b[*at..*at + *len],
+            // SAFETY: checked against the guest block's size when made; the block lives for the
+            // whole run.
+            Bytes::Guest(p, len) => unsafe { std::slice::from_raw_parts(*p, *len) },
+        }
+    }
+}
+
+/// The GPU time the last finished frame added, in seconds (`f64` bits; 0 before the first).
+static LAST_GPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the GPU finished the frame before (`f64` bits, GPU clock).
+static LAST_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Encoders made, by kind (pass, blit, clear), for `DIVAX_GPU_TIME`.
+static ENCODERS: [std::sync::atomic::AtomicU32; 3] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+fn counted(kind: usize) {
+    ENCODERS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `DIVAX_GPU_TIME=1`: the GPU time of frames, averaged and printed every 120.
+fn gpu_time(index: u64, seconds: f64) {
+    static SUM: std::sync::Mutex<(f64, f64, u32)> = std::sync::Mutex::new((0.0, 0.0, 0));
+    let mut s = SUM.lock().unwrap_or_else(|e| e.into_inner());
+    s.0 += seconds;
+    s.1 = s.1.max(seconds);
+    s.2 += 1;
+    if s.2 == 120 {
+        let take =
+            |k: usize| ENCODERS[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 120.0;
+        eprintln!(
+            "[gpu] kare {index}: ortalama {:.2} ms, en çok {:.2} ms · kare başına {:.1} geçiş, {:.1} kopya, {:.1} temizleme",
+            s.0 * 1000.0 / 120.0,
+            s.1 * 1000.0,
+            take(0),
+            take(1),
+            take(2)
+        );
+        *s = (0.0, 0.0, 0);
+    }
+}
+
+/// Called with a frame's index once the GPU is done with it.
+pub type Completed = fn(u64);
+
 pub struct Renderer {
+    shader_cache: Option<ShaderCache>,
+    guest: Option<Rc<GuestView>>,
+    completed: Option<Completed>,
     device: Object<dyn MTLDevice>,
     queue: Object<dyn MTLCommandQueue>,
     programs: HashMap<u64, Result<Rc<Parsed>, String>>,
@@ -176,6 +262,9 @@ pub struct Renderer {
     max_static_bytes: usize,
     /// Copies of surfaces a scene samples at another size or while drawing to them.
     copies: HashMap<(u32, u32, u32, u32), Tex>,
+    /// What changed in each copy's surface since the copy was taken: a rectangle in surface
+    /// pixels (scaled), or nothing. A copy is refreshed only there.
+    stale: HashMap<(u32, u32, u32, u32), Option<Rect>>,
     depths: HashMap<(u32, u32), Tex>,
     surfaces: BTreeMap<u32, Target>,
     arenas: [Arena; IN_FLIGHT],
@@ -301,9 +390,29 @@ impl Arena {
 struct Data<'a> {
     draw: &'a Draw,
     store: &'a dyn Store,
+    /// Guest memory, when the draw carries no data of its own (direct mode).
+    guest: Option<Rc<GuestView>>,
+    frame: u64,
 }
 
 impl Data<'_> {
+    fn direct(&self) -> Option<&GuestView> {
+        self.guest.as_deref().filter(|_| self.draw.data.is_empty())
+    }
+
+    /// `size` bytes at `address`.
+    fn bytes(&self, address: u32, size: u32) -> Option<Bytes> {
+        if let Some(g) = self.direct() {
+            let end = address as usize + size as usize;
+            // SAFETY: inside the guest block.
+            return (end <= g.size)
+                .then(|| Bytes::Guest(unsafe { g.base.add(address as usize) }, size as usize));
+        }
+        let (hash, at) = self.find(address, size)?;
+        let blob = self.store.blob(hash)?;
+        Some(Bytes::Blob(blob, at, size as usize))
+    }
+
     /// The blob holding `address`, and the offset in it.
     fn find(&self, address: u32, size: u32) -> Option<(u64, usize)> {
         self.draw.data.iter().find_map(|b| {
@@ -318,6 +427,7 @@ fn black(
     texture: &ProtocolObject<dyn MTLTexture>,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
 ) -> Result<(), String> {
+    counted(2);
     let pass = MTLRenderPassDescriptor::new();
     // SAFETY: attachment 0 always exists.
     let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -342,6 +452,9 @@ impl Renderer {
         let device = MTLCreateSystemDefaultDevice().ok_or("Metal aygıtı yok")?;
         let queue = device.newCommandQueue().ok_or("Metal kuyruğu yok")?;
         Ok(Self {
+            shader_cache: None,
+            guest: None,
+            completed: None,
             device,
             queue,
             programs: HashMap::new(),
@@ -358,6 +471,7 @@ impl Renderer {
             static_bytes: 0,
             max_static_bytes: DEFAULT_MAX_STATIC_BYTES,
             copies: HashMap::new(),
+            stale: HashMap::new(),
             depths: HashMap::new(),
             surfaces: BTreeMap::new(),
             arenas: Default::default(),
@@ -365,6 +479,83 @@ impl Renderer {
             scale: 1,
             show: None,
         })
+    }
+
+    /// Read draws' memory straight from the guest space at `base` (`size` bytes, page aligned):
+    /// one GPU buffer over it, with no copy. `version` tells when a texture changed.
+    pub fn set_guest(
+        &mut self,
+        base: *mut u8,
+        size: usize,
+        version: fn(u32, u32, u64) -> u64,
+    ) -> Result<(), String> {
+        let size = size.min(self.device.maxBufferLength());
+        let pointer = NonNull::new(base.cast::<c_void>()).ok_or("bellek yok")?;
+        // SAFETY: the block is page aligned, at least `size` long, and outlives the renderer
+        // (it lives for the whole run); no deallocator, the guest owns it.
+        let buffer = unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pointer,
+                    size,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+                .ok_or("oyun belleği GPU'ya bağlanamadı")?
+        };
+        self.guest = Some(Rc::new(GuestView {
+            base,
+            size,
+            buffer,
+            version,
+        }));
+        Ok(())
+    }
+
+    /// How long the GPU took for the last frame it finished: what the drawing scale costs,
+    /// without the CPU work of a frame (texture decoding, shader compiles).
+    pub fn gpu_seconds(&self) -> Option<f32> {
+        let bits = LAST_GPU.load(std::sync::atomic::Ordering::Relaxed);
+        (bits != 0).then(|| f64::from_bits(bits) as f32)
+    }
+
+    pub fn has_guest(&self) -> bool {
+        self.guest.is_some()
+    }
+
+    /// Call `f` with each frame's index once the GPU has finished it.
+    pub fn on_completed(&mut self, f: Completed) {
+        self.completed = Some(f);
+    }
+
+    /// After `commit`: report the frame done when the GPU is.
+    fn report(&self, commands: &ProtocolObject<dyn MTLCommandBuffer>, index: u64) {
+        static GPU_TIME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let timed = *GPU_TIME.get_or_init(|| std::env::var_os("DIVAX_GPU_TIME").is_some());
+        let completed = self.completed;
+        let block =
+            block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the finished command buffer.
+                let done = unsafe { done.as_ref() };
+                // Frames in flight overlap on the GPU: count only what this one added to the time
+                // the GPU was busy.
+                let (start, end) = (done.GPUStartTime(), done.GPUEndTime());
+                let previous = f64::from_bits(
+                    LAST_END.swap(end.to_bits(), std::sync::atomic::Ordering::Relaxed),
+                );
+                let seconds = end - start.max(previous);
+                if seconds > 0.0 {
+                    LAST_GPU.store(seconds.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                }
+                if timed {
+                    gpu_time(index, seconds);
+                }
+                if let Some(f) = completed {
+                    f(index)
+                }
+            });
+        // SAFETY: the block is retained by the command buffer until it runs.
+        unsafe { commands.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
     }
 
     /// Tune GPU cache budgets for low-memory / entry-level Macs.
@@ -391,6 +582,7 @@ impl Renderer {
             self.surfaces.clear();
             self.depths.clear();
             self.copies.clear();
+            self.stale.clear();
         }
     }
 
@@ -400,6 +592,15 @@ impl Renderer {
 
     /// Compile MSL; the function `name` of it.
     pub fn compile(&self, source: &str, name: &str) -> Result<Object<dyn MTLFunction>, String> {
+        if let Some(dir) = std::env::var_os("DIVAX_DUMP_MSL") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!(
+                "{name}-{:016x}.metal",
+                divax_gfx::hash64(source.as_bytes())
+            ));
+            let _ = std::fs::write(file, source);
+        }
         let options = MTLCompileOptions::new();
         // As the interpreter computes: no reordering, and NaN and infinity kept.
         options.setMathMode(MTLMathMode::Safe);
@@ -498,17 +699,22 @@ impl Renderer {
     /// A texture in memory, decoded (or raw-unswizzled for BC1/BC2/BC3) and uploaded.
     fn uploaded(&mut self, t: &Texture, data: &Data) -> Result<Tex, String> {
         let size = texture::top_level_size(t).map_err(|e| e.to_string())?;
-        let (hash, at) = data
-            .find(t.data, size)
-            .filter(|(_, at)| *at == 0)
-            .ok_or("doku verisi yok")?;
+        let hash = match data.direct() {
+            Some(g) => (g.version)(t.data, size, data.frame),
+            None => {
+                data.find(t.data, size)
+                    .filter(|(_, at)| *at == 0)
+                    .ok_or("doku verisi yok")?
+                    .0
+            }
+        };
         let now = self.frame as u64;
         if let Some(found) = self.textures.get_mut(&(hash, *t)) {
             found.used = now;
             return Ok(found.texture.clone());
         }
-        let bytes = data.store.blob(hash).ok_or("doku verisi yok")?;
-        let slice = &bytes[at..];
+        let bytes = data.bytes(t.data, size).ok_or("doku verisi yok")?;
+        let slice = &bytes[..];
         let base = t.format >> 24;
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
@@ -631,6 +837,7 @@ impl Renderer {
             return Ok(s.texture.clone());
         }
         let (source, desc) = (s.texture.clone(), s.desc);
+        let s_data = desc.data;
         // One copy per scene: everything it samples is as it was when the scene began.
         let key = (t.data, t.width, t.height);
         if let Some(c) = copied.get(&key) {
@@ -640,6 +847,7 @@ impl Renderer {
         let copy = match self.copies.get(&full) {
             Some(c) => c.clone(),
             None => {
+                self.stale.insert(full, Some(EVERYWHERE));
                 let c = self.texture(
                     source.pixelFormat(),
                     t.width * self.scale,
@@ -653,24 +861,147 @@ impl Renderer {
                 c
             }
         };
+        // Only what was drawn since the copy was last taken.
+        let (width, height) = (
+            (t.width.min(desc.width) * self.scale) as usize,
+            (t.height.min(desc.height) * self.scale) as usize,
+        );
+        let Some([x0, y0, x1, y1]) = self.stale.get(&full).copied().unwrap_or(Some(EVERYWHERE))
+        else {
+            copied.insert(key, copy.clone());
+            return Ok(copy);
+        };
+        self.stale.insert(full, None);
+        let (x1, y1) = (x1.min(width), y1.min(height));
+        if x0 >= x1 || y0 >= y1 {
+            copied.insert(key, copy.clone());
+            return Ok(copy);
+        }
+        counted(1);
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("DIVAX_TRACE_COPIES").is_some())
+            && self.frame.is_multiple_of(600)
+        {
+            eprintln!(
+                "[kopya] kare {}: doku 0x{:08x} {}x{} biçim 0x{:08x} ← hedef 0x{:08x} {}x{} (çizilen 0x{target:08x})",
+                self.frame, t.data, t.width, t.height, t.format, s_data, desc.width, desc.height
+            );
+        }
         let blit = commands
             .blitCommandEncoder()
             .ok_or("kopya kodlayıcısı yok")?;
         // SAFETY: the region lies inside both textures.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                &source, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                &source, 0, 0, MTLOrigin { x: x0, y: y0, z: 0 },
                 MTLSize {
-                    width: (t.width.min(desc.width) * self.scale) as usize,
-                    height: (t.height.min(desc.height) * self.scale) as usize,
+                    width: x1 - x0,
+                    height: y1 - y0,
                     depth: 1,
                 },
-                &copy, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                &copy, 0, 0, MTLOrigin { x: x0, y: y0, z: 0 },
             );
         }
         blit.endEncoding();
         copied.insert(key, copy.clone());
         Ok(copy)
+    }
+
+    /// The functions and pipeline for one shader variant, compiled on first use. A new one is
+    /// recorded in the shader cache, so the next start compiles it before the first frame.
+    fn prepare(
+        &mut self,
+        v: &Variant,
+        (vs, fs): (&Parsed, &Parsed),
+        store: &dyn Store,
+        outcome: &mut Outcome,
+    ) -> Result<(Rc<Compiled>, Rc<Compiled>, Object<dyn MTLRenderPipelineState>), String> {
+        let vp = &v.vertex;
+        let vertex_key = VertexKey::new(vp);
+        let vertex = match self.vertex.get(&vertex_key) {
+            Some(f) => f.clone(),
+            None => {
+                outcome.compiled += 1;
+                let f = msl::vertex(&vs.program, &vs.primary, vp).and_then(|info| {
+                    let function = self.compile(&info.source, "vmain")?;
+                    Ok(Rc::new(Compiled { function, info }))
+                });
+                self.vertex.insert(vertex_key.clone(), f.clone());
+                f
+            }
+        }
+        .map_err(|e| format!("köşe {:016x}: {e}", vp.hash))?;
+        let fragment_key = (v.fragment, v.natural);
+        let fragment = match self.fragment.get(&fragment_key) {
+            Some(f) => f.clone(),
+            None => {
+                outcome.compiled += 1;
+                let f = msl::fragment(&fs.program, &fs.primary, v.natural).and_then(|info| {
+                    let function = self.compile(&info.source, "fmain")?;
+                    Ok(Rc::new(Compiled { function, info }))
+                });
+                self.fragment.insert(fragment_key, f.clone());
+                f
+            }
+        }
+        .map_err(|e| format!("parça {:016x}: {e}", v.fragment))?;
+        let key = PipelineKey {
+            vertex: vertex_key,
+            fragment: fragment_key,
+            blend: v.blend.map(|b| {
+                [
+                    b.color_mask,
+                    b.color_func,
+                    b.alpha_func,
+                    b.color_src,
+                    b.color_dst,
+                    b.alpha_src,
+                    b.alpha_dst,
+                ]
+            }),
+            format: v.format,
+            depth: v.depth,
+        };
+        let fresh = !self.pipelines.contains_key(&key);
+        let pipeline = self.pipeline(key, &vertex, &fragment, v.blend, outcome)?;
+        if fresh && let Some(cache) = &mut self.shader_cache {
+            cache.record(v, store);
+        }
+        Ok((vertex, fragment, pipeline))
+    }
+
+    /// Use the shader cache in `dir`: variants compiled from now on are recorded there.
+    pub fn set_shader_cache(&mut self, dir: &std::path::Path) {
+        self.shader_cache = Some(ShaderCache::open(dir));
+    }
+
+    /// Compile every variant the shader cache holds (with `seed`'s), before the game draws, so
+    /// none of them is compiled in the middle of a frame. `progress(done, total)` follows it.
+    /// Returns how many were ready.
+    pub fn warm(&mut self, seed: &str, mut progress: impl FnMut(usize, usize)) -> usize {
+        let Some(cache) = self.shader_cache.take() else {
+            return 0;
+        };
+        let variants = cache.variants(seed);
+        let store = cache.store();
+        let mut ready = 0;
+        let mut outcome = Outcome::default();
+        for (i, v) in variants.iter().enumerate() {
+            autoreleasepool(|_| {
+                let parsed = self
+                    .parsed(v.vertex.hash, &store)
+                    .and_then(|vs| Ok((vs, self.parsed(v.fragment, &store)?)));
+                if let Ok((vs, fs)) = parsed
+                    && fs.program.kind == Kind::Fragment
+                    && self.prepare(v, (&vs, &fs), &store, &mut outcome).is_ok()
+                {
+                    ready += 1;
+                }
+            });
+            progress(i + 1, variants.len());
+        }
+        self.shader_cache = Some(cache);
+        ready
     }
 
     fn pipeline(
@@ -738,6 +1069,13 @@ impl Renderer {
         what: &str,
     ) -> Result<(Object<dyn MTLBuffer>, usize), String> {
         let missing = || format!("{what} verisi yok");
+        if let Some(g) = data.direct() {
+            return if address as usize + size as usize <= g.size {
+                Ok((g.buffer.clone(), address as usize))
+            } else {
+                Err(missing())
+            };
+        }
         let (hash, at) = data.find(address, size).ok_or_else(missing)?;
         let frame_idx = self.frame % IN_FLIGHT;
         if let Some((b, offset)) = self.arenas[frame_idx].blobs.get(&hash) {
@@ -818,7 +1156,9 @@ impl Renderer {
         let draw = data.draw;
         let wide = draw.index_format != 0;
         let size = draw.index_count * if wide { 4 } else { 2 };
-        if draw.primitive >> 26 == 0 {
+        if draw.primitive >> 26 == 0
+            && !(data.direct().is_some() && !draw.indices.is_multiple_of(4))
+        {
             let (b, at) = self.blob(data, draw.indices, size, "indeks")?;
             let ty = if wide {
                 MTLIndexType::UInt32
@@ -827,10 +1167,18 @@ impl Renderer {
             };
             return Ok((b, at, ty, draw.index_count as usize / 3 * 3));
         }
-        let missing = "indeks verisi yok";
-        let (hash, at) = data.find(draw.indices, size).ok_or(missing)?;
-        let bytes = data.store.blob(hash).ok_or(missing)?;
-        let bytes = &bytes[at..at + size as usize];
+        let bytes = data.bytes(draw.indices, size).ok_or("indeks verisi yok")?;
+        if draw.primitive >> 26 == 0 {
+            // A list at an address the GPU cannot take indices from: copied.
+            let count = draw.index_count as usize / 3 * 3;
+            let ty = if wide {
+                MTLIndexType::UInt32
+            } else {
+                MTLIndexType::UInt16
+            };
+            let (b, at) = self.upload(&bytes)?;
+            return Ok((b, at, ty, count));
+        }
         let index: Vec<u32> = if wide {
             let words = bytes.as_chunks::<4>().0;
             words.iter().map(|b| u32::from_le_bytes(*b)).collect()
@@ -912,52 +1260,19 @@ impl Renderer {
             }
             textures.push((unit, bound, self.sampler(&t)?));
         }
-        let vertex_key = VertexKey::new(vp);
-        let vertex = match self.vertex.get(&vertex_key) {
-            Some(f) => f.clone(),
-            None => {
-                outcome.compiled += 1;
-                let f = msl::vertex(&vs.program, &vs.primary, vp).and_then(|info| {
-                    let function = self.compile(&info.source, "vmain")?;
-                    Ok(Rc::new(Compiled { function, info }))
-                });
-                self.vertex.insert(vertex_key.clone(), f.clone());
-                f
-            }
-        }
-        .map_err(|e| format!("köşe {:016x}: {e}", vp.hash))?;
-        let fragment_key = (fp.hash, natural);
-        let fragment = match self.fragment.get(&fragment_key) {
-            Some(f) => f.clone(),
-            None => {
-                outcome.compiled += 1;
-                let f = msl::fragment(&fs.program, &fs.primary, natural).and_then(|info| {
-                    let function = self.compile(&info.source, "fmain")?;
-                    Ok(Rc::new(Compiled { function, info }))
-                });
-                self.fragment.insert(fragment_key, f.clone());
-                f
-            }
-        }
-        .map_err(|e| format!("parça {:016x}: {e}", fp.hash))?;
-        let key = PipelineKey {
-            vertex: vertex_key,
-            fragment: fragment_key,
-            blend: fp.blend.map(|b| {
-                [
-                    b.color_mask,
-                    b.color_func,
-                    b.alpha_func,
-                    b.color_src,
-                    b.color_dst,
-                    b.alpha_src,
-                    b.alpha_dst,
-                ]
-            }),
-            format: desc.format,
-            depth: scene.depth.is_some(),
-        };
-        let pipeline = self.pipeline(key, &vertex, &fragment, fp.blend, outcome)?;
+        let (vertex, fragment, pipeline) = self.prepare(
+            &Variant {
+                vertex: vp.clone(),
+                fragment: fp.hash,
+                natural,
+                blend: fp.blend,
+                format: desc.format,
+                depth: scene.depth.is_some(),
+            },
+            (&vs, &fs),
+            data.store,
+            outcome,
+        )?;
         type PreparedAttributes = ([u32; 256], (Object<dyn MTLBuffer>, usize, u32));
         let mut attributes =
             |parsed: &Parsed, (address, size): (u32, u32)| -> Result<PreparedAttributes, String> {
@@ -967,11 +1282,8 @@ impl Renderer {
                     let sa = secondary_attributes(&parsed.program, &parsed.secondary, &[])?;
                     return Ok((sa, (b, at, 0)));
                 }
-                let missing = "uniform verisi yok";
-                let (hash, at) = data.find(address, size).ok_or(missing)?;
-                let bytes = data.store.blob(hash).ok_or(missing)?;
-                let uniforms = &bytes[at..at + size as usize];
-                let sa = secondary_attributes(&parsed.program, &parsed.secondary, uniforms)?;
+                let uniforms = data.bytes(address, size).ok_or("uniform verisi yok")?;
+                let sa = secondary_attributes(&parsed.program, &parsed.secondary, &uniforms)?;
                 let (b, at) = self.blob(data, address, size, "uniform")?;
                 Ok((sa, (b, at, size / 4)))
             };
@@ -1087,6 +1399,7 @@ impl Renderer {
         )?;
         // Now, not at its first draw: the scene may sample it before.
         black(&texture, commands)?;
+        self.touched(desc.data, EVERYWHERE);
         let made = Target {
             desc,
             texture: texture.clone(),
@@ -1106,6 +1419,9 @@ impl Renderer {
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
                 note(&mut outcome, "komut tamponu yok".into());
+                if let Some(f) = self.completed {
+                    f(frame.index);
+                }
                 return outcome;
             };
             for scene in &frame.scenes {
@@ -1113,6 +1429,7 @@ impl Renderer {
                     note(&mut outcome, e);
                 }
             }
+            self.report(&commands, frame.index);
             commands.commit();
             self.arenas[self.frame % IN_FLIGHT].busy = Some(commands);
             outcome
@@ -1136,6 +1453,9 @@ impl Renderer {
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
                 note(&mut outcome, "komut tamponu yok".into());
+                if let Some(f) = self.completed {
+                    f(frame.index);
+                }
                 return (outcome, Err("komut tamponu yok".into()));
             };
             for scene in &frame.scenes {
@@ -1144,9 +1464,27 @@ impl Renderer {
                 }
             }
             let shown = self.encode_present(display_address, layer, &commands);
+            self.report(&commands, frame.index);
             commands.commit();
             self.arenas[self.frame % IN_FLIGHT].busy = Some(commands);
             (outcome, shown)
+        })
+    }
+
+    /// Draws went to surface `address` inside `rect`: its copies are out of date there.
+    fn touched(&mut self, address: u32, rect: Rect) {
+        for (key, stale) in &mut self.stale {
+            if key.0 == address {
+                *stale = union(*stale, rect);
+            }
+        }
+    }
+
+    /// The rectangle a batch of draws may write.
+    fn reach(batch: &[Ready]) -> Option<Rect> {
+        batch.iter().fold(None, |acc, r| {
+            let s = r.scissor;
+            union(acc, [s.x, s.y, s.x + s.width, s.y + s.height])
         })
     }
 
@@ -1196,6 +1534,7 @@ impl Renderer {
                 MTLStoreAction::Store
             });
         }
+        counted(0);
         let e = commands
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("çizim kodlayıcısı yok")?;
@@ -1298,6 +1637,9 @@ impl Renderer {
             // If a draw samples the surface being drawn into after earlier draws wrote to it, flush
             // the current render pass first so the blit in `bound` captures those writes.
             if !batch.is_empty() && self.samples_surface(draw, desc.data, store) {
+                if let Some(rect) = Self::reach(&batch) {
+                    self.touched(desc.data, rect);
+                }
                 Self::encode_pass(
                     commands,
                     &target,
@@ -1311,7 +1653,12 @@ impl Renderer {
                 batch.clear();
                 copied.clear();
             }
-            let data = Data { draw, store };
+            let data = Data {
+                draw,
+                store,
+                guest: self.guest.clone(),
+                frame: frame.index,
+            };
             match self.ready(&data, scene, commands, &mut copied, outcome) {
                 Ok(r) => {
                     outcome.draws += 1;
@@ -1326,6 +1673,9 @@ impl Renderer {
             {
                 note(outcome, "yaklaşık: mip zinciri kullanılmıyor".into());
             }
+        }
+        if let Some(rect) = Self::reach(&batch) {
+            self.touched(desc.data, rect);
         }
         if first || !batch.is_empty() {
             Self::encode_pass(

@@ -3,7 +3,8 @@
 //! 1. Map the module's loadable segments into guest memory at their linked addresses. The game is
 //!    an `ET_SCE_RELEXEC` module, but its relocations are already resolved for those addresses
 //!    (`divaxctl reloc` checks this), so placing it there needs no patching.
-//! 2. Bind every import stub to its NID, so a call to the stub reaches the HLE handler.
+//! 2. Bind every import stub to its NID; a stub neither linked to a bundled module nor bound to
+//!    native code stops the run when called.
 //! 3. Give the main thread a stack and call `module_start(0, NULL)`, as the kernel does.
 //!
 //! A run ends when `module_start` returns or the guest thread stops; the [`Stop`] says why.
@@ -14,21 +15,20 @@ use divax_rt::{Cpu, GuestMemory};
 use std::path::{Path, PathBuf};
 
 pub mod apputil;
-pub mod audio;
+pub use divax_native::audiodec as audio;
+mod avc_order;
 pub mod capture;
 pub mod devices;
 pub mod gxm;
 pub mod heap;
-pub mod hle;
+pub mod runtime;
 pub mod interp;
 pub mod io;
-pub mod jpeg;
+pub use divax_native::jpeg;
 pub mod kernel;
 pub mod modules;
-pub mod ngs;
-pub mod rtc;
-pub mod savedialog;
-pub mod ult;
+pub use divax_native::rtc;
+pub use divax_native::ult;
 pub mod video;
 
 /// The whole 32-bit guest address space.
@@ -244,7 +244,7 @@ pub fn module_layout(dir: &Path) -> Result<Vec<Bundled>, String> {
     for name in LLE_MODULES {
         let path = dir.join(format!("{name}.elf"));
         if !path.exists() {
-            eprintln!("[boot] {name}: {} yok, HLE ile devam", path.display());
+            eprintln!("[boot] {name}: {} yok", path.display());
             continue;
         }
         let elf = Elf32::open(&path).map_err(|e| format!("{name}: {e}"))?;
@@ -265,7 +265,7 @@ pub fn module_layout(dir: &Path) -> Result<Vec<Bundled>, String> {
     Ok(out)
 }
 
-/// Load `elf`, install `functions` with the HLE handlers, and run `module_start`.
+/// Load `elf`, install `functions` with the native layer, and run `module_start`.
 pub fn boot(elf: &Path, functions: &[(u32, GuestFn)]) -> Result<Outcome, String> {
     boot_with(elf, functions, &Config::from_env())
 }
@@ -305,7 +305,7 @@ pub fn boot_with(
         );
     }
 
-    // Imports go to a loaded module's export when there is one, to the HLE handlers otherwise.
+    // Imports go to a loaded module's export when there is one; the rest are bound natively.
     let mut exported = std::collections::HashMap::new();
     for m in &modules {
         for e in &m.info.exports {
@@ -323,21 +323,60 @@ pub fn boot_with(
             functions.len()
         );
     }
-    let mut hle_imports = Vec::new();
     for m in std::iter::once(&game).chain(&modules) {
         program = program.code(m.code.0, m.code.1);
         for (stub, library, nid, name) in &m.imports {
             match exported.get(&(library.clone(), *nid)) {
                 Some(&entry) => program = program.link(*stub, entry),
-                None => {
-                    program = program.import(*stub, *nid, name.clone());
-                    hle_imports.push((*stub, *nid, name.clone()));
-                }
+                None => program = program.import(*stub, *nid, name.clone()),
             }
         }
     }
-    program = hle::register(program, &hle_imports);
+    divax_native::gfx::install(&gxm::FRONTEND);
+    divax_native::kernel::install(&divax_native::kernel::Platform {
+        refresh_rate: devices::refresh_rate_hz,
+        ctrl_read: devices::ctrl_read,
+        touch_read: devices::touch_read,
+        wait_vblank: devices::wait_vblank,
+        set_frame_buffer: devices::set_frame_buffer,
+        file_open: io::open_file,
+        file_pread: io::pread_file,
+        file_close: io::close_file,
+        file_stat: io::stat_path,
+        file_stat_fd: io::stat_fd,
+        thread_create: kernel::thread_create,
+        thread_start: kernel::thread_start,
+        thread_wait_end: kernel::thread_wait_end,
+        thread_delete: kernel::thread_delete,
+        video: &divax_native::kernel::Video {
+            query_mem_size: video::avc_query_mem_size,
+            create: video::avc_create,
+            decode: video::avc_decode,
+            stop: video::avc_stop,
+            available_size: video::avc_available_size,
+            delete: video::avc_delete,
+        },
+        savedata: &apputil::STORAGE,
+        spawn: kernel::spawn_guest,
+        file_read: io::read_file,
+        file_write: io::write_file,
+        file_seek: io::seek_file,
+        dir_open: io::open_dir,
+        dir_read: io::read_dir,
+        dir_close: io::close_dir,
+        file_pwrite: io::pwrite_file,
+        path_op: io::path_op,
+        write_file: io::write_guest_file,
+        thread_info: kernel::thread_info_at,
+        load_module: modules::load_module,
+        process_param: modules::process_param,
+        module_info: modules::module_info,
+    });
     exec::install(program);
+    // Every import stub is linked or bound natively; one that is not stops the run if called.
+    for (stub, name) in exec::unbound_imports() {
+        eprintln!("[unbound] 0x{stub:08x} {name}");
+    }
 
     // Variables: a loaded module's exported variable, the program's libc parameters for
     // `__sce_libcparam`, a guard word for `__stack_chk_guard`, else a stub word (as Vita3K).
@@ -369,7 +408,7 @@ pub fn boot_with(
                     .and_then(|p| mem.read_u32(p + 0x2C))
                     .unwrap_or(0),
                 (_, 0x93B8_AA67) => {
-                    let guard = hle::driver_alloc(4);
+                    let guard = runtime::driver_alloc(4);
                     let _ = mem.write_u32(guard, kernel::STACK_CHECK_GUARD);
                     guard
                 }
@@ -378,7 +417,7 @@ pub fn boot_with(
                         "[boot] {}: değişken {library} 0x{nid:08x} bulunamadı",
                         m.info.name
                     );
-                    let stub = hle::driver_alloc(4);
+                    let stub = runtime::driver_alloc(4);
                     let _ = mem.write_u32(stub, 0xDEAD_BEEF);
                     stub
                 }
@@ -396,7 +435,7 @@ pub fn boot_with(
     {
         let (start, filesz, memsz) = module.tls;
         let base = elf.module_info_segment().map_or(0, |seg| seg.vaddr);
-        hle::set_tls_template(base.wrapping_add(start), filesz, memsz);
+        runtime::set_tls_template(base.wrapping_add(start), filesz, memsz);
     }
     kernel::init(&mem);
     let mut cpu = Cpu::new();
@@ -408,24 +447,6 @@ pub fn boot_with(
         kernel::MAIN_THREAD,
         (STACK_TOP - STACK_SIZE, STACK_TOP),
     );
-
-    // What SceLibc does before the program's own start: if the program supplies its allocator in
-    // `sceLibcParam`, initialise it (and the TLS allocator) and send malloc & co. there.
-    let libc_lle = modules.iter().any(|m| m.info.name == "SceLibc");
-    if let Some(params) = libc_params(&module, &mem).filter(|_| !libc_lle) {
-        for init in [params.malloc_init, params.tls_malloc_init]
-            .into_iter()
-            .flatten()
-        {
-            if let Err(stop) = exec::run(&mut cpu, &mut mem, init) {
-                peek(&mem);
-                return Ok(Outcome::Stopped(stop));
-            }
-        }
-        if let Some(replace) = params.malloc {
-            hle::set_malloc_replace(replace);
-        }
-    }
 
     // The bundled modules start before the program, as the process loader starts them.
     for m in &modules {
@@ -481,43 +502,6 @@ pub fn boot_with(
     // Threads may still be using guest memory: it lives as long as the process.
     std::mem::forget(mem);
     Ok(outcome)
-}
-
-/// What the program tells libc through `sce_process_param` → `sceLibcParam`.
-struct LibcParams {
-    malloc_init: Option<u32>,
-    tls_malloc_init: Option<u32>,
-    malloc: Option<hle::MallocReplace>,
-}
-
-/// Read the libc parameters: `sce_process_param` (an exported variable) holds a pointer to
-/// `sceLibcParam` at 0x2C; that holds `SceLibcMallocReplace *` at 0x20 (size, unknown, then
-/// malloc_init, malloc_term, malloc, free, calloc, realloc, memalign, ...) and the TLS
-/// allocator's replacement at 0x34 (size, unknown, init, term, malloc, free).
-fn libc_params(module: &ModuleInfo, mem: &GuestMemory) -> Option<LibcParams> {
-    let process = module
-        .exports
-        .iter()
-        .find(|e| e.nid == divax_loader::module::NID_PROCESS_PARAM)?
-        .address;
-    let word = |a: u32| mem.read_u32(a).filter(|_| a != 0);
-    let libc = word(process + 0x2C)?;
-    let replace = word(libc + 0x20).filter(|&r| r != 0);
-    let tls = word(libc + 0x34).filter(|&r| r != 0);
-    let nonzero = |v: Option<u32>| v.filter(|&x| x != 0);
-    Some(LibcParams {
-        malloc_init: replace.and_then(|r| nonzero(word(r + 0x8))),
-        tls_malloc_init: tls.and_then(|t| nonzero(word(t + 0x8))),
-        malloc: replace.and_then(|r| {
-            Some(hle::MallocReplace {
-                malloc: nonzero(word(r + 0x10))?,
-                free: nonzero(word(r + 0x14))?,
-                calloc: nonzero(word(r + 0x18))?,
-                realloc: nonzero(word(r + 0x1C))?,
-                memalign: nonzero(word(r + 0x20))?,
-            })
-        }),
-    })
 }
 
 /// `DIVAX_PEEK=addr:len,addr:len`: print guest memory words after the run, for debugging.

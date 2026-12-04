@@ -417,12 +417,68 @@ impl Pkg {
     }
 }
 
+/// Read a package's identity from its plaintext header and SFO. Needs no keys, so the launcher can
+/// check region and version before asking for anything else.
+pub fn identify(path: &Path) -> Result<PkgInfo> {
+    let file = File::open(path).map_err(|error| Error::io(path, error))?;
+    let size = file
+        .metadata()
+        .map_err(|error| Error::io(path, error))?
+        .len();
+    if size < (HEADER_SIZE + EXT_HEADER_SIZE) as u64 {
+        return Err(Error::Pkg(format!(
+            "{}: {} bayt — bir PKG için çok kısa",
+            path.display(),
+            size
+        )));
+    }
+    let mut file = BufReader::with_capacity(1 << 16, file);
+    let head = read_at(&mut file, 0, HEADER_SIZE + EXT_HEADER_SIZE, path)?;
+    let mut header = parse_header_with(&head, size, path, false)?;
+    resolve_info_table(&mut file, &mut header, path)?;
+    let sfo_bytes = read_at(&mut file, header.sfo_offset, header.sfo_size as usize, path)?;
+    let app = AppInfo::from_sfo(&sfo::parse(&sfo_bytes)?);
+    let kind = match header.content_type {
+        CONTENT_TYPE_APP | CONTENT_TYPE_DLC if app.category == "gp" => Kind::Patch,
+        CONTENT_TYPE_APP | CONTENT_TYPE_DLC => Kind::App,
+        CONTENT_TYPE_THEME => Kind::Theme,
+        other => {
+            return Err(Error::Pkg(format!(
+                "desteklenmeyen içerik türü 0x{other:X} (yalnızca Vita app/DLC/theme)"
+            )));
+        }
+    };
+    let content_id = read_at(&mut file, 48, 48, path)?;
+    let content_id = String::from_utf8_lossy(&content_id)
+        .trim_end_matches('\0')
+        .to_string();
+    Ok(PkgInfo {
+        kind,
+        title_id: app.title_id,
+        content_id: if content_id.is_empty() {
+            app.content_id
+        } else {
+            content_id
+        },
+        title: app.title,
+        app_version: app.app_version,
+        key_type: header.key_type,
+        total_size: header.total_size,
+    })
+}
+
 /// Read a package's identity without extracting anything.
 pub fn peek(path: &Path) -> Result<PkgInfo> {
     Ok(Pkg::open(path)?.info().clone())
 }
 
 fn parse_header(head: &[u8], file_size: u64, path: &Path) -> Result<Header> {
+    parse_header_with(head, file_size, path, true)
+}
+
+/// Parse the header; without `keyed` the main key is left zero, enough to read the plaintext
+/// identity (content ID, info table, SFO) when no key file has been supplied.
+fn parse_header_with(head: &[u8], file_size: u64, path: &Path, keyed: bool) -> Result<Header> {
     let be32 = |offset: usize| {
         u32::from_be_bytes([
             head[offset],
@@ -471,14 +527,18 @@ fn parse_header(head: &[u8], file_size: u64, path: &Path) -> Result<Header> {
     }
     // The field is big-endian, so the revision lives in its last byte.
     let key_type = head[DATA_TYPE2_OFFSET + 3] & 7;
-    let Some(pkg_key) = pkg_vita_key(key_type) else {
-        return Err(Error::Pkg(format!(
-            "bilinmeyen paket anahtar revizyonu {key_type} (2–4 destekleniyor)"
-        )));
-    };
-
     let mut iv = [0u8; 16];
     iv.copy_from_slice(&head[112..128]);
+    let main_key = if keyed {
+        let Some(pkg_key) = pkg_vita_key(key_type) else {
+            return Err(Error::Pkg(format!(
+                "paket anahtar revizyonu {key_type} için anahtar yok — DIVAX_KEYS_FILE ile bir anahtar dosyası verin"
+            )));
+        };
+        derive_main_key(pkg_key, &iv)
+    } else {
+        [0; 16]
+    };
 
     Ok(Header {
         content_type: 0,
@@ -488,7 +548,7 @@ fn parse_header(head: &[u8], file_size: u64, path: &Path) -> Result<Header> {
         items_offset: 0,
         sfo_offset: 0,
         sfo_size: 0,
-        main_key: derive_main_key(pkg_key, &iv),
+        main_key,
         iv,
         key_type,
     })

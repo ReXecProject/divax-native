@@ -1,4 +1,4 @@
-//! SceJpeg and SceJpegEnc on the host, following Vita3K's `modules/SceJpeg*` and
+//! SceJpeg and SceJpegEnc, native, following Vita3K's `modules/SceJpeg*` and
 //! `codec/src/mjpeg.cpp` for the buffer layouts (pitch of each plane, sizes, return values).
 //!
 //! - Decoding uses zune-jpeg for the entropy decoding and IDCT; the planar YCbCr the console
@@ -9,7 +9,7 @@
 //! - Colour conversion is JFIF full-range BT.601; with `SCE_JPEG_COLORSPACE_BT601` it is the
 //!   limited (video) range. Vita3K ignores that flag.
 
-use crate::hle::{arg, read, read_u32, write, write_u32};
+use crate::guest::abi::{arg, read, read_u32, write, write_u32};
 use divax_rt::{Cpu, GuestMemory};
 
 const SCE_JPEG_ERROR_IMAGE_EMPTY: u32 = 0x8065_0003;
@@ -636,14 +636,7 @@ pub fn photo_export_from_data(cpu: &mut Cpu, mem: &mut GuestMemory) {
         "ux0:picture/DIVAX_{:04}.JPG",
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let saved = crate::io::resolve(&name).and_then(|(host, writable)| {
-        if !writable {
-            return None;
-        }
-        std::fs::create_dir_all(host.parent()?).ok()?;
-        std::fs::write(&host, &bytes).ok()
-    });
-    if saved.is_none() {
+    if !(crate::kernel::platform().write_file)(&name, &bytes) {
         cpu.r[0] = 0x8013_2002; // SCE_PHOTO_EXPORT_ERROR_NO_SPACE
         return;
     }

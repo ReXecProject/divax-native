@@ -18,6 +18,10 @@ use std::io;
 /// Page granularity used for sizing and aligning the block.
 pub const PAGE: usize = 4096;
 
+/// Alignment of the block's base: the host page (16 KiB on Apple Silicon), so the GPU can map the
+/// whole guest space as one buffer without a copy.
+pub const BASE_ALIGN: usize = 16384;
+
 /// Flat guest memory. Guest address `a` maps to host pointer `base + a`.
 pub struct GuestMemory {
     base: *mut u8,
@@ -37,7 +41,7 @@ impl GuestMemory {
         let size = size.max(PAGE).next_multiple_of(PAGE);
         // One page more than asked for: an access at the very end of a full guest space then stays
         // inside the allocation without a check.
-        let layout = Layout::from_size_align(size + PAGE, PAGE).expect("size overflow");
+        let layout = Layout::from_size_align(size + BASE_ALIGN, BASE_ALIGN).expect("size overflow");
         // Safety: layout is valid; a null return is handled as an allocation failure.
         let base = unsafe { alloc_zeroed(layout) };
         if base.is_null() {
@@ -233,7 +237,8 @@ impl Drop for GuestMemory {
         if !self.owned {
             return;
         }
-        let layout = Layout::from_size_align(self.size + PAGE, PAGE).expect("size overflow");
+        let layout =
+            Layout::from_size_align(self.size + BASE_ALIGN, BASE_ALIGN).expect("size overflow");
         // Safety: base came from alloc_zeroed with this layout and is freed exactly once.
         unsafe { dealloc(self.base, layout) };
     }

@@ -1,0 +1,502 @@
+//! `install`: everything between a PKG and a native program, in one command the launcher runs.
+//!
+//! 0. check: identity from the plaintext header (European base game, required version), the
+//!    licence matches, the user's key file has the keys, enough disk space
+//! 1. extract: the package's files, still PFS-encrypted
+//! 2. pfs: the application tree decrypted with the licence's klicensee
+//! 3. self: `eboot.bin` and the guest modules to ELF
+//! 4. recompile: the code translated to a Rust workspace
+//! 5. build: that workspace compiled to a native program
+//! 6. finish: the program put in place, the manifest written, intermediates removed
+//! 7. shader cache: the program boots once without a window to keep the game's shader programs,
+//!    and every known shader variant is compiled, so the first start does not stutter
+//!
+//! Progress goes to stdout as `@stage <i> <name>`, `@progress <i> <0..1> <text>`, then `@done` or
+//! `@error <text>`; everything else on stdout and stderr is a log line.
+
+use divax_container::{keys, pfs, pkg, rif};
+use divax_core::Paths;
+use divax_core::game::{self, Installed, Layout};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use divax_core::game::INSTALL_STAGES as STAGES;
+
+pub struct Request {
+    pub pkg: PathBuf,
+    pub license: PathBuf,
+    pub jobs: u32,
+    /// Only stages 5 and 6, from the workspace a previous install left.
+    pub rebuild: bool,
+}
+
+fn stage(i: usize) {
+    println!("@stage {i} {}", STAGES[i].0);
+}
+
+fn progress(i: usize, fraction: f64, text: &str) {
+    println!("@progress {i} {:.4} {text}", fraction.clamp(0.0, 1.0));
+}
+
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+/// Free bytes on the volume holding `path`, from `df`.
+fn free_space(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        probe = probe.parent()?.to_path_buf();
+    }
+    let out = Command::new("df").arg("-k").arg(&probe).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// `cargo`, also when the launcher was started from Finder with a bare PATH.
+pub fn find_cargo() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(c) = std::env::var_os("CARGO") {
+        candidates.push(PathBuf::from(c));
+    }
+    if let Some(home) = std::env::var_os("CARGO_HOME") {
+        candidates.push(PathBuf::from(home).join("bin/cargo"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/cargo"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|p| p.join("cargo")));
+    }
+    candidates.push("/opt/homebrew/bin/cargo".into());
+    candidates.push("/usr/local/bin/cargo".into());
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn install(request: &Request) -> Result<(), String> {
+    let paths = Paths::resolve();
+    paths.ensure().map_err(|e| e.to_string())?;
+    let layout = Layout::new(&paths);
+    if request.rebuild {
+        return rebuild(request, &layout);
+    }
+    let started = Instant::now();
+
+    // 0. check
+    stage(0);
+    let info = pkg::identify(&request.pkg).map_err(|e| format!("Could not read the package: {e}"))?;
+    println!("{}", info.summary());
+    game::check_identity(
+        &info.title_id,
+        &info.content_id,
+        &info.app_version,
+        info.kind == pkg::Kind::Patch,
+    )?;
+    let licence = rif::Licence::read(&request.license)
+        .map_err(|e| format!("Could not read the licence (work.bin): {e}"))?;
+    if licence.content_id != info.content_id {
+        return Err(format!(
+            "The licence is for another package: licence {}, package {}",
+            licence.content_id, info.content_id
+        ));
+    }
+    if keys::pkg_vita_key(info.key_type).is_none() {
+        return Err(format!(
+            "No decryption key for pkg_rev{}. Put your keys.txt next to the package or in the data folder.",
+            info.key_type
+        ));
+    }
+    let cargo = find_cargo().ok_or(
+        "The Rust toolchain (cargo) was not found. Install it from https://rustup.rs and try again.",
+    )?;
+    {
+        // The raw tree and the decrypted tree exist together for a while, then the build.
+        let need = info.total_size * 2 + (6u64 << 30);
+        if let Some(free) = free_space(&paths.library)
+            && free < need
+        {
+            return Err(format!(
+                "Not enough disk space: {:.1} GiB free, {:.1} GiB needed.",
+                gib(free),
+                gib(need)
+            ));
+        }
+    }
+    progress(0, 1.0, &format!("{} · v{}", info.title, info.app_version));
+
+    {
+        for dir in [
+            &layout.raw,
+            &layout.app0,
+            &layout.exec,
+            &layout.bin,
+            &layout.workspace,
+        ] {
+            if dir.exists() {
+                std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+        }
+        let _ = std::fs::remove_file(&layout.manifest);
+        extract(request, &layout)?;
+        decrypt_pfs(&layout, &licence)?;
+        decrypt_selfs(&layout, &licence)?;
+        stage(4);
+        progress(4, 0.05, "analysing code");
+        let functions = crate::recompile::recompile(
+            &layout.eboot(),
+            Some(&layout.modules()),
+            &layout.workspace,
+        )?;
+        progress(4, 1.0, &format!("{functions} functions translated to Rust"));
+    }
+
+    build(&cargo, &layout, request.jobs)?;
+
+    finish(
+        &layout,
+        Installed {
+            title: info.title.clone(),
+            title_id: info.title_id.clone(),
+            content_id: info.content_id.clone(),
+            version: info.app_version.clone(),
+            ..Installed::default()
+        },
+        started,
+    )?;
+    shader_cache(&layout)
+}
+
+/// Only the native build, from the workspace and manifest an earlier install left.
+fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
+    let started = Instant::now();
+    stage(5);
+    let previous: Installed = std::fs::read_to_string(&layout.manifest)
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .ok_or("No installation record; run a full install.")?;
+    if !layout.eboot().exists() {
+        return Err("No game code to rebuild; run a full install.".into());
+    }
+    let cargo = find_cargo().ok_or("The Rust toolchain (cargo) was not found.")?;
+    // Translated again: which engine functions the native layer replaces may have changed.
+    stage(4);
+    progress(4, 0.05, "analysing code");
+    let functions =
+        crate::recompile::recompile(&layout.eboot(), Some(&layout.modules()), &layout.workspace)?;
+    progress(4, 1.0, &format!("{functions} functions translated to Rust"));
+    build(&cargo, layout, request.jobs)?;
+    finish(layout, previous, started)?;
+    shader_cache(layout)
+}
+
+/// 7. Fill the shader cache with the installed program (`precache`). A failure here does not undo
+/// the install: the game then compiles its shaders as it meets them.
+fn shader_cache(layout: &Layout) -> Result<(), String> {
+    stage(7);
+    progress(7, 0.02, "starting the game without a window");
+    let child = Command::new(layout.program())
+        .arg("precache")
+        .arg("--file")
+        .arg(layout.eboot())
+        .arg("--app")
+        .arg(&layout.app0)
+        .arg("--modules")
+        .arg(layout.modules())
+        .current_dir(&layout.root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("precache: {e}");
+            progress(7, 1.0, "skipped");
+            return Ok(());
+        }
+    };
+    let mut ready = None;
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let mut words = line.split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("@programs"), Some(n), _) => {
+                    progress(7, 0.1, &format!("{n} shader programs found"));
+                }
+                (Some("@warm"), Some(done), Some(total)) => {
+                    let (d, t): (f64, f64) = (done.parse().unwrap_or(0.0), total.parse().unwrap_or(1.0));
+                    progress(
+                        7,
+                        0.15 + 0.85 * d / t.max(1.0),
+                        &format!("compiling shaders {done}/{total}"),
+                    );
+                }
+                (Some("@ready"), Some(n), _) => ready = n.parse::<usize>().ok(),
+                _ => {}
+            }
+        }
+    }
+    let _ = child.wait();
+    progress(
+        7,
+        1.0,
+        &match ready {
+            Some(n) => format!("{n} shader variants ready"),
+            None => "skipped".to_string(),
+        },
+    );
+    Ok(())
+}
+
+/// 6. Put the program in place, write the manifest, remove the build tree.
+fn finish(layout: &Layout, mut installed: Installed, started: Instant) -> Result<(), String> {
+    stage(6);
+    std::fs::create_dir_all(&layout.bin).map_err(|e| e.to_string())?;
+    let built = layout.workspace.join("target/release/divax");
+    // Copied beside it and renamed over: a new file, not new bytes in the old one. macOS keeps the
+    // code signature of a file it has run, and kills a program whose bytes changed under it.
+    let staged = layout.program().with_extension("new");
+    std::fs::copy(&built, &staged).map_err(|e| format!("{}: {e}", built.display()))?;
+    std::fs::rename(&staged, layout.program()).map_err(|e| e.to_string())?;
+    progress(6, 0.5, "program in place");
+    let eboot = std::fs::read(layout.eboot()).map_err(|e| e.to_string())?;
+    installed.eboot_sha256 = hex(&sha256(&eboot));
+    installed.functions = std::fs::read_to_string(layout.workspace.join("functions.txt"))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(installed.functions);
+    installed.installed_at = game::now();
+    installed.save(layout).map_err(|e| e.to_string())?;
+    // The build tree is several GiB and only the program is needed; the sources stay for a rebuild.
+    let _ = std::fs::remove_dir_all(layout.workspace.join("target"));
+    progress(
+        6,
+        1.0,
+        &format!("done ({:.0} min)", started.elapsed().as_secs_f32() / 60.0),
+    );
+    Ok(())
+}
+
+fn extract(request: &Request, layout: &Layout) -> Result<(), String> {
+    stage(1);
+    let mut package = pkg::Pkg::open(&request.pkg).map_err(|e| {
+        format!("Could not decrypt the package; the pkg_rev key may be wrong for it ({e})")
+    })?;
+    let total: u64 = package.entries().iter().map(|e| e.size).sum::<u64>().max(1);
+    let mut done = 0u64;
+    let mut last = Instant::now();
+    let licence = std::fs::read(&request.license).map_err(|e| e.to_string())?;
+    let report = package
+        .extract(&layout.raw, Some(&licence), None, |entry, size| {
+            done += size;
+            if last.elapsed() > Duration::from_millis(200) {
+                last = Instant::now();
+                progress(1, done as f64 / total as f64, &entry.name);
+            }
+        })
+        .map_err(|e| format!("Could not extract the package: {e}"))?;
+    progress(
+        1,
+        1.0,
+        &format!("{} dosya, {:.2} GiB", report.files, gib(report.bytes)),
+    );
+    Ok(())
+}
+
+fn decrypt_pfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> {
+    stage(2);
+    let total = game::tree_size(&layout.raw).max(1);
+    if !pfs::is_pfs_image(&layout.raw) {
+        // Not PFS-protected: the extracted tree is the application.
+        std::fs::rename(&layout.raw, &layout.app0).map_err(|e| e.to_string())?;
+        progress(2, 1.0, "no PFS");
+        return Ok(());
+    }
+    let (raw, app0, key) = (layout.raw.clone(), layout.app0.clone(), licence.klicensee);
+    let worker = std::thread::spawn(move || pfs::decrypt_tree(&raw, &app0, &key));
+    while !worker.is_finished() {
+        std::thread::sleep(Duration::from_millis(700));
+        let done = game::tree_size(&layout.app0);
+        progress(
+            2,
+            done as f64 / total as f64,
+            &format!("{:.2} GiB", gib(done)),
+        );
+    }
+    let report = worker
+        .join()
+        .map_err(|_| "the PFS thread crashed".to_string())?
+        .map_err(|e| format!("Could not decrypt the file system: {e}"))?;
+    let _ = std::fs::remove_dir_all(&layout.raw);
+    progress(
+        2,
+        1.0,
+        &format!(
+            "{} files decrypted, {} copied",
+            report.decrypted, report.copied
+        ),
+    );
+    Ok(())
+}
+
+fn decrypt_selfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> {
+    stage(3);
+    let mut jobs = vec![(layout.app0.join("eboot.bin"), layout.eboot())];
+    for name in game::GUEST_MODULES {
+        jobs.push((
+            layout.app0.join(format!("sce_module/{name}.suprx")),
+            layout.modules().join(format!("{name}.elf")),
+        ));
+    }
+    let count = jobs.len();
+    for (i, (from, to)) in jobs.into_iter().enumerate() {
+        let name = from
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        divax_container::self_decrypt::decrypt_file(&from, &to, Some(&licence.klicensee)).map_err(
+            |e| {
+                format!(
+                    "Could not decrypt {name}: {e} (the key file may lack SELF keys)"
+                )
+            },
+        )?;
+        progress(3, (i + 1) as f64 / count as f64, &name);
+    }
+    Ok(())
+}
+
+/// Packages cargo will compile for the generated program, for the progress bar.
+fn crate_count(cargo: &Path, manifest: &Path) -> usize {
+    let out = Command::new(cargo)
+        .args([
+            "tree",
+            "--offline",
+            "--prefix",
+            "none",
+            "-e",
+            "normal,build",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .args(["-p", "divax"])
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else { return 200 };
+    let mut lines: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .map(|l| l.trim_end_matches(" (*)"))
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    // Build scripts compile and run as units of their own.
+    lines.len().max(50) + 4
+}
+
+fn build(cargo: &Path, layout: &Layout, jobs: u32) -> Result<(), String> {
+    stage(5);
+    let manifest = layout.workspace.join("Cargo.toml");
+    progress(5, 0.0, "counting dependencies");
+    let total = crate_count(cargo, &manifest);
+    let mut child = Command::new(cargo)
+        .args(["build", "--release", "--offline", "--bin", "divax", "-j"])
+        .arg(jobs.max(1).to_string())
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TERM_PROGRESS_WHEN", "never")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start cargo: {e}"))?;
+    let mut compiled = 0usize;
+    let mut tail = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let line = line.trim().to_string();
+            if let Some(what) = line.strip_prefix("Compiling ") {
+                compiled += 1;
+                let name = what.split_whitespace().next().unwrap_or(what);
+                progress(5, (compiled as f64 / total as f64).min(0.97), name);
+            } else if !line.is_empty() {
+                eprintln!("{line}");
+                tail.push(line);
+                if tail.len() > 20 {
+                    tail.remove(0);
+                }
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("The native build failed:\n{}", tail.join("\n")));
+    }
+    progress(5, 1.0, "built");
+    Ok(())
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `divaxctl install --pkg <pkg> --license <work.bin> [--keys <file>] [--jobs N] [--rebuild]`.
+pub fn command(args: &[String]) -> std::process::ExitCode {
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let settings = divax_core::Settings::load(&Paths::resolve().config).unwrap_or_default();
+    let pkg = value("--pkg")
+        .or_else(|| Some(settings.library.last_pkg.clone()).filter(|s| !s.is_empty()));
+    let license = value("--license")
+        .or_else(|| Some(settings.library.last_license.clone()).filter(|s| !s.is_empty()));
+    let rebuild = args.iter().any(|a| a == "--rebuild");
+    let (pkg, license) = if rebuild {
+        (pkg.or(Some(String::new())), license.or(Some(String::new())))
+    } else {
+        (pkg, license)
+    };
+    let (Some(pkg), Some(license)) = (pkg, license) else {
+        println!("@error --pkg and --license are required");
+        return std::process::ExitCode::from(2);
+    };
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
+    let jobs = value("--jobs")
+        .and_then(|v| v.parse().ok())
+        // Generated crates take ~1.5 GiB each to optimise; half the cores keeps 8 GiB machines safe.
+        .unwrap_or((cores / 2).max(1));
+    let request = Request {
+        pkg: pkg.into(),
+        license: license.into(),
+        jobs,
+        rebuild,
+    };
+    match install(&request) {
+        Ok(()) => {
+            println!("@done");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            for line in error.lines() {
+                eprintln!("{line}");
+            }
+            println!(
+                "@error {}",
+                error.lines().next().unwrap_or("unknown error")
+            );
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

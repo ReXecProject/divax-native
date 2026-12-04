@@ -2,20 +2,19 @@
 //! touches, the console at rest, audio paced (and played, in a window), display frames counted, dialogs that
 //! close at once, no network and no PSN sign-in. Structure sizes follow Vita3K.
 
-use crate::hle::{arg, read, write, write_u32};
+use divax_native::guest::abi::write_u32;
 use divax_rt::{Cpu, GuestMemory};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-fn boot_time() -> Instant {
+pub(crate) fn boot_time() -> Instant {
     static START: OnceLock<Instant> = OnceLock::new();
     *START.get_or_init(Instant::now)
 }
 
 /// Start the console clock (at boot, so times are reported from the start of the run).
-pub fn start_clock() {
+pub(crate) fn start_clock() {
     let _ = boot_time();
 }
 
@@ -24,13 +23,6 @@ fn micros() -> u64 {
 }
 
 // ---- controller ----------------------------------------------------------------------------
-
-static SAMPLING_MODE: AtomicU32 = AtomicU32::new(0);
-
-/// `int sceCtrlSetSamplingMode(int mode)`: returns the previous mode.
-pub fn ctrl_set_sampling_mode(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = SAMPLING_MODE.swap(cpu.r[0], Ordering::Relaxed);
-}
 
 /// SceCtrl button bits by name.
 pub fn button(name: &str) -> u32 {
@@ -260,13 +252,11 @@ fn effective_sticks(frame: u64, star_mask: u32) -> [u8; 4] {
     sticks
 }
 
-/// `int sceCtrlPeekBufferPositive(int port, SceCtrlData *data, int count)`: `count` 32-byte
-/// samples with live sticks and the buttons held now on host/gamepad or `DIVAX_PRESS`.
-pub fn ctrl_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (data, count) = (cpu.r[1], cpu.r[2].min(64));
+/// The platform's controller: `count` samples (32 bytes each) of the current state to `data`.
+pub(crate) fn ctrl_read(mem: &mut GuestMemory, _port: u32, data: u32, count: u32) -> u32 {
+    let count = count.min(64);
     if data == 0 {
-        cpu.r[0] = 0x8034_0001; // SCE_CTRL_ERROR_INVALID_ARG
-        return;
+        return 0x8034_0001; // SCE_CTRL_ERROR_INVALID_ARG
     }
     let now = micros();
     let frame = FRAMES.load(Ordering::Relaxed);
@@ -278,34 +268,12 @@ pub fn ctrl_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
         sample[..8].copy_from_slice(&now.to_le_bytes());
         sample[8..12].copy_from_slice(&buttons.to_le_bytes());
         sample[12..16].copy_from_slice(&sticks);
-        write(cpu, mem, data + 32 * i, &sample);
+        let _ = mem.write_bytes(data + 32 * i, &sample);
     }
-    cpu.r[0] = count;
+    count
 }
 
 // ---- touch ---------------------------------------------------------------------------------
-
-/// `int sceTouchGetPanelInfo(SceUInt32 port, SceTouchPanelInfo *info)`: front (0) or back (1).
-pub fn touch_get_panel_info(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (port, info) = (cpu.r[0], cpu.r[1]);
-    if info == 0 || port > 1 {
-        cpu.r[0] = 0x8070_0001; // SCE_TOUCH_ERROR_INVALID_ARG
-        return;
-    }
-    let area: [i16; 4] = if port == 0 {
-        [0, 0, 1919, 1087]
-    } else {
-        [0, 108, 1919, 889]
-    };
-    let mut out = [0u8; 0x30];
-    for (i, v) in area.iter().chain(area.iter()).enumerate() {
-        out[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
-    }
-    out[16] = 1;
-    out[17] = 128;
-    write(cpu, mem, info, &out);
-    cpu.r[0] = 0;
-}
 
 fn write_touch_report(sample: &mut [u8; 0x90], idx: usize, id: u8, x: i16, y: i16) {
     let at = 16 + idx * 16;
@@ -315,13 +283,11 @@ fn write_touch_report(sample: &mut [u8; 0x90], idx: usize, id: u8, x: i16, y: i1
     sample[at + 4..at + 6].copy_from_slice(&y.to_le_bytes());
 }
 
-/// `int sceTouch{Read,Peek}(SceUInt32 port, SceTouchData *data, SceUInt32 count)`: front panel
-/// (`port == 0`) reports live mouse pointer touches or Star/W swipe gestures.
-pub fn touch_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (port, data, count) = (cpu.r[0], cpu.r[1], cpu.r[2].min(64));
+/// The platform's touch panels: `count` samples (0x90 bytes each) of port 0 (front) or 1.
+pub(crate) fn touch_read(mem: &mut GuestMemory, port: u32, data: u32, count: u32) -> u32 {
+    let count = count.min(64);
     if data == 0 || port > 1 {
-        cpu.r[0] = 0x8070_0001;
-        return;
+        return 0x8070_0001;
     }
     let now = micros();
     let frame = FRAMES.load(Ordering::Relaxed);
@@ -358,9 +324,9 @@ pub fn touch_peek(cpu: &mut Cpu, mem: &mut GuestMemory) {
         }
     }
     for i in 0..count {
-        write(cpu, mem, data + 0x90 * i, &sample);
+        let _ = mem.write_bytes(data + 0x90 * i, &sample);
     }
-    cpu.r[0] = count;
+    count
 }
 
 // ---- display -------------------------------------------------------------------------------
@@ -374,6 +340,9 @@ static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(60.0f32.to_bits());
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
 
+/// The most frames a second "unlimited" gives: the ceiling of the measured rate.
+const UNLIMITED_CAP: u32 = 240;
+
 /// Set the target display frame rate (`0` = unlimited).
 pub fn set_target_fps(fps: u32) {
     TARGET_FPS.store(fps, Ordering::Relaxed);
@@ -385,19 +354,29 @@ pub fn target_fps() -> u32 {
     TARGET_FPS.load(Ordering::Relaxed)
 }
 
-fn refresh_rate_hz() -> f32 {
+/// The frame rate outside songs. The movie player takes a picture only when a frame starts more
+/// than 16.667 ms after the one before (see [`align_movie_frame`]), so above 60 a movie stalls;
+/// and the menus step much of their animation once a frame, so above 60 they run fast. Songs
+/// follow the music's clock, so the setting applies only while one is played.
+const BASE_FPS: u32 = 60;
+
+/// The frame rate in force now: the setting while a song is played (and the game's own 30 fps
+/// always), otherwise [`BASE_FPS`].
+fn effective_fps(now: u64) -> u32 {
     match target_fps() {
+        30 => 30,
+        _ if crate::video::movie_playing(now) => BASE_FPS,
+        _ if !divax_rt::system::song_playing() => BASE_FPS,
+        fps => fps,
+    }
+}
+
+pub(crate) fn refresh_rate_hz() -> f32 {
+    match effective_fps(boot_time().elapsed().as_nanos() as u64) {
         30 => 59.940_05,
         0 => (f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed)) * 2.0).clamp(60.0, 480.0),
         fps => (fps as f32) * 2.0,
     }
-}
-
-/// `int sceDisplayGetRefreshRate(float *rate)`.
-pub fn display_get_refresh_rate(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let out = cpu.r[0];
-    write_u32(cpu, mem, out, refresh_rate_hz().to_bits());
-    cpu.r[0] = 0;
 }
 
 fn next_vblank_tick(prev: u64, current_tick: u64, count: u64) -> u64 {
@@ -410,51 +389,203 @@ fn next_vblank_tick(prev: u64, current_tick: u64, count: u64) -> u64 {
     }
 }
 
-/// `int sceDisplayWaitVblankStartMulti(unsigned vcount)`: sleeps to the `vcount`-th next vblank.
-pub fn display_wait_vblank_multi(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let fps = target_fps();
-    if fps == 0 {
-        cpu.r[0] = 0;
+/// Puts the thread that paces frames in the user-interactive class. At the default class macOS
+/// lets its sleeps run up to ~7 ms long (timer leeway), so frames came 10–24 ms apart at 60 fps.
+fn frame_thread_priority() {
+    thread_local!(static SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if SET.with(|s| s.replace(true)) {
         return;
     }
-    let count = u64::from(cpu.r[0].max(1));
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        // SAFETY: plain libSystem call on the current thread.
+        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    }
+}
+
+/// Sleep from `now` to `target` (ns since boot) on time. The wait runs under the real-time
+/// (time-constraint) policy, whose wakeups the kernel does not defer, and the thread goes back to
+/// the standard policy for the frame's work; the last 0.2 ms are spun.
+fn sleep_until(now: u64, target: u64) {
+    const SPIN: u64 = 200_000;
+    #[cfg(target_os = "macos")]
+    if target > now + SPIN {
+        #[repr(C)]
+        struct Timebase {
+            numer: u32,
+            denom: u32,
+        }
+        unsafe extern "C" {
+            fn mach_absolute_time() -> u64;
+            fn mach_timebase_info(info: *mut Timebase) -> i32;
+            fn mach_wait_until(deadline: u64) -> i32;
+            fn pthread_self() -> usize;
+            fn pthread_mach_thread_np(thread: usize) -> u32;
+            fn thread_policy_set(thread: u32, flavor: u32, info: *const u32, count: u32) -> i32;
+        }
+        const THREAD_STANDARD_POLICY: u32 = 1;
+        const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+        static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+        let &(numer, denom) = TIMEBASE.get_or_init(|| {
+            let mut tb = Timebase { numer: 1, denom: 1 };
+            // SAFETY: writes the struct it is given.
+            unsafe { mach_timebase_info(&mut tb) };
+            (u64::from(tb.numer.max(1)), u64::from(tb.denom.max(1)))
+        });
+        let ticks = |ns: u64| ns * denom / numer;
+        // SAFETY: libSystem calls on the current thread with valid arguments.
+        unsafe {
+            let thread = pthread_mach_thread_np(pthread_self());
+            // period, computation, constraint, preemptible
+            let rt = [0, ticks(1_000_000) as u32, ticks(2_000_000) as u32, 1];
+            let realtime =
+                thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY, rt.as_ptr(), 4) == 0;
+            mach_wait_until(mach_absolute_time() + ticks(target - now - SPIN));
+            if realtime {
+                thread_policy_set(thread, THREAD_STANDARD_POLICY, std::ptr::null(), 0);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if target > now + SPIN {
+        std::thread::sleep(Duration::from_nanos(target - now - SPIN));
+    }
+    while (boot_time().elapsed().as_nanos() as u64) < target {
+        std::hint::spin_loop();
+    }
+}
+
+/// Start (ns since boot) of the current movie picture's frames, and the frame within it.
+static MOVIE_PICTURE: AtomicU64 = AtomicU64::new(0);
+static MOVIE_SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// One movie picture: two Vita vblanks.
+const MOVIE_PICTURE_NS: u64 = 33_366_667;
+
+/// Frames per movie picture at `fps`, and the gap between the ones after the first.
+fn movie_frames(fps: u32) -> (u64, u64) {
+    let frames = ((u64::from(fps) * MOVIE_PICTURE_NS + 500_000_000) / 1_000_000_000).max(2);
+    (frames, 16_000_000 / (frames - 1))
+}
+
+/// Frame pacing while a movie plays (the game has just queued a frame for display).
+///
+/// The game's movie player has no clock of its own: every frame it takes the next picture, unless
+/// that frame began less than 16.667 ms (in whole microseconds, via `sceKernelGetProcessTimeWide`)
+/// after the previous one. The game's own 30 fps always passes, giving the 29.97 fps movies one
+/// picture per frame. At 60 fps the frames are 16.68 ms apart, so whether a picture is taken
+/// depends on ±0.2 ms of jitter: half at random, which stutters; above 60 never, so the movie
+/// stops.
+///
+/// So each movie picture (two Vita vblanks, 33.37 ms) gets the frames the target rate gives it,
+/// laid out so that only the first is more than 16.667 ms after the frame before: the rest follow
+/// at a fixed `16 ms / (frames - 1)` apart, and the gap back to the next picture's first frame is
+/// 17.37 ms. Both sides clear the threshold by ~0.7 ms; the average rate, and so the game's speed,
+/// stay those of the target.
+pub(crate) fn align_movie_frame() {
+    let now = boot_time().elapsed().as_nanos() as u64;
+    let fps = match effective_fps(now) {
+        30 => 0,
+        fps => fps,
+    };
+    if fps == 0 || !crate::video::movie_playing(now) {
+        MOVIE_PICTURE.store(0, Ordering::Relaxed);
+        return;
+    }
+    frame_thread_priority();
+    let picture = MOVIE_PICTURE_NS;
+    let (frames, short) = movie_frames(fps);
+    let (start, slot) = match (
+        MOVIE_PICTURE.load(Ordering::Relaxed),
+        MOVIE_SLOT.load(Ordering::Relaxed),
+    ) {
+        (0, _) => (now, 0),
+        (start, slot) if slot + 1 >= frames => (start + picture, 0),
+        (start, slot) => (start, slot + 1),
+    };
+    let target = start + slot * short;
+    // Far behind (a load, a hitch): start counting again from here.
+    let (start, slot, target) = if now > target + picture / 2 {
+        (now, 0, now)
+    } else {
+        (start, slot, target)
+    };
+    MOVIE_PICTURE.store(start, Ordering::Relaxed);
+    MOVIE_SLOT.store(slot, Ordering::Relaxed);
+    if target > now {
+        sleep_until(now, target);
+    }
+}
+
+/// The platform's display: wait for the `count`th vertical blank from the last one waited for, at
+/// the rate the frame-rate setting gives.
+pub(crate) fn wait_vblank(count: u32) {
+    frame_thread_priority();
+    // Unlimited still stops at the rate the measured clock can follow (240), so the refresh rate
+    // the game scales its timing by always matches the frames it really gets.
+    let now = boot_time().elapsed().as_nanos() as u64;
+    let fps = match effective_fps(now) {
+        0 => UNLIMITED_CAP,
+        fps => fps,
+    };
+    // The tick counts periods of the rate in force; when that changes (a song starts or ends),
+    // the last tick is in other units, so counting starts again.
+    static LAST_FPS: AtomicU32 = AtomicU32::new(0);
+    if LAST_FPS.swap(fps, Ordering::Relaxed) != fps {
+        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+    }
+    let count = u64::from(count.max(1));
     let period = if fps == 30 {
         VBLANK.as_nanos() as u64
     } else {
         1_000_000_000 / (u64::from(fps) * 2)
     };
-    let now = boot_time().elapsed().as_nanos() as u64;
-    let current_tick = now / period;
-    let prev = LAST_VBLANK_TICK.load(Ordering::Relaxed);
-    let target_tick = next_vblank_tick(prev, current_tick, count);
-    LAST_VBLANK_TICK.store(target_tick, Ordering::Relaxed);
-    let target = target_tick * period;
+    // While a movie plays the frames are paced where they are queued: see `align_movie_frame`.
+    let target = if fps != 30 && crate::video::movie_playing(now) {
+        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        now
+    } else {
+        let current_tick = now / period;
+        let prev = LAST_VBLANK_TICK.load(Ordering::Relaxed);
+        let target_tick = next_vblank_tick(prev, current_tick, count);
+        LAST_VBLANK_TICK.store(target_tick, Ordering::Relaxed);
+        target_tick * period
+    };
     if target > now {
-        // Sleep most of the wait, then spin the final half-millisecond to avoid macOS timer coalescing.
-        let sleep_until = target.saturating_sub(500_000);
-        if sleep_until > now {
-            std::thread::sleep(Duration::from_nanos(sleep_until - now));
-        }
-        while (boot_time().elapsed().as_nanos() as u64) < target {
-            std::hint::spin_loop();
-        }
+        sleep_until(now, target);
     }
-    cpu.r[0] = 0;
+    if crate::video::trace_video() {
+        static RETURNED: AtomicU64 = AtomicU64::new(0);
+        let back = boot_time().elapsed().as_nanos() as u64;
+        let work = now.saturating_sub(RETURNED.swap(back, Ordering::Relaxed));
+        eprintln!(
+            "[vblank] t={:.4} iş={:.2} geç={:.2} film={}",
+            back as f64 / 1e9,
+            work as f64 / 1e6,
+            back.saturating_sub(target) as f64 / 1e6,
+            u8::from(crate::video::movie_playing(now))
+        );
+    }
 }
 
-/// `int sceDisplaySetFrameBuf(const SceDisplayFrameBuf *param, int sync)`: param is size, base,
-/// pitch, pixel format, width, height. A frame the game shows; counted (rendering is M5/M6).
-pub fn display_set_frame_buf(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let param = cpu.r[0];
+/// The platform's display: the frame buffer the game shows (`SceDisplayFrameBuf` at `param`).
+pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
     if param != 0 {
         let now_ns = boot_time().elapsed().as_nanos() as u64;
         let prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
         if prev_ns > 0 && now_ns > prev_ns {
             let dt = (now_ns - prev_ns) as f32 / 1_000_000_000.0;
-            let inst_fps = (1.0 / dt).clamp(10.0, 240.0);
+            let inst_fps = (1.0 / dt).clamp(10.0, UNLIMITED_CAP as f32);
             let old = f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed));
             let ema = old + (inst_fps - old) * 0.1;
             MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
+        }
+        if crate::video::trace_video() && crate::video::movie_playing(now_ns) {
+            eprintln!("[kare] t={:.4}", now_ns as f64 / 1e9);
         }
         let word = |i: u32| mem.read_u32(param + 4 * i).unwrap_or(0);
         let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -472,162 +603,27 @@ pub fn display_set_frame_buf(cpu: &mut Cpu, mem: &mut GuestMemory) {
             eprintln!("[display] {n} kare");
         }
     }
-    cpu.r[0] = 0;
+    0
 }
 
-pub fn frames_shown() -> u64 {
+pub(crate) fn frames_shown() -> u64 {
     FRAMES.load(Ordering::Relaxed)
-}
-
-// ---- audio ---------------------------------------------------------------------------------
-
-/// Whether ports play on the host's sound device (a window's run), or only keep time.
-static AUDIBLE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_audible(on: bool) {
-    AUDIBLE.store(on, Ordering::Relaxed);
-}
-
-struct Port {
-    /// Samples per output call and the sample rate.
-    len: u32,
-    freq: u32,
-    channels: u32,
-    /// When the queued audio runs out, for a port without a device.
-    until: Instant,
-    output: Option<Arc<divax_audio::Output>>,
-}
-
-fn ports() -> std::sync::MutexGuard<'static, HashMap<u32, Port>> {
-    static PORTS: OnceLock<Mutex<HashMap<u32, Port>>> = OnceLock::new();
-    PORTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-/// `int sceAudioOutOpenPort(type, int len, int freq, mode)`: main (0, 48 kHz only), BGM (1) or
-/// voice (2); mono (0) or stereo (1).
-pub fn audio_open_port(cpu: &mut Cpu, _: &mut GuestMemory) {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let (kind, len, freq, mode) = (cpu.r[0], cpu.r[1] as i32, cpu.r[2], cpu.r[3]);
-    cpu.r[0] = if kind > 2 {
-        0x8026_0003 // SCE_AUDIO_OUT_ERROR_INVALID_PORT_TYPE
-    } else if kind == 0 && freq != 48_000 {
-        0x8026_0004 // SCE_AUDIO_OUT_ERROR_INVALID_SAMPLE_FREQ
-    } else if mode > 1 {
-        0x8026_0005 // SCE_AUDIO_OUT_ERROR_INVALID_FORMAT
-    } else if len <= 0 {
-        0x8026_0006 // SCE_AUDIO_OUT_ERROR_INVALID_SIZE
-    } else {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        ports().insert(
-            id,
-            Port {
-                len: len as u32,
-                freq: freq.max(1),
-                channels: mode + 1,
-                until: Instant::now(),
-                output: AUDIBLE
-                    .load(Ordering::Relaxed)
-                    .then(|| divax_audio::Output::open(freq.max(1), mode as usize + 1))
-                    .flatten()
-                    .map(Arc::new),
-            },
-        );
-        id
-    };
-}
-
-/// `int sceAudioOutOutput(int port, const void *buf)`: plays the buffer, and blocks while the
-/// port's previous one would still be playing, so the game's audio thread keeps real time.
-pub fn audio_output(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (port, buffer) = (cpu.r[0], cpu.r[1]);
-    let (wait, output, len, channels, freq) = {
-        let mut ports = ports();
-        let Some(p) = ports.get_mut(&port) else {
-            cpu.r[0] = 0x8026_0002; // SCE_AUDIO_OUT_ERROR_INVALID_PORT
-            return;
-        };
-        let now = Instant::now();
-        let start = p.until.max(now);
-        p.until = start + Duration::from_micros(u64::from(p.len) * 1_000_000 / u64::from(p.freq));
-        (
-            start.saturating_duration_since(now),
-            p.output.clone(),
-            p.len,
-            p.channels,
-            p.freq,
-        )
-    };
-    let Some(output) = output else {
-        std::thread::sleep(wait);
-        cpu.r[0] = 0;
-        return;
-    };
-    if buffer != 0 {
-        let bytes = len * channels * 2;
-        let owned;
-        let slice = if let Some(s) = mem.slice(buffer, bytes) {
-            s
-        } else {
-            owned = read(cpu, mem, buffer, bytes);
-            &owned
-        };
-        let samples: Vec<i16> = slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes(*b))
-            .collect();
-        output.push(&samples);
-    }
-    // The device's clock paces the game: keep at most ~12.5 ms queued to minimize audio lag.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while output.queued() > (freq / 80).max(len) as usize && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    cpu.r[0] = 0;
-}
-
-/// `int sceAudioOutSetVolume(int port, int channels, int *volumes)`: bit per channel; full is
-/// 32768.
-pub fn audio_set_volume(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (port, volumes) = (cpu.r[0], cpu.r[2]);
-    let Some(output) = ports().get(&port).map(|p| p.output.clone()) else {
-        cpu.r[0] = 0x8026_0002;
-        return;
-    };
-    if let (Some(output), true) = (output, volumes != 0) {
-        output.set_volume([0, 4].map(|at| {
-            let v = mem.read_u32(volumes + at).unwrap_or(32768);
-            v.min(32768) as f32 / 32768.0
-        }));
-    }
-    cpu.r[0] = 0;
-}
-
-pub fn audio_release_port(cpu: &mut Cpu, _: &mut GuestMemory) {
-    let found = ports().remove(&cpu.r[0]).is_some();
-    cpu.r[0] = if found { 0 } else { 0x8026_0002 };
 }
 
 // ---- common dialogs ------------------------------------------------------------------------
 
 /// The open dialog: none (0), or an id per dialog kind, and its status (0 none, 1 running,
 /// 2 finished).
-pub(crate) static DIALOG: AtomicU32 = AtomicU32::new(0);
+pub(crate) use divax_native::savedata::DIALOG;
 const SCE_COMMON_DIALOG_ERROR_BUSY: u32 = 0x8002_0401;
 const SCE_COMMON_DIALOG_ERROR_NOT_RUNNING: u32 = 0x8002_0404;
 const STATUS_FINISHED: u32 = 2;
 
 /// Dialog kinds.
-pub const MSG: u32 = 1;
-pub const SAVE: u32 = 2;
-pub const IME: u32 = 3;
-pub const NET_CHECK: u32 = 4;
-pub const PHOTO: u32 = 5;
-pub const TROPHY: u32 = 6;
+pub(crate) const MSG: u32 = 1;
+pub(crate) const IME: u32 = 3;
+pub(crate) const NET_CHECK: u32 = 4;
+pub(crate) const PHOTO: u32 = 5;
 
 fn dialog_init(cpu: &mut Cpu, kind: u32) {
     cpu.r[0] = match DIALOG.compare_exchange(0, kind, Ordering::AcqRel, Ordering::Acquire) {
@@ -703,120 +699,10 @@ dialog!(
     net_check_term
 );
 dialog!(PHOTO, photo_init, photo_status, photo_result, photo_term);
-dialog!(
-    TROPHY,
-    trophy_setup_init,
-    trophy_setup_status,
-    trophy_setup_result,
-    trophy_setup_term
-);
 
 // ---- network and PSN -------------------------------------------------------------------------
 
-/// `int sceNetInit(SceNetInitParam *param)`: param is memory, size, flags.
-pub fn net_init(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let param = cpu.r[0];
-    let ok = param != 0
-        && mem.read_u32(param).is_some_and(|m| m != 0)
-        && mem.read_u32(param + 4).is_some_and(|s| s >= 0x4000)
-        && mem.read_u32(param + 8) == Some(0);
-    cpu.r[0] = if ok { 0 } else { 0x8041_0116 }; // SCE_NET_ERROR_EINVAL
-}
-
-/// `int sceNetCtlInetGetState(int *state)`: disconnected.
-pub fn net_ctl_inet_get_state(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let out = cpu.r[0];
-    write_u32(cpu, mem, out, 0);
-    cpu.r[0] = 0;
-}
-
-/// `int sceNpGetServiceState(SceNpServiceState *state)`: signed out (1).
-pub fn np_get_service_state(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let out = cpu.r[0];
-    write_u32(cpu, mem, out, 1);
-    cpu.r[0] = 0;
-}
-
-/// `int sceNpManagerGetNpId(SceNpId *id)`: a local id, as Vita3K gives (36 bytes: online id,
-/// options with the platform "psp2", reserved).
-pub fn np_get_np_id(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let out = cpu.r[0];
-    let mut id = [0u8; 36];
-    id[..5].copy_from_slice(b"DivaX");
-    id[20..24].copy_from_slice(b"psp2");
-    write(cpu, mem, out, &id);
-    cpu.r[0] = 0;
-}
-
-/// Writes 0 through every pointer argument among the first `n`: restriction flags, ages, ...
-fn zero_outs(cpu: &mut Cpu, mem: &mut GuestMemory, n: usize) {
-    for i in 0..n {
-        let p = arg(cpu, mem, i);
-        if p != 0 {
-            write_u32(cpu, mem, p, 0);
-        }
-    }
-    cpu.r[0] = 0;
-}
-
-/// `sceNpManagerGetChatRestrictionFlag(int *)`.
-pub fn np_chat_restriction(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    zero_outs(cpu, mem, 1)
-}
-
-/// `sceNpManagerGetContentRatingFlag(int *isRestricted, int *age)`.
-pub fn np_content_rating(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    zero_outs(cpu, mem, 2)
-}
-
-/// `int sceNpTrophyCreateContext(context *, commId, commSign, options)` and
-/// `sceNpTrophyCreateHandle(handle *)`: handle 1.
-pub fn trophy_create(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let out = cpu.r[0];
-    write_u32(cpu, mem, out, 1);
-    cpu.r[0] = 0;
-}
-
-/// `int sceNpTrophyUnlockTrophy(context, handle, trophyId, int *platinumId)`: unlocked; no
-/// platinum follows (-1).
-pub fn trophy_unlock(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (id, platinum) = (cpu.r[2], cpu.r[3]);
-    eprintln!("[trophy] kupa {id} açıldı");
-    if platinum != 0 {
-        write_u32(cpu, mem, platinum, u32::MAX);
-    }
-    cpu.r[0] = 0;
-}
-
-/// `int sceNpTrophyGetTrophyUnlockState(context, handle, SceNpTrophyFlagArray *flags,
-/// unsigned *count)`: none unlocked (a 128-bit flag array).
-pub fn trophy_unlock_state(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (flags, count) = (cpu.r[2], cpu.r[3]);
-    if flags != 0 {
-        write(cpu, mem, flags, &[0u8; 16]);
-    }
-    if count != 0 {
-        write_u32(cpu, mem, count, 0);
-    }
-    cpu.r[0] = 0;
-}
-
 // ---- application manager -------------------------------------------------------------------
-
-/// `int sceAppMgrReceiveSystemEvent(SceAppMgrSystemEvent *event)`: no event is pending.
-pub fn appmgr_receive_system_event(cpu: &mut Cpu, _: &mut GuestMemory) {
-    cpu.r[0] = 0x8080_2016; // nothing to receive
-}
-
-/// `int _sceAppMgrGetAppState(SceAppMgrAppState *state, unsigned size, unsigned build)`: in the
-/// foreground, nothing pending.
-pub fn appmgr_get_app_state(cpu: &mut Cpu, mem: &mut GuestMemory) {
-    let (out, size) = (cpu.r[0], cpu.r[1].min(0x100));
-    if out != 0 {
-        write(cpu, mem, out, &vec![0u8; size as usize]);
-    }
-    cpu.r[0] = 0;
-}
 
 #[cfg(test)]
 mod press_tests {
@@ -881,7 +767,7 @@ mod press_tests {
     }
 
     #[test]
-    fn star_and_double_star_drive_sticks_and_touch_reports() {
+    fn star_and_double_star_drive_sticks() {
         set_star_input(false, true);
         let mask = active_star_mask(10);
         assert_eq!(mask & 1, 1);
@@ -894,35 +780,25 @@ mod press_tests {
         STAR_FRAME_TAP.store(0, Ordering::Release);
         STAR_BURST_UNTIL.store(0, Ordering::Release);
 
-        set_mouse_touch(2, 960, 544);
-        let mut mem = GuestMemory::new(0x4000).unwrap();
-        let mut cpu = Cpu::new();
-        cpu.r[0] = 0;
-        cpu.r[1] = 0x1000;
-        cpu.r[2] = 1;
-        touch_peek(&mut cpu, &mut mem);
-        assert_eq!(cpu.r[0], 1);
-        assert_eq!(mem.read_u32(0x1000 + 12).unwrap(), 2);
-        set_mouse_touch(0, 0, 0);
     }
 
     #[test]
     fn refresh_rate_scales_with_target_fps() {
-        let mut mem = GuestMemory::new(0x4000).unwrap();
-        let mut cpu = Cpu::new();
-        let out = 0x1000u32;
+        // Outside a song every setting but the game's own 30 runs at 60.
+        for (fps, expected) in [(30, 59.940_05f32), (60, 120.0), (120, 120.0), (0, 120.0)] {
+            set_target_fps(fps);
+            let got = refresh_rate_hz();
+            assert!((got - expected).abs() < 1e-4, "menu fps={fps} got={got}");
+        }
+        // While a song plays the setting applies.
+        divax_rt::system::song_tick();
         for (fps, expected) in [(30, 59.940_05f32), (60, 120.0f32), (120, 240.0f32)] {
             set_target_fps(fps);
-            cpu.r[0] = out;
-            display_get_refresh_rate(&mut cpu, &mut mem);
-            assert_eq!(cpu.r[0], 0);
-            let got = f32::from_bits(mem.read_u32(out).unwrap());
-            assert!((got - expected).abs() < 1e-4, "fps={fps} got={got}");
+            let got = refresh_rate_hz();
+            assert!((got - expected).abs() < 1e-4, "song fps={fps} got={got}");
         }
         set_target_fps(0);
-        cpu.r[0] = out;
-        display_get_refresh_rate(&mut cpu, &mut mem);
-        let got = f32::from_bits(mem.read_u32(out).unwrap());
+        let got = refresh_rate_hz();
         assert!((60.0..=480.0).contains(&got), "unlimited got={got}");
         set_target_fps(60);
     }
@@ -937,5 +813,28 @@ mod press_tests {
         // If a stall crosses >= 2 ticks, return immediately at current_tick without extra sleep.
         assert_eq!(next_vblank_tick(12, 14, 2), 14);
         assert_eq!(next_vblank_tick(12, 18, 2), 18);
+    }
+}
+
+#[cfg(test)]
+mod movie_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn movie_frames_open_the_player_gate_once_per_picture() {
+        const GATE: u64 = 16_667_000;
+        for (fps, want) in [(60, 2), (120, 4), (UNLIMITED_CAP, 8)] {
+            let (frames, short) = movie_frames(fps);
+            assert_eq!(frames, want, "{fps} fps");
+            let long = MOVIE_PICTURE_NS - (frames - 1) * short;
+            assert!(long > GATE + 600_000, "{fps} fps: first gap {long}");
+            assert!(short + 600_000 < GATE, "{fps} fps: other gaps {short}");
+            // The average rate, and so the game's speed, is the target's.
+            let rate = frames as f64 * 1e9 / MOVIE_PICTURE_NS as f64;
+            assert!(
+                (rate - f64::from(fps)).abs() / f64::from(fps) < 0.002,
+                "{fps}: {rate}"
+            );
+        }
     }
 }

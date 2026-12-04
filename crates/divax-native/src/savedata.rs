@@ -1,18 +1,57 @@
-//! SceSaveDataDialog: the system's save/load dialog, which the game leads step by step — it opens
-//! a dialog, waits until the person has answered (the *sub status* becomes finished), saves or
-//! loads, continues with the next message, and finishes. Behaviour follows Vita3K's
-//! `modules/SceCommonDialog`.
+//! Save data: the system's save/load dialog (SceSaveDataDialog) and SceAppUtil's save-data
+//! calls, with the slot and file storage on the platform (`kernel::Platform::savedata`).
+//!
+//! The game leads the dialog step by step: it opens a dialog, waits until the person has
+//! answered (the *sub status* becomes finished), saves or loads, continues with the next
+//! message, and finishes. Behaviour follows Vita3K's `modules/SceCommonDialog` and
+//! `modules/SceAppUtil`.
 //!
 //! A front end that can show the dialog ([`attend`]) asks for what is open ([`prompt`]) and
 //! answers it ([`answer`]). Without one, questions are answered yes, a save goes to the slot the
 //! game points at or else the first empty one, and a load takes the newest.
+//!
+//! The engine's links to both libraries are bound here ([`ENGINE`]); the boot layer's import
+//! table points at the same functions.
 
-use crate::apputil;
-use crate::devices::{DIALOG, SAVE};
-use crate::hle::{cstr, read_u32, write, write_u32};
-use divax_rt::{Cpu, GuestMemory};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+use divax_rt::{Cpu, GuestMemory, exec::GuestFn};
+
+use crate::guest::{r32, stack_arg, w32};
+use crate::kernel::platform;
+
+/// The common dialog open: none (0), or an id per dialog kind ([`DIALOG_SAVE`] and the boot
+/// layer's others). One dialog at a time, across kinds.
+pub static DIALOG: AtomicU32 = AtomicU32::new(0);
+pub const DIALOG_SAVE: u32 = 2;
+
+/// Host storage for save data, paths relative to `savedata0:`.
+pub struct Storage {
+    /// A slot's 844-byte `SceAppUtilSaveDataSlotParam`, if the slot is in use.
+    pub read_slot: fn(id: u32) -> Option<Vec<u8>>,
+    pub write_slot: fn(id: u32, param: &[u8]) -> bool,
+    pub remove_slot: fn(id: u32),
+    /// Write `data` at `offset`; `truncate` cuts the file after it.
+    pub write_file: fn(path: &str, offset: u64, data: &[u8], truncate: bool) -> bool,
+    pub make_dir: fn(path: &str) -> bool,
+    /// A file or a directory with all it holds.
+    pub remove: fn(path: &str),
+}
+
+fn storage() -> &'static Storage {
+    platform().savedata
+}
+
+fn cstr(mem: &GuestMemory, ptr: u32, max: u32) -> Vec<u8> {
+    (0..max)
+        .map_while(|i| mem.read_u8(ptr.wrapping_add(i)).filter(|&b| b != 0))
+        .collect()
+}
+
+fn string(mem: &GuestMemory, ptr: u32, max: u32) -> String {
+    String::from_utf8_lossy(&cstr(mem, ptr, max)).into_owned()
+}
 
 const ERROR_NULL: u32 = 0x8002_0402;
 const ERROR_NOT_RUNNING: u32 = 0x8002_0404;
@@ -115,7 +154,7 @@ pub fn prompt() -> Option<Prompt> {
     let choices = if !waiting {
         Vec::new()
     } else if list {
-        d.slots.iter().map(|id| apputil::slot_title(*id)).collect()
+        d.slots.iter().map(|id| slot_title(*id)).collect()
     } else {
         d.buttons
             .iter()
@@ -176,10 +215,10 @@ impl Dialog {
         if self.mode == MODE_LIST {
             let newest = || {
                 (0..self.slots.len())
-                    .filter(|i| apputil::slot_exists(self.slots[*i]))
-                    .max_by_key(|i| apputil::slot_time(self.slots[*i]))
+                    .filter(|i| slot_exists(self.slots[*i]))
+                    .max_by_key(|i| slot_time(self.slots[*i]))
             };
-            let empty = || (0..self.slots.len()).find(|i| !apputil::slot_exists(self.slots[*i]));
+            let empty = || (0..self.slots.len()).find(|i| !slot_exists(self.slots[*i]));
             let choice = match self.kind {
                 TYPE_SAVE => empty().or(Some(self.selected)),
                 _ => newest(),
@@ -191,13 +230,13 @@ impl Dialog {
     }
 
     /// Show what the parameters `p` describe.
-    fn show(&mut self, cpu: &mut Cpu, mem: &GuestMemory, p: u32, opening: bool) {
-        self.mode = read_u32(cpu, mem, p + 80);
-        let kind = read_u32(cpu, mem, p + 84);
+    fn show(&mut self, mem: &GuestMemory, p: u32, opening: bool) {
+        self.mode = r32(mem, p + 80);
+        let kind = r32(mem, p + 84);
         if kind != 0 || opening {
             self.kind = kind;
         }
-        self.userdata = read_u32(cpu, mem, p + 120);
+        self.userdata = r32(mem, p + 120);
         self.button = BUTTON_INVALID;
         self.buttons.clear();
         self.message.clear();
@@ -205,22 +244,22 @@ impl Dialog {
         self.asked += 1;
         self.sub = Status::Running;
         self.status = Status::Running;
-        let param = |cpu: &mut Cpu, offset: u32| read_u32(cpu, mem, p + offset);
+        let param = |offset: u32| r32(mem, p + offset);
         let target = match self.mode {
             MODE_FIXED => {
-                let fixed = param(cpu, 88);
+                let fixed = param(88);
                 self.sub = Status::Finished;
                 (fixed != 0).then_some(fixed)
             }
             MODE_LIST => {
-                self.list(cpu, mem, p);
+                self.list(mem, p);
                 None
             }
             MODE_USER_MSG => {
-                let user = param(cpu, 96);
-                let text = read_u32(cpu, mem, user + 4);
-                self.message = String::from_utf8_lossy(&cstr(cpu, mem, text, 512)).into_owned();
-                self.buttons = match read_u32(cpu, mem, user) {
+                let user = param(96);
+                let text = r32(mem, user + 4);
+                self.message = string(mem, text, 512);
+                self.buttons = match r32(mem, user) {
                     0 => vec![BUTTON_YES],
                     1 => vec![BUTTON_YES, BUTTON_NO],
                     _ => Vec::new(),
@@ -228,14 +267,14 @@ impl Dialog {
                 Some(user + 8)
             }
             MODE_SYSTEM_MSG => {
-                let system = param(cpu, 100);
-                let kind = read_u32(cpu, mem, system);
+                let system = param(100);
+                let kind = r32(mem, system);
                 self.system_message(kind);
                 Some(system + 8)
             }
             MODE_ERROR_CODE => {
-                let error = param(cpu, 104);
-                let code = read_u32(cpu, mem, error);
+                let error = param(104);
+                let code = r32(mem, error);
                 self.message = match self.kind {
                     TYPE_SAVE => format!("Could not save the file.\n(0x{code:08X})"),
                     TYPE_LOAD => format!("Could not load the file.\n(0x{code:08X})"),
@@ -246,12 +285,12 @@ impl Dialog {
             }
             MODE_PROGRESS_BAR => {
                 // barType, sysMsgParam (type, value, slot, reserved: 56 bytes), msg, slot.
-                let bar = param(cpu, 108);
-                let text = read_u32(cpu, mem, bar + 60);
+                let bar = param(108);
+                let text = r32(mem, bar + 60);
                 if text != 0 {
-                    self.message = String::from_utf8_lossy(&cstr(cpu, mem, text, 512)).into_owned();
+                    self.message = string(mem, text, 512);
                 } else {
-                    let kind = read_u32(cpu, mem, bar + 4);
+                    let kind = r32(mem, bar + 4);
                     self.system_message(kind);
                     self.buttons.clear();
                 }
@@ -260,7 +299,7 @@ impl Dialog {
             _ => None,
         };
         if let Some(slot) = target {
-            let id = read_u32(cpu, mem, slot);
+            let id = r32(mem, slot);
             if self.slots.is_empty() || opening {
                 self.slots = vec![id];
                 self.selected = 0;
@@ -271,25 +310,25 @@ impl Dialog {
         self.settle();
     }
 
-    fn list(&mut self, cpu: &mut Cpu, mem: &GuestMemory, p: u32) {
-        let list = read_u32(cpu, mem, p + 92);
-        let slots = read_u32(cpu, mem, list);
-        let count = read_u32(cpu, mem, list + 4).min(SLOTS_MAX);
-        let focus = read_u32(cpu, mem, list + 8);
-        let focus_id = read_u32(cpu, mem, list + 12);
-        let title = read_u32(cpu, mem, list + 16);
+    fn list(&mut self, mem: &GuestMemory, p: u32) {
+        let list = r32(mem, p + 92);
+        let slots = r32(mem, list);
+        let count = r32(mem, list + 4).min(SLOTS_MAX);
+        let focus = r32(mem, list + 8);
+        let focus_id = r32(mem, list + 12);
+        let title = r32(mem, list + 16);
         self.slots = (0..count)
-            .map(|i| read_u32(cpu, mem, slots + i * 16))
+            .map(|i| r32(mem, slots + i * 16))
             .filter(|id| *id < SLOTS_MAX)
             .collect();
         self.message = match (title, self.kind) {
             (0, TYPE_SAVE) => "Save".into(),
             (0, TYPE_LOAD) => "Load".into(),
             (0, _) => "Delete".into(),
-            _ => String::from_utf8_lossy(&cstr(cpu, mem, title, 256)).into_owned(),
+            _ => string(mem, title, 256),
         };
-        let exists = |i: &usize| apputil::slot_exists(self.slots[*i]);
-        let time = |i: &usize| apputil::slot_time(self.slots[*i]);
+        let exists = |i: &usize| slot_exists(self.slots[*i]);
+        let time = |i: &usize| slot_time(self.slots[*i]);
         let last = self.slots.len().saturating_sub(1);
         let mut all = 0..self.slots.len();
         self.selected = match focus {
@@ -359,10 +398,10 @@ impl Dialog {
 }
 
 /// Run `f` on the open dialog; what it returns is the call's result.
-fn with(cpu: &mut Cpu, missing: u32, f: impl FnOnce(&mut Cpu, &mut Dialog) -> u32) {
+fn with(cpu: &mut Cpu, missing: u32, f: impl FnOnce(&mut Dialog) -> u32) {
     let mut state = state();
     cpu.r[0] = match state.as_mut() {
-        Some(d) => f(cpu, d),
+        Some(d) => f(d),
         None => missing,
     };
 }
@@ -374,14 +413,14 @@ pub fn init(cpu: &mut Cpu, mem: &mut GuestMemory) {
         return;
     }
     if DIALOG
-        .compare_exchange(0, SAVE, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(0, DIALOG_SAVE, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         cpu.r[0] = ERROR_BUSY;
         return;
     }
     let mut d = Dialog::default();
-    d.show(cpu, mem, p, true);
+    d.show(mem, p, true);
     *state() = Some(d);
     cpu.r[0] = 0;
 }
@@ -392,13 +431,13 @@ pub fn continue_(cpu: &mut Cpu, mem: &mut GuestMemory) {
         cpu.r[0] = ERROR_NULL;
         return;
     }
-    with(cpu, ERROR_NOT_RUNNING, |cpu, d| {
+    with(cpu, ERROR_NOT_RUNNING, |d| {
         if d.status != Status::Running {
             ERROR_NOT_RUNNING
         } else if d.sub != Status::Finished {
             ERROR_NOT_FINISHED
         } else {
-            d.show(cpu, mem, p, false);
+            d.show(mem, p, false);
             0
         }
     });
@@ -409,7 +448,7 @@ pub fn finish(cpu: &mut Cpu, _: &mut GuestMemory) {
         cpu.r[0] = ERROR_NULL;
         return;
     }
-    with(cpu, ERROR_NOT_RUNNING, |_, d| {
+    with(cpu, ERROR_NOT_RUNNING, |d| {
         if d.status != Status::Running {
             ERROR_NOT_RUNNING
         } else if d.sub != Status::Finished {
@@ -423,11 +462,11 @@ pub fn finish(cpu: &mut Cpu, _: &mut GuestMemory) {
 }
 
 pub fn status(cpu: &mut Cpu, _: &mut GuestMemory) {
-    with(cpu, 0, |_, d| d.status.code());
+    with(cpu, 0, |d| d.status.code());
 }
 
 pub fn sub_status(cpu: &mut Cpu, _: &mut GuestMemory) {
-    with(cpu, 0, |_, d| match d.status {
+    with(cpu, 0, |d| match d.status {
         Status::Running => d.sub.code(),
         _ => 0,
     });
@@ -441,33 +480,33 @@ pub fn result(cpu: &mut Cpu, mem: &mut GuestMemory) {
         cpu.r[0] = ERROR_NULL;
         return;
     }
-    with(cpu, ERROR_NOT_FINISHED, |cpu, d| {
+    with(cpu, ERROR_NOT_FINISHED, |d| {
         if d.status != Status::Finished && d.sub != Status::Finished {
             return ERROR_NOT_FINISHED;
         }
-        write_u32(cpu, mem, out, d.mode);
-        write_u32(cpu, mem, out + 4, d.result);
-        write_u32(cpu, mem, out + 8, d.button);
+        w32(mem, out, d.mode);
+        w32(mem, out + 4, d.result);
+        w32(mem, out + 8, d.button);
         if let Some(&slot) = d.slots.get(d.selected) {
-            write_u32(cpu, mem, out + 12, slot);
-            let info = read_u32(cpu, mem, out + 16);
+            w32(mem, out + 12, slot);
+            let info = r32(mem, out + 16);
             if info != 0 {
-                let param = apputil::slot_param(slot);
-                write_u32(cpu, mem, info, u32::from(param.is_some()));
-                let into = read_u32(cpu, mem, info + 4);
+                let param = slot_param(slot);
+                w32(mem, info, u32::from(param.is_some()));
+                let into = r32(mem, info + 4);
                 if let (Some(param), true) = (param, into != 0) {
-                    write(cpu, mem, into, &param);
+                    let _ = mem.write_bytes(into, &param);
                 }
             }
         }
-        write_u32(cpu, mem, out + 20, d.userdata);
+        w32(mem, out + 20, d.userdata);
         0
     });
 }
 
 /// `sceSaveDataDialogSubClose()`: the game closes the message it shows.
 pub fn sub_close(cpu: &mut Cpu, _: &mut GuestMemory) {
-    with(cpu, ERROR_NOT_RUNNING, |_, d| {
+    with(cpu, ERROR_NOT_RUNNING, |d| {
         if d.sub != Status::Running {
             return ERROR_NOT_RUNNING;
         }
@@ -489,7 +528,7 @@ pub fn progress_set(cpu: &mut Cpu, _: &mut GuestMemory) {
 }
 
 fn progress(cpu: &mut Cpu, f: impl FnOnce(u32) -> u32) {
-    with(cpu, ERROR_NOT_RUNNING, |_, d| {
+    with(cpu, ERROR_NOT_RUNNING, |d| {
         if d.mode != MODE_PROGRESS_BAR {
             return ERROR_NOT_SUPPORTED;
         }
@@ -510,6 +549,243 @@ pub fn term(cpu: &mut Cpu, _: &mut GuestMemory) {
         }
     };
 }
+
+// ---- SceAppUtil ------------------------------------------------------------------------------
+
+const APPUTIL_ERROR_PARAMETER: u32 = 0x8010_0600;
+const APPUTIL_ERROR_NOT_MOUNTED: u32 = 0x8010_0604;
+const APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND: u32 = 0x8010_0641;
+const APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS: u32 = 0x8010_0648;
+const ERRNO_ENOENT: u32 = 0x8001_0002;
+const SLOT_MAX: u32 = 0x100;
+/// `sizeof(SceAppUtilSaveDataSlotParam)`; `modifiedTime` is at 780.
+const SLOT_PARAM_SIZE: u32 = 844;
+const SLOT_MODIFIED_TIME: usize = 780;
+
+/// A slot's parameters, if it is in use.
+pub fn slot_param(id: u32) -> Option<Vec<u8>> {
+    (storage().read_slot)(id).filter(|p| p.len() == SLOT_PARAM_SIZE as usize)
+}
+
+pub fn slot_exists(id: u32) -> bool {
+    slot_param(id).is_some()
+}
+
+/// When a slot was last saved, in an order that compares: year, month, day, hour, minute,
+/// second, microsecond.
+pub fn slot_time(id: u32) -> [u32; 7] {
+    let Some(param) = slot_param(id) else {
+        return [0; 7];
+    };
+    let half = |i: usize| {
+        let at = SLOT_MODIFIED_TIME + i * 2;
+        u32::from(u16::from_le_bytes([param[at], param[at + 1]]))
+    };
+    let micros = half(6) | (half(7) << 16);
+    [half(0), half(1), half(2), half(3), half(4), half(5), micros]
+}
+
+/// How a slot is called in a list: its title and when it was saved.
+pub fn slot_title(id: u32) -> String {
+    let Some(param) = slot_param(id) else {
+        return format!("{id}: New saved data");
+    };
+    let field = |from: usize, len: usize| {
+        let bytes: Vec<u8> = param[from..from + len]
+            .iter()
+            .copied()
+            .take_while(|b| *b != 0)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let [year, month, day, hour, minute, ..] = slot_time(id);
+    format!(
+        "{id}: {} {}  {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}",
+        field(4, 64),
+        field(68, 128)
+    )
+}
+
+/// Calls with nothing to do: shutdown, mounting `savedata0:` (mounted at boot), music and photo
+/// libraries (none).
+pub fn accept(c: &mut Cpu, _: &mut GuestMemory) {
+    c.r[0] = 0;
+}
+
+/// `sceAppUtilInit(SceAppUtilInitParam *init, SceAppUtilBootParam *boot)`: the boot parameters
+/// (attribute, app version, reserved) say a normal launch: all zero.
+pub fn app_init(c: &mut Cpu, m: &mut GuestMemory) {
+    if c.r[1] != 0 {
+        let _ = m.write_bytes(c.r[1], &[0u8; 40]);
+    }
+    c.r[0] = 0;
+}
+
+/// `int sceAppUtilSaveDataSlotGetParam(unsigned slotId, SceAppUtilSaveDataSlotParam *param,
+/// SceAppUtilMountPoint *mountPoint)`.
+pub fn slot_get_param(c: &mut Cpu, m: &mut GuestMemory) {
+    let (id, out) = (c.r[0], c.r[1]);
+    c.r[0] = match slot_param(id) {
+        Some(mut param) if out != 0 => {
+            param[..4].copy_from_slice(&0u32.to_le_bytes());
+            let _ = m.write_bytes(out, &param);
+            0
+        }
+        Some(_) => APPUTIL_ERROR_PARAMETER,
+        None => APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND,
+    };
+}
+
+/// `int sceAppUtilSaveDataSlotSetParam(unsigned slotId, SceAppUtilSaveDataSlotParam *param, ...)`:
+/// only for a slot that exists.
+pub fn slot_set_param(c: &mut Cpu, m: &mut GuestMemory) {
+    let (id, param) = (c.r[0], c.r[1]);
+    c.r[0] = if !slot_exists(id) {
+        APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND
+    } else {
+        let bytes = m.read_bytes(param, SLOT_PARAM_SIZE).unwrap_or_default();
+        if bytes.len() == SLOT_PARAM_SIZE as usize && (storage().write_slot)(id, &bytes) {
+            0
+        } else {
+            APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS
+        }
+    };
+}
+
+/// `int sceAppUtilSaveDataDataSave(SceAppUtilSaveDataFileSlot *slot,
+/// SceAppUtilSaveDataDataSaveItem *files, unsigned count, SceAppUtilMountPoint *mountPoint,
+/// SceSize *requiredSizeKiB)`. An item (64 bytes) is dataPath, buf, bufSize, pad, offset:i64,
+/// mode (0 file, 1 file then truncate after it, 2 directory). The slot's parameters get the
+/// modification time.
+pub fn data_save(c: &mut Cpu, m: &mut GuestMemory) {
+    let (slot, files, count) = (c.r[0], c.r[1], c.r[2]);
+    let required = stack_arg(c, m, 0);
+    c.r[0] = save(m, slot, files, count, required);
+}
+
+pub fn save(m: &mut GuestMemory, slot: u32, files: u32, count: u32, required: u32) -> u32 {
+    let slot_id = (slot != 0).then(|| r32(m, slot));
+    if slot_id.is_some_and(|id| id >= SLOT_MAX) {
+        return APPUTIL_ERROR_PARAMETER;
+    }
+    if required != 0 {
+        w32(m, required, 0);
+    }
+    let st = storage();
+    for i in 0..count {
+        let item = files + i * 64;
+        let path = string(m, r32(m, item), 1024);
+        let (buf, size) = (r32(m, item + 4), r32(m, item + 8));
+        let offset = u64::from(r32(m, item + 16)) | (u64::from(r32(m, item + 20)) << 32);
+        let mode = r32(m, item + 24);
+        if mode == 2 {
+            if !(st.make_dir)(&path) {
+                return APPUTIL_ERROR_PARAMETER;
+            }
+            continue;
+        }
+        let data = if buf != 0 {
+            m.read_bytes(buf, size).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !(st.write_file)(&path, offset, &data, mode == 1) {
+            return APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS;
+        }
+    }
+    if let Some(id) = slot_id {
+        let param_ptr = r32(m, slot + 4);
+        let mut param = if param_ptr != 0 {
+            match m.read_bytes(param_ptr, SLOT_PARAM_SIZE) {
+                Some(p) => p,
+                None => return APPUTIL_ERROR_PARAMETER,
+            }
+        } else {
+            match slot_param(id) {
+                Some(p) => p,
+                None => return 0,
+            }
+        };
+        param[SLOT_MODIFIED_TIME..SLOT_MODIFIED_TIME + 16]
+            .copy_from_slice(&crate::rtc::date_time(crate::rtc::current_tick()));
+        if param_ptr != 0 {
+            let _ = m.write_bytes(param_ptr, &param);
+        }
+        if !(st.write_slot)(id, &param) {
+            return APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS;
+        }
+    }
+    0
+}
+
+/// `int sceAppUtilSaveDataDataRemove(SceAppUtilSaveDataFileSlot *slot,
+/// SceAppUtilSaveDataRemoveItem *files, unsigned count, SceAppUtilMountPoint *mountPoint)`:
+/// items (44 bytes) are dataPath, mode; mode 0 also deletes the slot.
+pub fn data_remove(c: &mut Cpu, m: &mut GuestMemory) {
+    let (slot, files, count) = (c.r[0], c.r[1], c.r[2]);
+    let slot_id = (slot != 0).then(|| r32(m, slot));
+    if slot_id.is_some_and(|id| id >= SLOT_MAX) {
+        c.r[0] = APPUTIL_ERROR_PARAMETER;
+        return;
+    }
+    let st = storage();
+    let mut first_mode = 1;
+    for i in 0..count {
+        let item = files + i * 44;
+        if i == 0 {
+            first_mode = r32(m, item + 4);
+        }
+        (st.remove)(&string(m, r32(m, item), 1024));
+    }
+    if let (Some(id), 0) = (slot_id, first_mode) {
+        (st.remove_slot)(id);
+    }
+    c.r[0] = 0;
+}
+
+/// `int sceAppUtilDrmOpen(const SceAppUtilDrmAddcontId *dirName, mountPoint)`: no additional
+/// content is installed.
+pub fn drm_open(c: &mut Cpu, _: &mut GuestMemory) {
+    c.r[0] = if c.r[0] == 0 {
+        APPUTIL_ERROR_PARAMETER
+    } else {
+        ERRNO_ENOENT
+    };
+}
+
+pub fn drm_close(c: &mut Cpu, _: &mut GuestMemory) {
+    c.r[0] = if c.r[0] == 0 {
+        APPUTIL_ERROR_PARAMETER
+    } else {
+        APPUTIL_ERROR_NOT_MOUNTED
+    };
+}
+
+/// The engine's links to SceSaveDataDialog and SceAppUtil.
+pub static ENGINE: &[(u32, GuestFn)] = &[
+    (0x8144_79f0, init),
+    (0x8144_78f0, status),
+    (0x8144_79d0, sub_status),
+    (0x8144_79c0, result),
+    (0x8144_7870, continue_),
+    (0x8144_78c0, sub_close),
+    (0x8144_78e0, finish),
+    (0x8144_7890, term),
+    (0x8144_7ae0, app_init),
+    (0x8144_7ab0, accept),
+    (0x8144_7af0, accept),
+    (0x8144_7b00, accept),
+    (0x8144_7ac0, accept),
+    (0x8144_7aa0, accept),
+    (0x8144_7b10, accept),
+    (0x8144_7a80, accept),
+    (0x8144_7a70, slot_get_param),
+    (0x8144_7a90, slot_set_param),
+    (0x8144_7a50, data_save),
+    (0x8144_7ad0, data_remove),
+    (0x8144_7a40, drm_open),
+    (0x8144_7a60, drm_close),
+];
 
 #[cfg(test)]
 mod tests {

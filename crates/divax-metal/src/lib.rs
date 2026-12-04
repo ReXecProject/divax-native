@@ -6,6 +6,7 @@
 mod layer;
 #[cfg(target_os = "macos")]
 mod renderer;
+pub mod shader_cache;
 
 #[cfg(target_os = "macos")]
 pub use layer::{WindowLayer, stay_awake};

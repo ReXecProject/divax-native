@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod display;
+pub mod game;
 pub mod paths;
 pub mod progress;
 pub mod resolution;

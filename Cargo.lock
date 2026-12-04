@@ -1133,10 +1133,10 @@ version = "0.1.0"
 name = "divax-boot"
 version = "0.1.0"
 dependencies = [
- "divax-audio",
  "divax-codegen",
  "divax-gfx",
  "divax-loader",
+ "divax-native",
  "divax-rt",
  "serde_json",
  "zune-core",
@@ -1155,9 +1155,11 @@ dependencies = [
  "divax-gfx",
  "divax-loader",
  "divax-metal",
+ "divax-native",
  "divax-rt",
  "objc2 0.6.5",
  "serde_json",
+ "sha2",
  "softbuffer",
  "toml 0.8.23",
  "winit",
@@ -1212,6 +1214,7 @@ dependencies = [
 name = "divax-metal"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "divax-gfx",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1219,16 +1222,33 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "divax-native"
+version = "0.1.0"
+dependencies = [
+ "divax-audio",
+ "divax-gfx",
+ "divax-rt",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "divax-rt"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "divax-ui"
 version = "0.1.0"
 dependencies = [
+ "divax-container",
  "divax-core",
  "slint",
  "slint-build",

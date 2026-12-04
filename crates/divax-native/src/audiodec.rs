@@ -1,11 +1,11 @@
-//! Audio decoding, silent for now (the voice synthesiser is in [`crate::ngs`]).
+//! Audio decoding, silent for now (the game's own mixer is native: `divax_native::sound`).
 //!
 //! SceAudiodec: decoders are created with the stream parameters the real codec reports (for
 //! ATRAC9 they come from the 4-byte config word, as libatrac9 reads it), and each decode call
 //! consumes one frame of input and produces one frame of silence, so the game's buffer
 //! bookkeeping runs as on the console.
 
-use crate::hle::{read_u32, write, write_u32};
+use crate::guest::abi::{read_u32, write, write_u32};
 use divax_rt::{Cpu, GuestMemory};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

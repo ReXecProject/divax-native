@@ -1,8 +1,10 @@
-//! SceRtc on the host: ticks (microseconds since 0001-01-01) and `SceDateTime`s, in UTC (the
-//! console's time zone is UTC here).
+//! The real-time clock: ticks (microseconds since 0001-01-01) and `SceDateTime`s from the host's
+//! clock, in UTC (the console's time zone is UTC here).
+//!
+//! The engine's and libfios2's links to the RTC functions are bound here (see [`ENGINE`]), and the
+//! boot layer's import table points at the same functions.
 
-use crate::hle::{read, write};
-use divax_rt::{Cpu, GuestMemory};
+use divax_rt::{Cpu, GuestMemory, exec::GuestFn};
 
 /// Ticks from 0001-01-01 to 1970-01-01.
 pub const UNIX_EPOCH_TICKS: u64 = 62_135_596_800_000_000;
@@ -69,13 +71,22 @@ pub fn current_tick() -> u64 {
     UNIX_EPOCH_TICKS + unix_micros()
 }
 
-fn put_u64(cpu: &mut Cpu, mem: &mut GuestMemory, addr: u32, value: u64) {
-    write(cpu, mem, addr, &value.to_le_bytes());
+fn put_u64(_: &mut Cpu, mem: &mut GuestMemory, addr: u32, value: u64) {
+    let _ = mem.write_bytes(addr, &value.to_le_bytes());
 }
 
-fn get_u64(cpu: &mut Cpu, mem: &GuestMemory, addr: u32) -> u64 {
-    let b = read(cpu, mem, addr, 8);
+fn get_u64(_: &mut Cpu, mem: &GuestMemory, addr: u32) -> u64 {
+    let b = read(mem, addr, 8);
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn read(mem: &GuestMemory, addr: u32, len: u32) -> Vec<u8> {
+    mem.read_bytes(addr, len)
+        .unwrap_or_else(|| vec![0; len as usize])
+}
+
+fn write(_: &mut Cpu, mem: &mut GuestMemory, addr: u32, bytes: &[u8]) {
+    let _ = mem.write_bytes(addr, bytes);
 }
 
 const SCE_RTC_ERROR_INVALID_POINTER: u32 = 0x8025_1010;
@@ -115,7 +126,7 @@ pub fn get_tick(cpu: &mut Cpu, mem: &mut GuestMemory) {
         cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
         return;
     }
-    let bytes = read(cpu, mem, date, 16);
+    let bytes = read(mem, date, 16);
     put_u64(cpu, mem, out, tick(&bytes));
     cpu.r[0] = 0;
 }
@@ -156,7 +167,7 @@ pub fn get_time64(cpu: &mut Cpu, mem: &mut GuestMemory) {
         cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
         return;
     }
-    let bytes = read(cpu, mem, date, 16);
+    let bytes = read(mem, date, 16);
     let secs = tick(&bytes).wrapping_sub(UNIX_EPOCH_TICKS) / 1_000_000;
     put_u64(cpu, mem, out, secs);
     cpu.r[0] = 0;
@@ -174,6 +185,19 @@ pub fn convert_zone(cpu: &mut Cpu, mem: &mut GuestMemory) {
     put_u64(cpu, mem, out, t);
     cpu.r[0] = 0;
 }
+
+/// The engine's links (`0x814475b0…`, `0x814487c0`) and libfios2's (`0xe0123ba8`, `GetTime64_t`).
+pub static ENGINE: &[(u32, GuestFn)] = &[
+    (0x8144_75b0, convert_zone),
+    (0x8144_75c0, convert_zone),
+    (0x8144_75d0, get_current_tick),
+    (0x8144_87c0, set_time64),
+    (0x8144_75e0, get_time64),
+    (0x8144_75f0, set_tick),
+    (0x8144_7600, get_current_tick),
+    (0x8144_7610, get_tick),
+    (0xe012_3ba8, get_time64),
+];
 
 #[cfg(test)]
 mod tests {

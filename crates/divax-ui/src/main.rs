@@ -1,424 +1,861 @@
-//! DivaX Native — Slint launcher.
+//! DivaX Native launcher.
 //!
-//! The GUI owns no decisions: it renders `divax-core` state and forwards user intent. From M8 the
-//! recompile window is driven by pipeline events; until then the stage walk is simulated so the
-//! flow can be reviewed end to end. The simulation is labelled as such in the log line, never
-//! presented as a real build.
+//! Installs the game from the user's own PKG (European release only) by running
+//! `divaxctl install` and following its progress, then starts the recompiled program and manages
+//! its saves. Settings are written to `config.toml`, which the game reads when it starts.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Duration;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use divax_core::display::DisplayInfo;
-use divax_core::paths::Paths;
-use divax_core::progress::{self, ALL_STAGES};
-use divax_core::{ResolutionMode, Settings, resolution};
-use slint::{ModelRc, SharedString, Timer, TimerMode, VecModel};
+use divax_core::game::{self, Installed, Layout};
+use divax_core::{DisplayInfo, GamepadLayout, Paths, ResolutionMode, Settings, resolution};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 slint::include_modules!();
 
-const TICK_MS: u32 = 120;
-const STAGE_MS: u32 = 420;
-const COUNTDOWN_MS: u32 = 1_000;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Idle,
-    Running,
-    Finished,
+/// State shared with the install and game threads.
+#[derive(Default)]
+struct Shared {
+    install: Option<Child>,
+    install_started: Option<Instant>,
+    cancelled: bool,
 }
 
-struct Simulation {
-    phase: Phase,
-    done: usize,
-    acc_ms: u32,
-    countdown: i32,
+struct Launcher {
+    paths: Paths,
+    layout: Layout,
+    settings: Mutex<Settings>,
+    shared: Mutex<Shared>,
 }
 
-impl Simulation {
-    fn new() -> Self {
-        Self {
-            phase: Phase::Idle,
-            done: 0,
-            acc_ms: 0,
-            countdown: 3,
+fn main() -> Result<(), slint::PlatformError> {
+    // Times are shown in the Mac's own zone.
+    if let Ok(out) = Command::new("date").arg("+%z").output() {
+        let z = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if z.len() == 5 {
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            let h: i64 = z[1..3].parse().unwrap_or(0);
+            let m: i64 = z[3..5].parse().unwrap_or(0);
+            game::set_utc_offset(sign * (h * 3600 + m * 60));
         }
     }
+    let paths = Paths::resolve();
+    let _ = paths.ensure();
+    let settings = Settings::load(&paths.config).unwrap_or_default();
+    let launcher = Arc::new(Launcher {
+        layout: Layout::new(&paths),
+        paths,
+        settings: Mutex::new(settings),
+        shared: Mutex::new(Shared::default()),
+    });
+    let ui = MainWindow::new()?;
 
-    fn start(&mut self) {
-        self.phase = Phase::Running;
-        self.done = 0;
-        self.acc_ms = 0;
-        self.countdown = 3;
+    load_settings_into(&ui, &launcher.settings.lock().unwrap());
+    refresh_display(&ui, &launcher.settings.lock().unwrap());
+    refresh_library(&ui, &launcher);
+    refresh_files(&ui, &launcher);
+    ui.set_about_text(about(&launcher).into());
+    ui.set_stages(stage_model(None, None));
+    if !ui.get_installed() {
+        ui.set_page(1);
     }
 
-    fn cancel(&mut self) {
-        *self = Self::new();
-    }
+    ui.on_nav({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move |page| {
+            let ui = weak.unwrap();
+            ui.set_page(page);
+            if page == 0 {
+                refresh_library(&ui, &launcher);
+            }
+        }
+    });
+
+    ui.on_settings_changed({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let mut settings = launcher.settings.lock().unwrap();
+            store_settings_from(&ui, &mut settings);
+            refresh_display(&ui, &settings);
+            if let Err(e) = settings.save(&launcher.paths.config) {
+                toast(&ui, format!("Could not save the settings: {e}"));
+            }
+        }
+    });
+
+    // ── Files ────────────────────────────────────────────────────────────────────────────────────
+    ui.on_pick_pkg({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            if let Some(path) = choose_file("Choose the Project DIVA X (EU) package", &["pkg"])
+            {
+                update_setting(&launcher, |s| {
+                    s.library.last_pkg = path.display().to_string()
+                });
+                refresh_files(&weak.unwrap(), &launcher);
+            }
+        }
+    });
+    ui.on_pick_license({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            if let Some(path) = choose_file("Choose the licence (work.bin)", &["bin", "rif"])
+            {
+                update_setting(&launcher, |s| {
+                    s.library.last_license = path.display().to_string();
+                });
+                refresh_files(&weak.unwrap(), &launcher);
+            }
+        }
+    });
+    ui.on_pick_keys({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            if let Some(path) = choose_file("Choose your key file (key = value lines)", &[])
+            {
+                update_setting(&launcher, |s| {
+                    s.library.keys_file = path.display().to_string()
+                });
+                refresh_files(&weak.unwrap(), &launcher);
+            }
+        }
+    });
+
+    // ── Install ──────────────────────────────────────────────────────────────────────────────────
+    ui.on_start_install({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || start_install(&weak.unwrap(), &launcher, false)
+    });
+    ui.on_rebuild({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            ui.set_page(1);
+            start_install(&ui, &launcher, true);
+        }
+    });
+    ui.on_cancel_install({
+        let launcher = launcher.clone();
+        move || {
+            let mut shared = launcher.shared.lock().unwrap();
+            shared.cancelled = true;
+            if let Some(child) = &shared.install {
+                // The installer and the cargo it started share a process group.
+                let _ = Command::new("kill")
+                    .args(["-TERM", &format!("-{}", child.id())])
+                    .status();
+            }
+        }
+    });
+    let elapsed_timer = Timer::default();
+    elapsed_timer.start(TimerMode::Repeated, Duration::from_secs(1), {
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_installing() {
+                return;
+            }
+            if let Some(started) = launcher.shared.lock().unwrap().install_started {
+                let s = started.elapsed().as_secs();
+                ui.set_install_elapsed(format!("Elapsed {}:{:02}", s / 60, s % 60).into());
+            }
+        }
+    });
+
+    // ── Play and saves ───────────────────────────────────────────────────────────────────────────
+    ui.on_play({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || play(&weak.unwrap(), &launcher)
+    });
+    ui.on_open_saves({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let dir = game::save_dir(&launcher.paths);
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = Command::new("open").arg(&dir).status() {
+                toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
+            }
+        }
+    });
+    ui.on_open_logs({
+        let launcher = launcher.clone();
+        move || {
+            let _ = Command::new("open").arg(&launcher.paths.logs).status();
+        }
+    });
+    ui.on_backup({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let keep = launcher.settings.lock().unwrap().saves.keep_recent;
+            match game::backup_saves(&launcher.paths, keep) {
+                Ok(b) => toast(&ui, format!("Backed up: {}", b.label())),
+                Err(e) => toast(&ui, format!("Could not back up: {e}")),
+            }
+            ui.set_backup_index(0);
+            refresh_library(&ui, &launcher);
+        }
+    });
+    ui.on_restore({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let backups = game::list_backups(&launcher.paths);
+            let Some(chosen) = backups.get(ui.get_backup_index().max(0) as usize) else {
+                return;
+            };
+            let keep = launcher.settings.lock().unwrap().saves.keep_recent;
+            match game::restore_saves(&launcher.paths, chosen, keep) {
+                Ok(()) => toast(
+                    &ui,
+                    format!(
+                        "Restored {}. The previous saves were backed up too.",
+                        game::format_time(chosen.taken_at)
+                    ),
+                ),
+                Err(e) => toast(&ui, format!("Could not restore: {e}")),
+            }
+            ui.set_backup_index(0);
+            refresh_library(&ui, &launcher);
+        }
+    });
+    ui.on_uninstall({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            ui.set_confirm_uninstall(false);
+            match game::uninstall(&launcher.paths, ui.get_remove_saves()) {
+                Ok(()) => toast(&ui, "The game was uninstalled.".to_string()),
+                Err(e) => toast(&ui, format!("Could not uninstall: {e}")),
+            }
+            refresh_library(&ui, &launcher);
+        }
+    });
+
+    ui.run()
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let paths = Paths::resolve();
-    if let Err(error) = paths.ensure() {
-        eprintln!(
-            "veri klasörü oluşturulamadı ({}): {error}",
-            paths.root.display()
+// ── Settings ─────────────────────────────────────────────────────────────────────────────────────
+
+fn update_setting(launcher: &Launcher, change: impl FnOnce(&mut Settings)) {
+    let mut settings = launcher.settings.lock().unwrap();
+    change(&mut settings);
+    let _ = settings.save(&launcher.paths.config);
+}
+
+fn load_settings_into(ui: &MainWindow, s: &Settings) {
+    let g = &s.graphics;
+    ui.set_auto_resolution(g.resolution == ResolutionMode::Auto);
+    ui.set_scale(g.scale.clamp(resolution::MIN_SCALE, resolution::MAX_SCALE) as i32);
+    ui.set_max_scale(
+        g.max_scale
+            .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE) as i32,
+    );
+    ui.set_fps_choice(match g.target_fps {
+        0 => 2,
+        f if f > 60 => 1,
+        _ => 0,
+    });
+    ui.set_vsync(g.vsync);
+    ui.set_fullscreen(g.fullscreen);
+    ui.set_low_end(g.low_end);
+    ui.set_layout_choice(match s.input.gamepad_layout {
+        GamepadLayout::Auto => 0,
+        GamepadLayout::PlayStation => 1,
+        GamepadLayout::Xbox => 2,
+        GamepadLayout::Switch => 3,
+    });
+    ui.set_deadzone(s.input.deadzone);
+    ui.set_mouse_touch(s.input.touch_enabled);
+}
+
+fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
+    let g = &mut s.graphics;
+    g.resolution = if ui.get_auto_resolution() {
+        ResolutionMode::Auto
+    } else {
+        ResolutionMode::Fixed
+    };
+    g.scale = ui.get_scale().clamp(1, 6) as u32;
+    g.max_scale = ui.get_max_scale().clamp(1, 6) as u32;
+    g.target_fps = match ui.get_fps_choice() {
+        2 => 0,
+        1 => 120,
+        _ => 60,
+    };
+    g.vsync = ui.get_vsync();
+    g.fullscreen = ui.get_fullscreen();
+    g.low_end = ui.get_low_end();
+    s.input.gamepad_layout = match ui.get_layout_choice() {
+        1 => GamepadLayout::PlayStation,
+        2 => GamepadLayout::Xbox,
+        3 => GamepadLayout::Switch,
+        _ => GamepadLayout::Auto,
+    };
+    s.input.deadzone = ui.get_deadzone().clamp(0.0, 0.5);
+    s.input.touch_enabled = ui.get_mouse_touch();
+}
+
+fn refresh_display(ui: &MainWindow, s: &Settings) {
+    let display = DisplayInfo::primary_or_fallback();
+    ui.set_display_description(
+        format!(
+            "Display {} × {}. The game renders at 960 × 544; DivaX draws it at a whole multiple and fits it to the window.",
+            display.width_px, display.height_px
+        )
+        .into(),
+    );
+    let text = if s.graphics.low_end {
+        "Low-end mode is on: 1× (960 × 544).".to_string()
+    } else if s.graphics.resolution == ResolutionMode::Auto {
+        let full = resolution::auto_scale(&display, s.graphics.max_scale);
+        let (w, h) = resolution::render_size(full);
+        format!(
+            "Full screen: {w} × {h} ({full}×). In a window, the smallest multiple that fills it (up to {}×).",
+            s.graphics.max_scale
+        )
+    } else {
+        format!("Always {}.", resolution::describe(s.graphics.scale))
+    };
+    ui.set_scale_description(text.into());
+}
+
+// ── Library ──────────────────────────────────────────────────────────────────────────────────────
+
+fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
+    let installed = Installed::load(&launcher.layout);
+    ui.set_installed(installed.is_some());
+    if let Some(i) = installed {
+        ui.set_game_title(
+            if i.title.is_empty() {
+                "Project DIVA X"
+            } else {
+                &i.title
+            }
+            .into(),
+        );
+        ui.set_game_details(
+            format!(
+                "{} · {} · v{} · {} native functions · installed {}",
+                i.title_id,
+                i.content_id,
+                i.version,
+                i.functions,
+                game::format_time(i.installed_at)
+            )
+            .into(),
         );
     }
-
-    let display = DisplayInfo::primary_or_fallback();
-    let loaded = match Settings::load(&paths.config) {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("{error} — varsayılan ayarlar kullanılıyor");
-            Settings::default()
-        }
-    };
-    let settings = Rc::new(RefCell::new(loaded));
-
-    let ui = MainWindow::new()?;
-    ui.set_stages(ModelRc::new(VecModel::from(stage_titles())));
-    ui.set_display_label(format!("Ekran: {}", display.describe()).into());
-    ui.set_game_title("Project DIVA X".into());
-    ui.set_game_id("PCSB01007".into());
-    ui.set_package_status("Paket seçilmedi · .pkg + work.bin".into());
-    ui.set_status("Hazır · M0 iskeleti".into());
-    ui.set_current_screen(0);
-    apply_settings(&ui, &settings.borrow(), &display);
-
-    let sim = Rc::new(RefCell::new(Simulation::new()));
-
-    wire_navigation(&ui);
-    wire_settings(&ui, Rc::clone(&settings), display, &paths);
-    wire_actions(&ui, Rc::clone(&sim));
-    let timer = wire_ticker(&ui, Rc::clone(&sim));
-
-    ui.run()?;
-    drop(timer);
-    Ok(())
-}
-
-fn stage_titles() -> Vec<SharedString> {
-    ALL_STAGES
+    ui.set_save_path(game::save_dir(&launcher.paths).display().to_string().into());
+    let backups: Vec<SharedString> = game::list_backups(&launcher.paths)
         .iter()
-        .map(|stage| SharedString::from(stage.title()))
-        .collect()
+        .map(|b| b.label().into())
+        .collect();
+    ui.set_backups(ModelRc::new(VecModel::from(backups)));
 }
 
-fn apply_settings(ui: &MainWindow, settings: &Settings, display: &DisplayInfo) {
-    let graphics = &settings.graphics;
-    ui.set_resolution_auto(graphics.resolution == ResolutionMode::Auto);
-    let scale = settings.effective_scale(display);
-    ui.set_render_scale(scale as f32);
-    ui.set_scale_label(format!("{scale}x").into());
-    ui.set_resolution_label(resolution::describe(scale).into());
-    ui.set_fps(graphics.target_fps as i32);
-    ui.set_vsync(graphics.vsync);
-    ui.set_shader_precompile(graphics.shader_precompile);
+fn about(launcher: &Launcher) -> String {
+    format!(
+        "A static recompiler and native runtime for Project DIVA X (PS Vita, European release). \
+         No game files, licences or keys come with this program; the game is installed only from \
+         files you provide.\n\nData folder: {}\nSettings: {}\nSaves: {}\nBackups: {}\nVersion {}",
+        launcher.paths.root.display(),
+        launcher.paths.config.display(),
+        game::save_dir(&launcher.paths).display(),
+        launcher.paths.backups.display(),
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
-fn wire_navigation(ui: &MainWindow) {
+fn toast(ui: &MainWindow, text: String) {
+    ui.set_toast(text.into());
     let weak = ui.as_weak();
-    ui.on_nav(move |screen| {
+    Timer::single_shot(Duration::from_secs(5), move || {
         if let Some(ui) = weak.upgrade() {
-            ui.set_current_screen(screen.clamp(0, 5));
+            ui.set_toast(SharedString::new());
         }
     });
 }
 
-fn wire_settings(
-    ui: &MainWindow,
-    settings: Rc<RefCell<Settings>>,
-    display: DisplayInfo,
-    paths: &Paths,
-) {
-    {
-        let weak = ui.as_weak();
-        let settings = Rc::clone(&settings);
-        ui.on_toggle_auto_resolution(move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut settings = settings.borrow_mut();
-            settings.graphics.resolution = match settings.graphics.resolution {
-                ResolutionMode::Auto => {
-                    // Keep what is on screen: freeze the automatic choice as the manual one.
-                    settings.graphics.scale = settings.effective_scale(&display);
-                    ResolutionMode::Fixed
-                }
-                ResolutionMode::Fixed => ResolutionMode::Auto,
-            };
-            let label = match settings.graphics.resolution {
-                ResolutionMode::Auto => "Çözünürlük: otomatik",
-                ResolutionMode::Fixed => "Çözünürlük: elle seçildi",
-            };
-            apply_settings(&ui, &settings, &display);
-            ui.set_status(label.into());
-        });
-    }
+// ── Files ────────────────────────────────────────────────────────────────────────────────────────
 
-    {
-        let weak = ui.as_weak();
-        let settings = Rc::clone(&settings);
-        ui.on_set_scale(move |value| {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut settings = settings.borrow_mut();
-            let scale = (value.round() as u32).clamp(resolution::MIN_SCALE, resolution::MAX_SCALE);
-            settings.graphics.resolution = ResolutionMode::Fixed;
-            settings.graphics.scale = scale;
-            apply_settings(&ui, &settings, &display);
-            ui.set_status(format!("Ölçek: {scale}x").into());
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let settings = Rc::clone(&settings);
-        ui.on_set_fps(move |fps| {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut settings = settings.borrow_mut();
-            settings.graphics.target_fps = if fps >= 60 { 60 } else { 30 };
-            apply_settings(&ui, &settings, &display);
-            ui.set_status(format!("Hedef: {} fps", settings.graphics.target_fps).into());
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let settings = Rc::clone(&settings);
-        ui.on_toggle_vsync(move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut settings = settings.borrow_mut();
-            settings.graphics.vsync = !settings.graphics.vsync;
-            apply_settings(&ui, &settings, &display);
-            ui.set_status(
-                format!(
-                    "Dikey eşitleme: {}",
-                    if settings.graphics.vsync {
-                        "açık"
-                    } else {
-                        "kapalı"
-                    }
-                )
-                .into(),
-            );
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let settings = Rc::clone(&settings);
-        ui.on_toggle_shader_precompile(move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut settings = settings.borrow_mut();
-            settings.graphics.shader_precompile = !settings.graphics.shader_precompile;
-            apply_settings(&ui, &settings, &display);
-            ui.set_status(
-                format!(
-                    "Gölgelendirici ön derleme: {}",
-                    if settings.graphics.shader_precompile {
-                        "açık"
-                    } else {
-                        "kapalı"
-                    }
-                )
-                .into(),
-            );
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let settings = Rc::clone(&settings);
-        let config = paths.config.clone();
-        ui.on_save_settings(move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let settings = settings.borrow();
-            match settings.save(&config) {
-                Ok(()) => {
-                    ui.set_status(format!("Ayarlar kaydedildi · {}", config.display()).into())
-                }
-                Err(error) => ui.set_status(format!("Kaydedilemedi: {error}").into()),
-            }
-        });
-    }
-}
-
-fn wire_actions(ui: &MainWindow, sim: Rc<RefCell<Simulation>>) {
-    {
-        let weak = ui.as_weak();
-        let sim = Rc::clone(&sim);
-        ui.on_start_recompile(move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            sim.borrow_mut().start();
-            ui.set_running(true);
-            ui.set_finished(false);
-            ui.set_done_count(0);
-            ui.set_active_index(0);
-            ui.set_progress(0.0);
-            ui.set_countdown(3);
-            ui.set_countdown_label(SharedString::new());
-            ui.set_log_line(
-                "M0: aşamalar simüle ediliyor, gerçek hat M1'den itibaren bağlanır.".into(),
-            );
-            ui.set_status(ALL_STAGES[0].title().into());
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let sim = Rc::clone(&sim);
-        ui.on_cancel_recompile(move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            sim.borrow_mut().cancel();
-            ui.set_running(false);
-            ui.set_finished(false);
-            ui.set_done_count(0);
-            ui.set_active_index(0);
-            ui.set_progress(0.0);
-            ui.set_countdown_label(SharedString::new());
-            ui.set_log_line("İptal edildi.".into());
-            ui.set_status("Yeniden derleme iptal edildi".into());
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        ui.on_pick_package(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_package_status(
-                    "Dosya seçici M1'de bağlanacak · .pkg + work.bin birlikte seçilecek".into(),
-                );
-                ui.set_status("Paket seçimi M1'de geliyor".into());
-            }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        ui.on_install_components(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_status("Bileşen indirici M8'de bağlanacak".into());
-            }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        ui.on_start_game(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_status("Oyun motoru M6'da bağlanacak".into());
-            }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        ui.on_backup_save(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_status("Save yedekleme M9'da bağlanacak".into());
-            }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        ui.on_restore_save(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_status("Save geri yükleme M9'da bağlanacak".into());
-            }
-        });
-    }
-}
-
-fn wire_ticker(ui: &MainWindow, sim: Rc<RefCell<Simulation>>) -> Timer {
-    let timer = Timer::default();
-    let weak = ui.as_weak();
-    timer.start(
-        TimerMode::Repeated,
-        Duration::from_millis(TICK_MS as u64),
-        move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let mut sim = sim.borrow_mut();
-            match sim.phase {
-                Phase::Idle => {}
-                Phase::Running => {
-                    sim.acc_ms += TICK_MS;
-                    while sim.acc_ms >= STAGE_MS && sim.done < ALL_STAGES.len() {
-                        sim.acc_ms -= STAGE_MS;
-                        sim.done += 1;
-                    }
-                    if sim.done >= ALL_STAGES.len() {
-                        sim.phase = Phase::Finished;
-                        sim.acc_ms = 0;
-                        sim.countdown = 3;
-                        ui.set_running(false);
-                        ui.set_finished(true);
-                        ui.set_done_count(ALL_STAGES.len() as i32);
-                        ui.set_active_index(ALL_STAGES.len() as i32);
-                        ui.set_progress(1.0);
-                        ui.set_countdown(3);
-                        ui.set_countdown_label("3 sn içinde oynaya geçiliyor".into());
-                        ui.set_log_line("Yeniden derleme tamamlandı.".into());
-                        ui.set_status("Tamamlandı".into());
-                    } else {
-                        ui.set_done_count(sim.done as i32);
-                        ui.set_active_index(sim.done as i32);
-                        ui.set_progress(progress::fraction(sim.done));
-                        ui.set_log_line(
-                            format!(
-                                "Aşama {}/{} · {}",
-                                sim.done + 1,
-                                ALL_STAGES.len(),
-                                ALL_STAGES[sim.done].title()
-                            )
-                            .into(),
-                        );
-                        ui.set_status(ALL_STAGES[sim.done].title().into());
-                    }
-                }
-                Phase::Finished => {
-                    sim.acc_ms += TICK_MS;
-                    while sim.acc_ms >= COUNTDOWN_MS && sim.countdown > 0 {
-                        sim.acc_ms -= COUNTDOWN_MS;
-                        sim.countdown -= 1;
-                    }
-                    if sim.countdown <= 0 {
-                        sim.phase = Phase::Idle;
-                        ui.set_running(false);
-                        ui.set_finished(false);
-                        ui.set_done_count(0);
-                        ui.set_active_index(0);
-                        ui.set_progress(0.0);
-                        ui.set_countdown_label(SharedString::new());
-                        ui.set_log_line(SharedString::new());
-                        ui.set_current_screen(5);
-                        ui.set_status("Oynaya hazır".into());
-                    } else {
-                        ui.set_countdown(sim.countdown);
-                        ui.set_countdown_label(
-                            format!("{} sn içinde oynaya geçiliyor", sim.countdown).into(),
-                        );
-                    }
-                }
-            }
-        },
+/// The macOS file dialog, through AppleScript: no extra dependency, and the panel is the system's.
+fn choose_file(prompt: &str, types: &[&str]) -> Option<PathBuf> {
+    let of_type = if types.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = types.iter().map(|t| format!("\"{t}\"")).collect();
+        format!(" of type {{{}}}", list.join(", "))
+    };
+    let script = format!(
+        "POSIX path of (choose file with prompt \"{}\"{of_type})",
+        prompt.replace('"', "'")
     );
-    timer
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Which `pkg_revN` a key file supplies, and whether it has SELF keys.
+fn key_file_contents(path: &Path) -> Result<(Vec<u8>, bool), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut revisions = Vec::new();
+    let mut selfs = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+        if let Some(rev) = k.strip_prefix("pkg_rev")
+            && let Ok(rev) = rev.parse()
+            && v.len() == 32
+        {
+            revisions.push(rev);
+        }
+        selfs |= k.starts_with("self.") && v.contains(':');
+    }
+    Ok((revisions, selfs))
+}
+
+fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
+    // Keys are found, not asked for: the file picked before, `keys.txt` in the data folder, or a
+    // `keys.txt` beside the package or the licence (copied into the data folder once).
+    let kept = launcher.paths.root.join("keys.txt");
+    let current = launcher.settings.lock().unwrap().library.clone();
+    if !Path::new(&current.keys_file).is_file() {
+        let beside = |file: &str| {
+            Path::new(file)
+                .parent()
+                .map(|d| d.join("keys.txt"))
+                .filter(|k| !file.is_empty() && k.is_file())
+        };
+        let found = Some(kept.clone())
+            .filter(|k| k.is_file())
+            .or_else(|| {
+                let from = beside(&current.last_pkg).or_else(|| beside(&current.last_license))?;
+                Some(if std::fs::copy(&from, &kept).is_ok() { kept.clone() } else { from })
+            });
+        update_setting(launcher, |s| {
+            s.library.keys_file = found.map(|k| k.display().to_string()).unwrap_or_default();
+        });
+    }
+    let s = launcher.settings.lock().unwrap().clone();
+    ui.set_pkg_path(s.library.last_pkg.clone().into());
+    ui.set_license_path(s.library.last_license.clone().into());
+    ui.set_keys_path(s.library.keys_file.clone().into());
+
+    // Package: identity from the plaintext header; no keys needed.
+    let mut key_revision = None;
+    let mut content_id = None;
+    let (state, message) = if s.library.last_pkg.is_empty() {
+        (0, String::new())
+    } else {
+        match divax_container::pkg::identify(Path::new(&s.library.last_pkg)) {
+            Ok(info) => {
+                key_revision = Some(info.key_type);
+                content_id = Some(info.content_id.clone());
+                match game::check_identity(
+                    &info.title_id,
+                    &info.content_id,
+                    &info.app_version,
+                    info.kind == divax_container::pkg::Kind::Patch,
+                ) {
+                    Ok(()) => (
+                        1,
+                        format!(
+                            "{} · {} · v{} · Europe · {:.2} GiB",
+                            info.title,
+                            info.content_id,
+                            info.app_version,
+                            info.total_size as f64 / (1u64 << 30) as f64
+                        ),
+                    ),
+                    Err(e) => (2, e),
+                }
+            }
+            Err(e) => (2, format!("Not a valid Vita package: {e}")),
+        }
+    };
+    ui.set_pkg_state(state);
+    ui.set_pkg_message(message.into());
+
+    let (state, message) = if s.library.last_license.is_empty() {
+        (0, String::new())
+    } else {
+        match divax_container::rif::Licence::read(Path::new(&s.library.last_license)) {
+            Ok(l) => match &content_id {
+                Some(c) if *c != l.content_id => {
+                    (2, format!("This licence is for other content: {}", l.content_id))
+                }
+                _ => (1, format!("Licence {}", l.content_id)),
+            },
+            Err(e) => (2, format!("Could not read the licence: {e}")),
+        }
+    };
+    ui.set_license_state(state);
+    ui.set_license_message(message.into());
+
+    let (state, message) = if s.library.keys_file.is_empty() {
+        (
+            2,
+            "Decryption keys not found. Put your keys.txt next to the package, or choose it."
+                .to_string(),
+        )
+    } else {
+        match key_file_contents(Path::new(&s.library.keys_file)) {
+            Ok((revisions, selfs)) => match key_revision {
+                Some(r) if !revisions.contains(&r) => (
+                    2,
+                    format!("The key file has no pkg_rev{r} key, which this package needs."),
+                ),
+                _ if !selfs => (2, "The key file has no SELF keys (self.…).".to_string()),
+                _ => (1, "Decryption keys found".to_string()),
+            },
+            Err(e) => (2, format!("Could not read the key file: {e}")),
+        }
+    };
+    ui.set_keys_state(state);
+    ui.set_keys_message(message.into());
+
+    let (state, message) = match (divaxctl(), cargo_path()) {
+        (None, _) => (
+            2,
+            "divaxctl was not found: build it with `cargo build --release -p divax-cli`.".to_string(),
+        ),
+        (_, None) => (
+            2,
+            "Rust (cargo) was not found; the game is compiled on this Mac. Get it from https://rustup.rs"
+                .to_string(),
+        ),
+        (Some(_), Some(c)) => (1, format!("Rust toolchain ready ({})", c.display())),
+    };
+    ui.set_cargo_state(state);
+    ui.set_cargo_message(message.into());
+}
+
+fn cargo_path() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/cargo"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|p| p.join("cargo")));
+    }
+    candidates.push("/opt/homebrew/bin/cargo".into());
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// The installer, next to this program or in the workspace it was built from.
+fn divaxctl() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("divaxctl"));
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    candidates.push(root.join("target/release/divaxctl"));
+    candidates.push(root.join("target/debug/divaxctl"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+// ── Install ──────────────────────────────────────────────────────────────────────────────────────
+
+fn stage_model(active: Option<usize>, failed: Option<usize>) -> ModelRc<StageRow> {
+    stage_rows(active, failed, &[])
+}
+
+fn stage_rows(
+    active: Option<usize>,
+    failed: Option<usize>,
+    details: &[String],
+) -> ModelRc<StageRow> {
+    let rows: Vec<StageRow> = game::INSTALL_STAGES
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| StageRow {
+            name: (*name).into(),
+            state: if failed == Some(i) {
+                3
+            } else if active == Some(i) {
+                1
+            } else if active.is_some_and(|a| i < a) || active == Some(usize::MAX) {
+                2
+            } else {
+                0
+            },
+            detail: details.get(i).cloned().unwrap_or_default().into(),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn log_file(paths: &Paths, kind: &str) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(&paths.logs);
+    std::fs::File::create(paths.logs.join(format!("{kind}-{}.log", game::now()))).ok()
+}
+
+fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, rebuild: bool) {
+    let Some(ctl) = divaxctl() else {
+        toast(ui, "divaxctl was not found.".into());
+        return;
+    };
+    let s = launcher.settings.lock().unwrap().clone();
+    let mut command = Command::new(ctl);
+    command.arg("install");
+    if rebuild {
+        command.arg("--rebuild");
+    } else {
+        command.args([
+            "--pkg",
+            &s.library.last_pkg,
+            "--license",
+            &s.library.last_license,
+        ]);
+    }
+    if !s.library.keys_file.is_empty() {
+        command.args(["--keys", &s.library.keys_file]);
+    }
+    // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
+    let path = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    command.env(
+        "PATH",
+        format!("{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{path}"),
+    );
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            toast(ui, format!("Could not start the installer: {e}"));
+            return;
+        }
+    };
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    {
+        let mut shared = launcher.shared.lock().unwrap();
+        shared.install = Some(child);
+        shared.install_started = Some(Instant::now());
+        shared.cancelled = false;
+    }
+    ui.set_installing(true);
+    ui.set_install_error(SharedString::new());
+    ui.set_install_progress(if rebuild {
+        game::overall_progress(5, 0.0)
+    } else {
+        0.0
+    });
+    ui.set_install_message("Starting…".into());
+    ui.set_stages(stage_model(Some(if rebuild { 5 } else { 0 }), None));
+
+    let log = Arc::new(Mutex::new(log_file(&launcher.paths, "install")));
+    // stderr: log lines, the last kept for an error report.
+    let tail = Arc::new(Mutex::new(Vec::<String>::new()));
+    let err_thread = {
+        let log = log.clone();
+        let tail = tail.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(f) = log.lock().unwrap().as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+                let mut t = tail.lock().unwrap();
+                t.push(line);
+                if t.len() > 12 {
+                    t.remove(0);
+                }
+            }
+        })
+    };
+    let weak = ui.as_weak();
+    let launcher = launcher.clone();
+    std::thread::spawn(move || {
+        let mut stage = if rebuild { 5 } else { 0 };
+        let mut details = vec![String::new(); game::INSTALL_STAGES.len()];
+        let mut error = None;
+        let mut done = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(f) = log.lock().unwrap().as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            if let Some(rest) = line.strip_prefix("@stage ") {
+                stage = rest
+                    .split(' ')
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(stage);
+                let rows = details.clone();
+                post(&weak, move |ui| {
+                    ui.set_stages(stage_rows(Some(stage), None, &rows));
+                    ui.set_install_progress(game::overall_progress(stage, 0.0));
+                });
+            } else if let Some(rest) = line.strip_prefix("@progress ") {
+                let mut parts = rest.splitn(3, ' ');
+                let i: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(stage);
+                let fraction: f32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let text = parts.next().unwrap_or("").to_string();
+                if let Some(d) = details.get_mut(i) {
+                    d.clone_from(&text);
+                }
+                let rows = details.clone();
+                post(&weak, move |ui| {
+                    ui.set_install_progress(game::overall_progress(i, fraction));
+                    ui.set_install_message(
+                        format!("{} — {text}", game::INSTALL_STAGES[i.min(game::INSTALL_STAGES.len() - 1)].0).into(),
+                    );
+                    ui.set_stages(stage_rows(Some(i), None, &rows));
+                });
+            } else if line == "@done" {
+                done = true;
+            } else if let Some(e) = line.strip_prefix("@error ") {
+                error = Some(e.to_string());
+            }
+        }
+        let _ = err_thread.join();
+        let (status, cancelled) = {
+            let mut shared = launcher.shared.lock().unwrap();
+            let status = shared.install.take().and_then(|mut c| c.wait().ok());
+            (status, shared.cancelled)
+        };
+        let ok = done && status.is_some_and(|s| s.success());
+        let error = if ok {
+            None
+        } else if cancelled {
+            Some("The installation was cancelled.".to_string())
+        } else {
+            Some(error.unwrap_or_else(|| {
+                let t = tail.lock().unwrap();
+                format!("The installation stopped.\n{}", t.join("\n"))
+            }))
+        };
+        let launcher2 = launcher.clone();
+        post(&weak, move |ui| {
+            ui.set_installing(false);
+            match &error {
+                None => {
+                    ui.set_install_progress(1.0);
+                    ui.set_stages(stage_rows(Some(usize::MAX), None, &details));
+                    ui.set_install_message("Installation complete.".into());
+                    refresh_library(ui, &launcher2);
+                    toast(
+                        ui,
+                        "Installation complete. Press Play to start.".into(),
+                    );
+                    ui.set_page(0);
+                }
+                Some(e) => {
+                    ui.set_stages(stage_rows(Some(stage), Some(stage), &details));
+                    ui.set_install_error(e.clone().into());
+                }
+            }
+        });
+    });
+}
+
+/// Run `f` on the UI thread.
+fn post(weak: &Weak<MainWindow>, f: impl FnOnce(&MainWindow) + Send + 'static) {
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            f(&ui);
+        }
+    });
+}
+
+// ── Play ─────────────────────────────────────────────────────────────────────────────────────────
+
+fn play(ui: &MainWindow, launcher: &Arc<Launcher>) {
+    let layout = &launcher.layout;
+    if Installed::load(layout).is_none() {
+        toast(ui, "The game is not installed.".into());
+        refresh_library(ui, launcher);
+        return;
+    }
+    let mut command = Command::new(layout.program());
+    command
+        .arg("run")
+        .arg("--file")
+        .arg(layout.eboot())
+        .arg("--app")
+        .arg(&layout.app0)
+        .arg("--modules")
+        .arg(layout.modules())
+        .arg("--window")
+        .current_dir(&layout.root);
+    let log = log_file(&launcher.paths, "game");
+    if let Some(f) = log {
+        if let Ok(copy) = f.try_clone() {
+            command.stdout(copy);
+        }
+        command.stderr(f);
+    }
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            toast(ui, format!("Could not start the game: {e}"));
+            return;
+        }
+    };
+    ui.set_running(true);
+    ui.set_play_status("The game is running. Setting changes apply at the next start.".into());
+    let weak = ui.as_weak();
+    let launcher = launcher.clone();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let status = child.wait();
+        let settings = launcher.settings.lock().unwrap().clone();
+        let backup = settings
+            .saves
+            .auto_backup
+            .then(|| game::backup_saves(&launcher.paths, settings.saves.keep_recent).ok())
+            .flatten();
+        let minutes = started.elapsed().as_secs() / 60;
+        let launcher2 = launcher.clone();
+        post(&weak, move |ui| {
+            ui.set_running(false);
+            let mut text = match status {
+                Ok(s) if s.success() => format!("Last session: {minutes} min."),
+                Ok(s) => format!("The game closed unexpectedly ({s}); see the logs."),
+                Err(e) => format!("Could not follow the game: {e}"),
+            };
+            if backup.is_some() {
+                text.push_str(" Saves were backed up.");
+            }
+            ui.set_play_status(text.into());
+            refresh_library(ui, &launcher2);
+        });
+    });
 }
