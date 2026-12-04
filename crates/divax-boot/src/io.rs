@@ -421,7 +421,7 @@ pub(crate) fn stat_path(mem: &mut GuestMemory, path: u32, out: u32) -> u32 {
     if trace() {
         eprintln!(
             "[io] stat {path} = {}",
-            if result.is_ok() { "var" } else { "yok" }
+            if result.is_ok() { "found" } else { "missing" }
         );
     }
     put_stat(mem, out, result)

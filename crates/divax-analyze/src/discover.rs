@@ -38,10 +38,10 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::Export => "export",
-            Source::Call => "çağrı",
-            Source::Pointer => "işaretçi",
-            Source::Prologue => "prolog",
-            Source::Leaf => "yaprak",
+            Source::Call => "call",
+            Source::Pointer => "pointer",
+            Source::Prologue => "prologue",
+            Source::Leaf => "leaf",
         }
     }
 }
@@ -962,7 +962,7 @@ mod tests {
 
     fn setup() -> (Elf32, ModuleInfo, NidMap) {
         let elf = Elf32::parse(synthetic()).expect("ELF");
-        let module = ModuleInfo::read(&elf).expect("modül bilgisi");
+        let module = ModuleInfo::read(&elf).expect("module info");
         let nids = NidMap::parse("SceKernelThreadMgr\t6E1E4D72\tsceKernelCreateThread\n");
         (elf, module, nids)
     }
@@ -987,7 +987,10 @@ mod tests {
         let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["module_start", "FUN_81000120"]);
         assert!(analysis.functions.iter().all(|function| function.thumb));
-        assert_eq!(analysis.calls, 2, "iki bl: biri fonksiyona, biri stub'a");
+        assert_eq!(
+            analysis.calls, 2,
+            "two bl: one to a function, one to a stub"
+        );
         assert_eq!(analysis.calls_to_functions, 1);
         assert_eq!(analysis.calls_to_imports, 1);
         assert!(analysis.unresolved.is_empty());
@@ -1010,7 +1013,7 @@ mod tests {
         bytes[TEXT_OFFSET + 0x106..TEXT_OFFSET + 0x108].copy_from_slice(&0xF000u16.to_le_bytes());
         bytes[TEXT_OFFSET + 0x108..TEXT_OFFSET + 0x10A].copy_from_slice(&0xF872u16.to_le_bytes());
         let elf = Elf32::parse(bytes).expect("ELF");
-        let module = ModuleInfo::read(&elf).expect("modül bilgisi");
+        let module = ModuleInfo::read(&elf).expect("module info");
         let analysis = analyze(&elf, &module, &NidMap::parse(""));
         let targets: Vec<u32> = analysis
             .unresolved
@@ -1041,7 +1044,7 @@ mod tests {
                 .copy_from_slice(&halfword.to_le_bytes());
         }
         let elf = Elf32::parse(bytes).expect("ELF");
-        let module = ModuleInfo::read(&elf).expect("modül bilgisi");
+        let module = ModuleInfo::read(&elf).expect("module info");
         let analysis = analyze(&elf, &module, &NidMap::parse(""));
         let function = analysis
             .functions
@@ -1055,7 +1058,7 @@ mod tests {
                 (TEXT_BASE | 0x12C, TEXT_BASE | 0x12D),
                 (TEXT_BASE | 0x130, TEXT_BASE | 0x131),
             ],
-            "anahtar tablosunun iki dalı da gövdede olmalı"
+            "both arms of the switch table must be in the body"
         );
     }
 }

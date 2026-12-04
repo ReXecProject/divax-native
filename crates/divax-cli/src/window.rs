@@ -489,7 +489,7 @@ fn dump(dir: &Path, frame: u64, (width, height, rgb): (u32, u32, &[u8])) {
     let written = divax_gfx::png::encode(width, height, rgb)
         .and_then(|b| std::fs::create_dir_all(dir).and_then(|()| std::fs::write(file, b)));
     if let Err(e) = written {
-        eprintln!("[pencere] {e}");
+        eprintln!("[window] {e}");
     }
 }
 
@@ -609,7 +609,7 @@ fn render_gpu(
             && let Some((base, size)) = divax_boot::capture::guest_region()
             && let Err(e) = renderer.set_guest(base, size, divax_boot::capture::texture_version)
         {
-            eprintln!("[pencere] {e}");
+            eprintln!("[window] {e}");
         }
         for size in target.try_iter() {
             if let Target::Size(width, height) = size {

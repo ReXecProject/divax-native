@@ -1449,7 +1449,7 @@ impl<'a, 'm> Emitter<'a, 'm> {
                     };
                     return format!("{flush}let t = {}; call(c, m, t); return;", r(*rm));
                 }
-                self.trap("pc'ye yazma", at, 0)
+                self.trap("write to pc", at, 0)
             }
             Insn::DataProcImm {
                 op,
@@ -1712,7 +1712,7 @@ impl<'a, 'm> Emitter<'a, 'm> {
                 let kind = format!("{kind:?}");
                 self.trap(&kind, at, *word)
             }
-            Insn::Table { .. } => self.trap("tablo", at, 0),
+            Insn::Table { .. } => self.trap("table", at, 0),
             Insn::B { .. } | Insn::BCond { .. } | Insn::CompareZeroBranch { .. } => {
                 unreachable!("a branch ends its block")
             }

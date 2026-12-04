@@ -121,7 +121,7 @@ impl Loaded {
 /// relocations for that placement, and read its tables.
 fn place(elf: &Elf32, shift: u32, mem: &mut GuestMemory, names: &NidMap) -> Result<Loaded, String> {
     use divax_loader::reloc;
-    let info = ModuleInfo::read(elf).map_err(|e| format!("modül bilgisi: {e}"))?;
+    let info = ModuleInfo::read(elf).map_err(|e| format!("module info: {e}"))?;
     let mut image = reloc::Image::from_elf_shifted(elf, shift);
     let mut placements = reloc::preferred_placements(elf);
     for p in &mut placements {
@@ -130,12 +130,12 @@ fn place(elf: &Elf32, shift: u32, mem: &mut GuestMemory, names: &NidMap) -> Resu
     if shift != 0 {
         for stream in reloc::streams(elf) {
             reloc::apply(stream, &placements, &mut image)
-                .map_err(|e| format!("{}: yeniden konumlama: {e}", info.name))?;
+                .map_err(|e| format!("{}: relocation: {e}", info.name))?;
         }
     }
     for (base, bytes) in &image.segments {
         mem.write_bytes(*base, bytes)
-            .ok_or_else(|| format!("segment 0x{base:08x} belleğe sığmıyor"))?;
+            .ok_or_else(|| format!("segment 0x{base:08x} does not fit in memory"))?;
     }
     let imports: Vec<(u32, String, u32, String)> = info
         .import_stubs()
@@ -214,7 +214,7 @@ fn place(elf: &Elf32, shift: u32, mem: &mut GuestMemory, names: &NidMap) -> Resu
             })
             .collect(),
     });
-    let (text_lo, text_hi) = elf.text().ok_or("metin segmenti yok")?;
+    let (text_lo, text_hi) = elf.text().ok_or("no text segment")?;
     let code_end = imports
         .iter()
         .map(|(stub, ..)| *stub)
@@ -247,7 +247,7 @@ pub fn module_layout(dir: &Path) -> Result<Vec<Bundled>, String> {
     for name in LLE_MODULES {
         let path = dir.join(format!("{name}.elf"));
         if !path.exists() {
-            eprintln!("[boot] {name}: {} yok", path.display());
+            eprintln!("[boot] {name}: {} missing", path.display());
             continue;
         }
         let elf = Elf32::open(&path).map_err(|e| format!("{name}: {e}"))?;
@@ -282,7 +282,7 @@ pub fn boot_with(
     let started = std::time::Instant::now();
     devices::start_clock();
     let elf = Elf32::open(elf).map_err(|e| format!("ELF: {e}"))?;
-    let mut mem = GuestMemory::new(GUEST_SPACE).map_err(|e| format!("bellek: {e}"))?;
+    let mut mem = GuestMemory::new(GUEST_SPACE).map_err(|e| format!("memory: {e}"))?;
     let names = NidMap::bundled();
     let game = place(&elf, 0, &mut mem, &names)?;
     let module = game.info.clone();
@@ -294,7 +294,7 @@ pub fn boot_with(
             let placed = place(&m.elf, m.shift, &mut mem, &names)?;
             modules::register_file(m.name, &placed.info.name);
             modules.push(placed);
-            eprintln!("[boot] {} 0x{:08x} adresine yüklendi", m.name, m.base);
+            eprintln!("[boot] {} loaded at 0x{:08x}", m.name, m.base);
         }
     }
     if let Some(app0) = &config.app0 {
@@ -325,7 +325,7 @@ pub fn boot_with(
         program = program.fallback(interp::interpret);
     } else {
         eprintln!(
-            "[boot] {} derlenmiş fonksiyon, yorumlayıcı yok",
+            "[boot] {} compiled functions, no interpreter",
             functions.len()
         );
     }
@@ -420,7 +420,7 @@ pub fn boot_with(
                 }
                 _ => {
                     eprintln!(
-                        "[boot] {}: değişken {library} 0x{nid:08x} bulunamadı",
+                        "[boot] {}: variable {library} 0x{nid:08x} not found",
                         m.info.name
                     );
                     let stub = runtime::driver_alloc(4);
@@ -429,14 +429,14 @@ pub fn boot_with(
                 }
             };
             divax_loader::reloc::apply_variable(refs, &m.placements, symbol, &mut Patch(&mut mem))
-                .map_err(|e| format!("{}: değişken 0x{nid:08x}: {e}", m.info.name))?;
+                .map_err(|e| format!("{}: variable 0x{nid:08x}: {e}", m.info.name))?;
         }
     }
 
     let entry = game
         .entry(divax_loader::module::NID_MODULE_START)
         .map(|e| e & !1)
-        .ok_or("module_start yok")?;
+        .ok_or("no module_start")?;
 
     {
         let (start, filesz, memsz) = module.tls;
@@ -497,7 +497,7 @@ pub fn boot_with(
                 .map(|s| started + std::time::Duration::from_secs_f64(s));
             let left = kernel::wait_other_threads(deadline);
             eprintln!(
-                "[boot] module_start 0x{value:08x} döndü; {} kare gösterildi, {left} thread hâlâ çalışıyor",
+                "[boot] module_start returned 0x{value:08x}; {} frames shown, {left} threads still running",
                 devices::frames_shown()
             );
             Outcome::Returned(value)
@@ -535,7 +535,7 @@ fn peek(mem: &GuestMemory) {
 /// thread with a large host stack, since guest calls are host calls.
 pub fn main(functions: &'static [(u32, GuestFn)]) -> i32 {
     let Some(path) = std::env::args().nth(1) else {
-        eprintln!("kullanım: <program> <eboot.elf>");
+        eprintln!("usage: <program> <eboot.elf>");
         return 2;
     };
     // Generated code unwinds to stop a guest thread; the stop is reported below, not as a panic.
@@ -551,11 +551,11 @@ pub fn main(functions: &'static [(u32, GuestFn)]) -> i32 {
         .expect("thread");
     match worker.join() {
         Ok(Ok(Outcome::Returned(value))) => {
-            println!("module_start döndü: 0x{value:08x}");
+            println!("module_start returned 0x{value:08x}");
             0
         }
         Ok(Ok(Outcome::Stopped(stop))) => {
-            println!("durdu: {stop}");
+            println!("stopped: {stop}");
             1
         }
         Ok(Err(error)) => {

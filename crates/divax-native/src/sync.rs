@@ -161,7 +161,7 @@ fn wait<'a, T>(
             && started.elapsed() >= STUCK
         {
             reported = true;
-            eprintln!("[native] {} 3 sn'dir bekliyor: {}", name(me()), what(&g));
+            eprintln!("[native] {} has waited 3 s: {}", name(me()), what(&g));
         }
     }
 }
@@ -193,7 +193,7 @@ fn lock(work: u32, count: u32, timeout: u32, mem: &GuestMemory) -> u32 {
     let describe = |s: &MutexState| {
         let queue: Vec<String> = s.queue.iter().map(|&t| name(t)).collect();
         format!(
-            "LwMutex 0x{work:08x}, sahibi {} (sayı {}), kuyruk {queue:?}",
+            "LwMutex 0x{work:08x}, owner {} (count {}), queue {queue:?}",
             name(s.owner),
             s.count
         )
@@ -374,7 +374,7 @@ fn wait_cond(work: u32, timeout: u32, mem: &GuestMemory) -> u32 {
     cs.waiters += 1;
     let describe = |s: &CondState| {
         format!(
-            "LwCond 0x{work:08x} (mutex 0x{:08x}), {} bekleyen, {} izin",
+            "LwCond 0x{work:08x} (mutex 0x{:08x}), {} waiting, {} signals",
             c.mutex, s.waiters, s.permits
         )
     };
@@ -398,7 +398,7 @@ fn wait_cond(work: u32, timeout: u32, mem: &GuestMemory) -> u32 {
         s.queue.push_back(me);
         let describe = |s: &MutexState| {
             format!(
-                "LwMutex 0x{:08x} (cond sonrası), sahibi {}",
+                "LwMutex 0x{:08x} (after cond), owner {}",
                 c.mutex,
                 name(s.owner)
             )
@@ -516,7 +516,7 @@ pub fn wait_sema(cpu: &mut Cpu, mem: &mut GuestMemory) {
         cpu.r[0] = ERROR_ILLEGAL_COUNT;
         return;
     }
-    let describe = |s: &SemaState| format!("Sema 0x{uid:08x}, sayı {}/{need}", s.count);
+    let describe = |s: &SemaState| format!("Sema 0x{uid:08x}, count {}/{need}", s.count);
     let (mut s, got) = wait(&sema.changed, s, deadline(mem, timeout), &describe, |s| {
         s.count >= need || s.deleted
     });
@@ -561,7 +561,7 @@ fn engine_error(what: &'static str, code: u32) {
     let mut seen = guard(&SEEN);
     if !seen.contains(&(what, code)) {
         seen.push((what, code));
-        eprintln!("[native] {what}: 0x{code:08x} (bir kez yazılır)");
+        eprintln!("[native] {what}: 0x{code:08x} (logged once)");
     }
 }
 

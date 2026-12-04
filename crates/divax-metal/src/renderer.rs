@@ -227,7 +227,7 @@ fn gpu_time(index: u64, seconds: f64) {
         let take =
             |k: usize| ENCODERS[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 120.0;
         eprintln!(
-            "[gpu] kare {index}: ortalama {:.2} ms, en çok {:.2} ms · kare başına {:.1} geçiş, {:.1} kopya, {:.1} temizleme",
+            "[gpu] frame {index}: mean {:.2} ms, max {:.2} ms · per frame {:.1} passes, {:.1} copies, {:.1} clears",
             s.0 * 1000.0 / 120.0,
             s.1 * 1000.0,
             take(0),
@@ -379,7 +379,7 @@ impl Arena {
         }
         let buffer = device
             .newBufferWithLength_options(size.max(CHUNK), MTLResourceOptions::StorageModeShared)
-            .ok_or("GPU belleği ayrılamadı")?;
+            .ok_or("cannot allocate GPU memory")?;
         self.chunks.push((buffer, 0));
         self.current = self.chunks.len() - 1;
         self.alloc(device, data)
@@ -442,15 +442,15 @@ fn black(
     color.setStoreAction(MTLStoreAction::Store);
     commands
         .renderCommandEncoderWithDescriptor(&pass)
-        .ok_or("temizleme kodlayıcısı yok")?
+        .ok_or("no clear encoder")?
         .endEncoding();
     Ok(())
 }
 
 impl Renderer {
     pub fn new() -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("Metal aygıtı yok")?;
-        let queue = device.newCommandQueue().ok_or("Metal kuyruğu yok")?;
+        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        let queue = device.newCommandQueue().ok_or("no Metal queue")?;
         Ok(Self {
             shader_cache: None,
             guest: None,
@@ -490,7 +490,7 @@ impl Renderer {
         version: fn(u32, u32, u64) -> u64,
     ) -> Result<(), String> {
         let size = size.min(self.device.maxBufferLength());
-        let pointer = NonNull::new(base.cast::<c_void>()).ok_or("bellek yok")?;
+        let pointer = NonNull::new(base.cast::<c_void>()).ok_or("no memory")?;
         // SAFETY: the block is page aligned, at least `size` long, and outlives the renderer
         // (it lives for the whole run); no deallocator, the guest owns it.
         let buffer = unsafe {
@@ -501,7 +501,7 @@ impl Renderer {
                     MTLResourceOptions::StorageModeShared,
                     None,
                 )
-                .ok_or("oyun belleği GPU'ya bağlanamadı")?
+                .ok_or("cannot map the game's memory for the GPU")?
         };
         self.guest = Some(Rc::new(GuestView {
             base,
@@ -607,17 +607,17 @@ impl Renderer {
         let library = self
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
-            .map_err(|e| format!("gölgelendirici: {}", e.localizedDescription()))?;
+            .map_err(|e| format!("shader: {}", e.localizedDescription()))?;
         library
             .newFunctionWithName(&NSString::from_str(name))
-            .ok_or_else(|| format!("{name} yok"))
+            .ok_or_else(|| format!("{name} missing"))
     }
 
     fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Rc<Parsed>, String> {
         if let Some(p) = self.programs.get(&hash) {
             return p.clone();
         }
-        let bytes = store.program(hash).ok_or("program yok")?;
+        let bytes = store.program(hash).ok_or("program missing")?;
         let parse = || -> Result<Rc<Parsed>, String> {
             let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
             let primary = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
@@ -665,7 +665,7 @@ impl Renderer {
         d.setStorageMode(storage);
         self.device
             .newTextureWithDescriptor(&d)
-            .ok_or_else(|| "GPU dokusu ayrılamadı".to_string())
+            .ok_or_else(|| "cannot allocate a GPU texture".to_string())
     }
 
     fn sampler(&mut self, t: &Texture) -> Result<Object<dyn MTLSamplerState>, String> {
@@ -691,7 +691,7 @@ impl Renderer {
         let s = self
             .device
             .newSamplerStateWithDescriptor(&d)
-            .ok_or("örnekleyici yok")?;
+            .ok_or("no sampler")?;
         self.samplers.insert(key, s.clone());
         Ok(s)
     }
@@ -704,7 +704,7 @@ impl Renderer {
             None => {
                 data.find(t.data, size)
                     .filter(|(_, at)| *at == 0)
-                    .ok_or("doku verisi yok")?
+                    .ok_or("no texture data")?
                     .0
             }
         };
@@ -713,7 +713,7 @@ impl Renderer {
             found.used = now;
             return Ok(found.texture.clone());
         }
-        let bytes = data.bytes(t.data, size).ok_or("doku verisi yok")?;
+        let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
         let slice = &bytes[..];
         let base = t.format >> 24;
         let swiz = (t.format >> 12) & 7;
@@ -759,11 +759,11 @@ impl Renderer {
             d.setUsage(MTLTextureUsage::ShaderRead);
             d.setStorageMode(MTLStorageMode::Shared);
             if t.width != t.height {
-                return Err("küp yüzü kare değil".into());
+                return Err("cube face is not square".into());
             }
             self.device
                 .newTextureWithDescriptor(&d)
-                .ok_or("GPU dokusu ayrılamadı")?
+                .ok_or("cannot allocate a GPU texture")?
         } else {
             self.texture(
                 format,
@@ -783,7 +783,7 @@ impl Renderer {
                     0,
                     slice_idx,
                     NonNull::new(pixels.as_ptr().cast_mut())
-                        .ok_or("boş doku")?
+                        .ok_or("empty texture")?
                         .cast(),
                     row,
                     face,
@@ -883,13 +883,11 @@ impl Renderer {
             && self.frame.is_multiple_of(600)
         {
             eprintln!(
-                "[kopya] kare {}: doku 0x{:08x} {}x{} biçim 0x{:08x} ← hedef 0x{:08x} {}x{} (çizilen 0x{target:08x})",
+                "[copy] frame {}: texture 0x{:08x} {}x{} format 0x{:08x} ← target 0x{:08x} {}x{} (drawn 0x{target:08x})",
                 self.frame, t.data, t.width, t.height, t.format, s_data, desc.width, desc.height
             );
         }
-        let blit = commands
-            .blitCommandEncoder()
-            .ok_or("kopya kodlayıcısı yok")?;
+        let blit = commands.blitCommandEncoder().ok_or("no copy encoder")?;
         // SAFETY: the region lies inside both textures.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -938,7 +936,7 @@ impl Renderer {
                 f
             }
         }
-        .map_err(|e| format!("köşe {:016x}: {e}", vp.hash))?;
+        .map_err(|e| format!("vertex {:016x}: {e}", vp.hash))?;
         let fragment_key = (v.fragment, v.natural);
         let fragment = match self.fragment.get(&fragment_key) {
             Some(f) => f.clone(),
@@ -952,7 +950,7 @@ impl Renderer {
                 f
             }
         }
-        .map_err(|e| format!("parça {:016x}: {e}", v.fragment))?;
+        .map_err(|e| format!("fragment {:016x}: {e}", v.fragment))?;
         let key = PipelineKey {
             vertex: vertex_key,
             fragment: fragment_key,
@@ -1030,7 +1028,7 @@ impl Renderer {
             d.setFragmentFunction(Some(&fragment.function));
             // SAFETY: attachment 0 always exists.
             let c = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-            c.setPixelFormat(surface_format(key.format).ok_or("yüzey biçimi")?);
+            c.setPixelFormat(surface_format(key.format).ok_or("surface format")?);
             if key.depth {
                 d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
             }
@@ -1047,7 +1045,7 @@ impl Renderer {
                     }
                 }
                 c.setWriteMask(mask);
-                let none = || "karıştırma çarpanı".to_string();
+                let none = || "blend factor".to_string();
                 let (op, s, dst) =
                     blend_func(b.color_func, b.color_src, b.color_dst).ok_or_else(none)?;
                 c.setRgbBlendOperation(op);
@@ -1062,7 +1060,7 @@ impl Renderer {
             }
             self.device
                 .newRenderPipelineStateWithDescriptor_error(&d)
-                .map_err(|e| format!("işlem hattı: {}", e.localizedDescription()))
+                .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
         };
         let p = build();
         self.pipelines.insert(key, p.clone());
@@ -1076,7 +1074,7 @@ impl Renderer {
         size: u32,
         what: &str,
     ) -> Result<(Object<dyn MTLBuffer>, usize), String> {
-        let missing = || format!("{what} verisi yok");
+        let missing = || format!("no {what} data");
         if let Some(g) = data.direct() {
             return if address as usize + size as usize <= g.size {
                 Ok((g.buffer.clone(), address as usize))
@@ -1108,7 +1106,7 @@ impl Renderer {
                 let buf = self
                     .device
                     .newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)
-                    .ok_or("GPU belleği ayrılamadı")?;
+                    .ok_or("cannot allocate GPU memory")?;
                 // SAFETY: shared buffer of `len` bytes just allocated; copy `bytes` into it.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -1175,7 +1173,7 @@ impl Renderer {
             };
             return Ok((b, at, ty, draw.index_count as usize / 3 * 3));
         }
-        let bytes = data.bytes(draw.indices, size).ok_or("indeks verisi yok")?;
+        let bytes = data.bytes(draw.indices, size).ok_or("no index data")?;
         if draw.primitive >> 26 == 0 {
             // A list at an address the GPU cannot take indices from: copied.
             let count = draw.index_count as usize / 3 * 3;
@@ -1203,7 +1201,7 @@ impl Renderer {
                 3 if i % 2 == 0 => [index[i - 2], index[i - 1], index[i]],
                 3 => [index[i - 1], index[i - 2], index[i]],
                 4 => [index[0], index[i - 1], index[i]],
-                other => return Err(format!("ilkel türü {other}")),
+                other => return Err(format!("primitive type {other}")),
             };
             list.extend(tri.iter().flat_map(|v| v.to_le_bytes()));
         }
@@ -1221,11 +1219,11 @@ impl Renderer {
         outcome: &mut Outcome,
     ) -> Result<Option<Ready>, String> {
         let (draw, desc) = (data.draw, scene.color);
-        let vp = draw.vertex.as_ref().ok_or("köşe programı yok")?;
-        let fp = draw.fragment.as_ref().ok_or("parça programı yok")?;
+        let vp = draw.vertex.as_ref().ok_or("no vertex program")?;
+        let fp = draw.fragment.as_ref().ok_or("no fragment program")?;
         let view = draw.state.viewport;
         if !view.enabled {
-            return Err("görünüm alanı yok".into());
+            return Err("no viewport".into());
         }
         // The drawable rectangle: the surface, and the clip region when everything outside goes.
         let (mut left, mut top, mut right, mut bottom) = (0, 0, desc.width, desc.height);
@@ -1237,7 +1235,7 @@ impl Renderer {
                 bottom = bottom.min(y1.saturating_add(1));
             }
             (0, _) => {}
-            (mode, _) => return Err(format!("bölge kırpma kipi 0x{mode:x}")),
+            (mode, _) => return Err(format!("region clip mode 0x{mode:x}")),
         }
         if left >= right || top >= bottom || draw.index_count < 3 {
             return Ok(None);
@@ -1245,7 +1243,7 @@ impl Renderer {
         let vs = self.parsed(vp.hash, data.store)?;
         let fs = self.parsed(fp.hash, data.store)?;
         if fs.program.kind != Kind::Fragment {
-            return Err("parça programı değil".into());
+            return Err("not a fragment program".into());
         }
         // The textures the fragment program names (precomputed in `Parsed`).
         let mut textures = Vec::with_capacity(fs.sampler_units.len());
@@ -1256,15 +1254,15 @@ impl Renderer {
                 .iter()
                 .find(|(u, _)| *u == unit)
                 .map(|(_, t)| *t)
-                .ok_or(format!("doku birimi {unit} boş"))?;
+                .ok_or(format!("texture unit {unit} is empty"))?;
             let bound = self
                 .bound(&t, desc.data, data, commands, copied)
-                .map_err(|e| format!("doku {unit}: {e}"))?;
+                .map_err(|e| format!("texture {unit}: {e}"))?;
             if t.format >> 24 == texture::F16X4 {
                 natural |= 1 << unit;
             }
             if (fs.cubes >> unit & 1 != 0) != t.is_cube() {
-                return Err(format!("doku {unit}: küp beklentisi uyuşmuyor"));
+                return Err(format!("texture {unit}: cube expectation does not match"));
             }
             textures.push((unit, bound, self.sampler(&t)?));
         }
@@ -1290,7 +1288,7 @@ impl Renderer {
                     let sa = secondary_attributes(&parsed.program, &parsed.secondary, &[])?;
                     return Ok((sa, (b, at, 0)));
                 }
-                let uniforms = data.bytes(address, size).ok_or("uniform verisi yok")?;
+                let uniforms = data.bytes(address, size).ok_or("no uniform data")?;
                 let sa = secondary_attributes(&parsed.program, &parsed.secondary, &uniforms)?;
                 let (b, at) = self.blob(data, address, size, "uniform")?;
                 Ok((sa, (b, at, size / 4)))
@@ -1315,8 +1313,8 @@ impl Renderer {
                 .iter()
                 .find(|(i, _)| *i == stream)
                 .map(|(_, address)| *address)
-                .ok_or("akış bağlı değil")?;
-            let (b, at) = self.blob(data, address, 1, "köşe")?;
+                .ok_or("stream not bound")?;
+            let (b, at) = self.blob(data, address, 1, "vertex")?;
             streams.push((stream, b, at));
             Ok(())
         };
@@ -1339,7 +1337,7 @@ impl Renderer {
                     let s = self
                         .device
                         .newDepthStencilStateWithDescriptor(&d)
-                        .ok_or("derinlik durumu")?;
+                        .ok_or("depth state")?;
                     self.depth_states.insert(key, s.clone());
                     s
                 }
@@ -1389,7 +1387,7 @@ impl Renderer {
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<Tex, String> {
         let format =
-            surface_format(desc.format).ok_or(format!("yüzey biçimi 0x{:08x}", desc.format))?;
+            surface_format(desc.format).ok_or(format!("surface format 0x{:08x}", desc.format))?;
         if let Some(s) = self.surfaces.get_mut(&desc.data)
             && (s.desc.width, s.desc.height, s.desc.format)
                 == (desc.width, desc.height, desc.format)
@@ -1426,7 +1424,7 @@ impl Renderer {
             self.frame += 1;
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
-                note(&mut outcome, "komut tamponu yok".into());
+                note(&mut outcome, "no command buffer".into());
                 if let Some(f) = self.completed {
                     f(frame.index);
                 }
@@ -1460,11 +1458,11 @@ impl Renderer {
             self.frame += 1;
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
-                note(&mut outcome, "komut tamponu yok".into());
+                note(&mut outcome, "no command buffer".into());
                 if let Some(f) = self.completed {
                     f(frame.index);
                 }
-                return (outcome, Err("komut tamponu yok".into()));
+                return (outcome, Err("no command buffer".into()));
             };
             for scene in &frame.scenes {
                 if let Err(e) = self.scene(frame, scene, store, &commands, &mut outcome) {
@@ -1545,7 +1543,7 @@ impl Renderer {
         counted(0);
         let e = commands
             .renderCommandEncoderWithDescriptor(&pass)
-            .ok_or("çizim kodlayıcısı yok")?;
+            .ok_or("no render encoder")?;
         e.setFrontFacingWinding(MTLWinding::CounterClockwise);
         // Geometry in front of the near plane must go: clamped instead, what passes behind the
         // camera becomes screen-sized triangles over everything.
@@ -1608,13 +1606,13 @@ impl Renderer {
     ) -> Result<(), String> {
         let desc = scene.color;
         if desc.width == 0 || desc.height == 0 {
-            return Err("renk yüzeyi yok".into());
+            return Err("no colour surface".into());
         }
         if desc.surface_type != 0 {
-            note(outcome, format!("yüzey düzeni 0x{:x}", desc.surface_type));
+            note(outcome, format!("surface layout 0x{:x}", desc.surface_type));
         }
         if desc.scale_mode != 0 {
-            note(outcome, "yaklaşık: çoklu örnekleme küçültmesi yok".into());
+            note(outcome, "approximate: no multisample resolve".into());
         }
         let target = self.target(desc, frame.index, commands)?;
         let depth = if scene.depth.is_some() {
@@ -1679,7 +1677,7 @@ impl Renderer {
                 .iter()
                 .any(|(_, t)| t.mip_count > 1 && t.mip_filter != 0)
             {
-                note(outcome, "yaklaşık: mip zinciri kullanılmıyor".into());
+                note(outcome, "approximate: the mip chain is not used".into());
             }
         }
         if let Some(rect) = Self::reach(&batch) {
@@ -1706,18 +1704,16 @@ impl Renderer {
 
     /// A surface's visible part as 8-bit RGB: width, height, rows.
     pub fn read(&self, address: u32) -> Result<(u32, u32, Vec<u8>), String> {
-        let s = self.surfaces.get(&address).ok_or("yüzey yok")?;
+        let s = self.surfaces.get(&address).ok_or("no surface")?;
         let (w, h) = (s.desc.width * self.scale, s.desc.height * self.scale);
         let half = s.desc.format != 0;
         let row = w as usize * if half { 8 } else { 4 };
         let buffer = self
             .device
             .newBufferWithLength_options(row * h as usize, MTLResourceOptions::StorageModeShared)
-            .ok_or("GPU belleği ayrılamadı")?;
-        let commands = self.queue.commandBuffer().ok_or("komut tamponu yok")?;
-        let blit = commands
-            .blitCommandEncoder()
-            .ok_or("kopya kodlayıcısı yok")?;
+            .ok_or("cannot allocate GPU memory")?;
+        let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
+        let blit = commands.blitCommandEncoder().ok_or("no copy encoder")?;
         // SAFETY: the buffer holds `h` rows of `row` bytes.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -1755,7 +1751,7 @@ impl Renderer {
         layer: &WindowLayer,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<(), String> {
-        let s = self.surfaces.get(&address).ok_or("yüzey yok")?;
+        let s = self.surfaces.get(&address).ok_or("no surface")?;
         let (texture, w, h) = (
             s.texture.clone(),
             f64::from(s.desc.width),
@@ -1776,7 +1772,7 @@ impl Renderer {
         color.setStoreAction(MTLStoreAction::Store);
         let e = commands
             .renderCommandEncoderWithDescriptor(&pass)
-            .ok_or("çizim kodlayıcısı yok")?;
+            .ok_or("no render encoder")?;
         let (ww, wh) = layer.size();
         let scale = (ww / w).min(wh / h);
         let (fw, fh) = ((w * scale).floor(), (h * scale).floor());
@@ -1804,7 +1800,7 @@ impl Renderer {
     /// Show surface `address` in a window, its shape kept.
     pub fn present(&mut self, address: u32, layer: &WindowLayer) -> Result<(), String> {
         autoreleasepool(|_| {
-            let commands = self.queue.commandBuffer().ok_or("komut tamponu yok")?;
+            let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
             self.encode_present(address, layer, &commands)?;
             commands.commit();
             Ok(())

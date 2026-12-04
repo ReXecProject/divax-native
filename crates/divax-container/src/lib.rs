@@ -35,16 +35,16 @@ pub enum Error {
         source: std::io::Error,
     },
 
-    #[error("paket başlığı geçersiz: {0}")]
+    #[error("invalid package header: {0}")]
     Pkg(String),
 
-    #[error("dosya sistemi (PFS) geçersiz: {0}")]
+    #[error("invalid file system (PFS): {0}")]
     Pfs(String),
 
-    #[error("SFO geçersiz: {0}")]
+    #[error("invalid SFO: {0}")]
     Sfo(String),
 
-    #[error("lisans dosyası geçersiz: {0}")]
+    #[error("invalid licence file: {0}")]
     Rif(String),
 }
 

@@ -330,7 +330,7 @@ fn update(c: &mut Cpu, m: &mut GuestMemory) -> Vec<[f32; 2]> {
                 }
                 Some(Event::Finished) => {
                     if trace() {
-                        eprintln!("[snd] {address:#x} bitti (akış {})", v.stream.is_some());
+                        eprintln!("[snd] {address:#x} ended (stream {})", v.stream.is_some());
                     }
                     v.mix(&mut out, step);
                     v.playing = false;
@@ -425,7 +425,7 @@ fn apply_volume(m: &GuestMemory, voice: u32) {
         0.0
     };
     if trace() && next != v.volume {
-        eprintln!("[snd] {voice:#x} ses {:.3} → {next:.3}", v.volume);
+        eprintln!("[snd] {voice:#x} volume {:.3} → {next:.3}", v.volume);
     }
     v.volume = next;
 }
@@ -565,7 +565,7 @@ pub unsafe fn g_8138c3b2(c: &mut Cpu, m: &mut GuestMemory) {
         w32(m, voice + V_STATE, 1);
         if trace() {
             eprintln!(
-                "[snd] {voice:#x} çal {data:#x} {size} B, {channels} kanal, {rate} Hz, adpcm {adpcm}, döngü {start}..{end}, kopya {copy}"
+                "[snd] {voice:#x} play {data:#x} {size} B, {channels} channels, {rate} Hz, adpcm {adpcm}, loop {start}..{end}, copy {copy}"
             );
         }
         ok = true;
@@ -627,7 +627,7 @@ pub unsafe fn g_8138c66e(c: &mut Cpu, m: &mut GuestMemory) {
         w32(m, voice + V_STATE, 1);
         if trace() {
             eprintln!(
-                "[snd] {voice:#x} akış {fill:#x}({user:#x}) {bytes} B, {channels} kanal, {rate} Hz, adpcm {adpcm}"
+                "[snd] {voice:#x} stream {fill:#x}({user:#x}) {bytes} B, {channels} channels, {rate} Hz, adpcm {adpcm}"
             );
         }
         ok = true;
@@ -881,7 +881,7 @@ pub unsafe fn g_8138e0a4(c: &mut Cpu, m: &mut GuestMemory) {
         .then(|| divax_audio::Output::open(rate.max(1), 2))
         .flatten();
     if audible && device.is_none() {
-        eprintln!("[ses] ses aygıtı yok: sessiz devam");
+        eprintln!("[audio] no sound device: continuing silently");
     }
     {
         let mut x = mixer();

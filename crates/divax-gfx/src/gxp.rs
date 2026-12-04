@@ -14,8 +14,8 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Truncated(what) => write!(f, "GXP kısa: {what}"),
-            Error::NotGxp => write!(f, "GXP imzası yok"),
+            Error::Truncated(what) => write!(f, "GXP truncated: {what}"),
+            Error::NotGxp => write!(f, "no GXP signature"),
         }
     }
 }
@@ -219,7 +219,7 @@ fn words(b: &[u8], at: usize, count: usize) -> Result<Vec<u64>, Error> {
         .map(|i| {
             b.get(at + 8 * i..at + 8 * i + 8)
                 .map(|s| u64::from_le_bytes(s.try_into().unwrap_or([0; 8])))
-                .ok_or(Error::Truncated("USSE kodu"))
+                .ok_or(Error::Truncated("USSE code"))
         })
         .collect()
 }
@@ -249,7 +249,7 @@ impl Program {
 
     pub fn parse(b: &[u8]) -> Result<Self, Error> {
         if b.len() < HEADER_SIZE {
-            return Err(Error::Truncated("başlık"));
+            return Err(Error::Truncated("header"));
         }
         if u32_at(b, 0)? != MAGIC {
             return Err(Error::NotGxp);
@@ -281,8 +281,8 @@ impl Program {
                 kind: ParamType::from_bits(((bits >> 4) & 0xF) as u8),
                 component_count: ((bits >> 8) & 0xF) as u8,
                 container_index: ((bits >> 12) & 0xF) as u8,
-                semantic: *b.get(p + 6).ok_or(Error::Truncated("parametre"))?,
-                semantic_index: *b.get(p + 7).ok_or(Error::Truncated("parametre"))?,
+                semantic: *b.get(p + 6).ok_or(Error::Truncated("parameter"))?,
+                semantic_index: *b.get(p + 7).ok_or(Error::Truncated("parameter"))?,
                 array_size: u32_at(b, p + 8)?,
                 resource_index: u32_at(b, p + 12)?,
             });

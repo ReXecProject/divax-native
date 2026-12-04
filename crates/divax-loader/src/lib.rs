@@ -23,13 +23,13 @@ pub use nid::NidMap;
 /// What can go wrong while loading.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("dosya okunamadı: {0}")]
+    #[error("cannot read the file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("ELF değil: {0}")]
+    #[error("not an ELF: {0}")]
     NotElf(&'static str),
-    #[error("ELF eksik ya da bozuk: {0}")]
+    #[error("truncated or broken ELF: {0}")]
     Truncated(&'static str),
-    #[error("beklenmeyen biçim: {0}")]
+    #[error("unexpected format: {0}")]
     Format(String),
 }
 

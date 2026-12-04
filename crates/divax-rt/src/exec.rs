@@ -48,29 +48,29 @@ impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Stop::Untranslated { at, word } => {
-                write!(f, "çevrilmemiş komut 0x{word:08x}, adres 0x{at:08x}")
+                write!(f, "untranslated instruction 0x{word:08x} at 0x{at:08x}")
             }
             Stop::Fault { at, addr } => {
-                write!(f, "bellek hatası: adres 0x{addr:08x} (pc 0x{at:08x})")
+                write!(f, "memory fault at 0x{addr:08x} (pc 0x{at:08x})")
             }
             Stop::UnknownTarget { target, from } => write!(
                 f,
-                "kodu olmayan adrese dallanma: 0x{target:08x} (dönüş adresi 0x{from:08x})"
+                "branch to an address with no code: 0x{target:08x} (return address 0x{from:08x})"
             ),
             Stop::UnexpectedReturn { expected, got } => write!(
                 f,
-                "beklenmeyen dönüş: 0x{expected:08x} bekleniyordu, 0x{got:08x} geldi"
+                "unexpected return: expected 0x{expected:08x}, got 0x{got:08x}"
             ),
             Stop::MissingImport { stub, nid, name } => {
                 write!(
                     f,
-                    "eksik import: {name} (NID 0x{nid:08x}, saplama 0x{stub:08x})"
+                    "missing import: {name} (NID 0x{nid:08x}, stub 0x{stub:08x})"
                 )
             }
-            Stop::Exit { code } => write!(f, "çıkış, kod {code}"),
-            Stop::ThreadExit { status } => write!(f, "thread çıktı, durum 0x{status:08x}"),
+            Stop::Exit { code } => write!(f, "exit, code {code}"),
+            Stop::ThreadExit { status } => write!(f, "thread exited, status 0x{status:08x}"),
             Stop::Limit { at, stack } => {
-                write!(f, "komut sınırına ulaşıldı, pc 0x{at:08x}; çağrı yığını:")?;
+                write!(f, "step limit reached, pc 0x{at:08x}; call stack:")?;
                 for entry in stack {
                     write!(f, " 0x{entry:08x}")?;
                 }

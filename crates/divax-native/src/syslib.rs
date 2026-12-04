@@ -402,7 +402,7 @@ pub fn net_ctl_inet_state(c: &mut Cpu, m: &mut GuestMemory) {
 /// (`crate::sound`), not NGS. Reaching one stops the guest thread, naming the call's site.
 pub fn unsupported(c: &mut Cpu, _: &mut GuestMemory) {
     eprintln!(
-        "[native] desteklenmeyen sistem çağrısı, çağıran 0x{:08x}",
+        "[native] unsupported system call, caller 0x{:08x}",
         c.r[14] & !1
     );
     exec::stop(Stop::Fault {

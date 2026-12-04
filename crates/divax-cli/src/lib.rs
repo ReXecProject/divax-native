@@ -391,7 +391,7 @@ fn verify(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 for problem in &report.problems {
-                    eprintln!("  sorun           {problem}");
+                    eprintln!("  problem       {problem}");
                 }
                 ExitCode::FAILURE
             }
@@ -544,7 +544,7 @@ fn probe_self(args: &[String]) -> ExitCode {
             println!("SELF · {}", path.display());
             println!("  kind           {:?}", header.kind);
             println!("  header version {}", header.version);
-            println!("  anahtar rev    {}", header.key_revision);
+            println!("  key revision   {}", header.key_revision);
             println!("  sysver         {:#x}", header.sys_version);
             println!("  header size    {:#x}", header.header_len);
             println!("  ELF size       {} bytes", header.elf_size);
@@ -651,7 +651,7 @@ fn analyze_elf(args: &[String]) -> ExitCode {
 
     let (text_lo, text_hi) = elf.text().unwrap_or((0, 0));
     println!(
-        "{} · {} · {:.1} MiB metin",
+        "{} · {} · {:.1} MiB of text",
         path.display(),
         module.name,
         analysis.text_bytes as f64 / (1024.0 * 1024.0)
@@ -734,7 +734,7 @@ fn analyze_elf(args: &[String]) -> ExitCode {
         );
     }
     if analysis.unresolved.len() > 20 {
-        println!("    … {} tane daha", analysis.unresolved.len() - 20);
+        println!("    … {} more", analysis.unresolved.len() - 20);
     }
     let mut busiest: Vec<&divax_analyze::ImportedFunction> = analysis
         .imports
@@ -1705,8 +1705,8 @@ fn gxp(args: &[String]) -> ExitCode {
             );
         }
         for (name, code, secondary) in [
-            ("ikincil", &program.secondary, true),
-            ("birincil", &program.primary, false),
+            ("secondary", &program.secondary, true),
+            ("primary", &program.primary, false),
         ] {
             println!("{name}:");
             for (i, word) in code.iter().enumerate() {
@@ -1981,7 +1981,7 @@ fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
             0
         }
         Ok(Ok(divax_boot::Outcome::Stopped(stop))) => {
-            println!("durdu: {stop} ({elapsed:.2} s)");
+            println!("stopped: {stop} ({elapsed:.2} s)");
             1
         }
         Ok(Err(error)) => {
@@ -2192,7 +2192,7 @@ fn group_description(key: &str) -> &'static str {
         "11:100" | "11:101" => "data-processing (register) / multiply",
         "11:110" | "11:111" => "coprocessor, advanced SIMD and FP",
         key if key.starts_with("t16:") => "16-bit (opcode bits 15..10)",
-        _ => "bilinmiyor",
+        _ => "unknown",
     }
 }
 

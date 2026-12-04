@@ -77,7 +77,7 @@ pub fn probe(raw: &[u8]) -> Result<Option<SelfHeader>> {
     let sce_type = u16::from_le_bytes([raw[10], raw[11]]);
     if sce_type != 1 {
         return Err(crate::Error::Pkg(format!(
-            "SCE türü {sce_type}, SELF (1) bekleniyordu"
+            "SCE type {sce_type}, expected SELF (1)"
         )));
     }
     let header_len = u64_at(16);

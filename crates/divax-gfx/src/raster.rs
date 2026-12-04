@@ -205,7 +205,7 @@ fn prepare(
         .map_or(0, |c| u32::from(c.base_sa));
     for b in &program.buffers {
         if b.buffer != gxp::DEFAULT_BUFFER {
-            return Err(format!("tampon {} desteklenmiyor", b.buffer));
+            return Err(format!("buffer {} is not supported", b.buffer));
         }
         let at = (data_base + u32::from(b.sa_offset)) as usize;
         if let Some(slot) = m.sa.get_mut(at) {
@@ -228,7 +228,7 @@ fn prepare(
         textures,
         samplers: samplers.clone(),
     };
-    exec::run(secondary, &mut m, &world).map_err(|e| format!("ikincil: {e}"))?;
+    exec::run(secondary, &mut m, &world).map_err(|e| format!("secondary: {e}"))?;
     Ok(m)
 }
 
@@ -265,7 +265,7 @@ fn fill_sa(sa: &mut [u32; 256], program: &Program, uniforms: &[u8]) -> Result<()
         .map_or(0, |c| u32::from(c.base_sa));
     for b in &program.buffers {
         if b.buffer != gxp::DEFAULT_BUFFER {
-            return Err(format!("tampon {} desteklenmiyor", b.buffer));
+            return Err(format!("buffer {} is not supported", b.buffer));
         }
         let at = (data_base + u32::from(b.sa_offset)) as usize;
         if let Some(slot) = sa.get_mut(at) {
@@ -302,14 +302,14 @@ pub fn secondary_attributes(
     let mut m = Machine::default();
     fill_sa(&mut m.sa, program, uniforms)?;
     let world = UniformWorld(uniforms);
-    exec::run(secondary, &mut m, &world).map_err(|e| format!("ikincil: {e}"))?;
+    exec::run(secondary, &mut m, &world).map_err(|e| format!("secondary: {e}"))?;
     let elsewhere = [&m.temp, &m.pa, &m.out]
         .iter()
         .any(|b| b.iter().any(|v| *v != 0))
         || m.internal.iter().any(|v| *v != 0)
         || m.predicate.contains(&true);
     if elsewhere {
-        return Err("ikincil program SA dışına yazıyor".into());
+        return Err("the secondary program writes outside SA".into());
     }
     Ok(m.sa)
 }
@@ -408,7 +408,7 @@ pub(crate) fn feeds(program: &Program) -> Result<Vec<Feed>, String> {
         if info & 0x4000_F000 != 0xF000 {
             let id = info & 0x4000_F000;
             if id & 0x4000_0000 != 0 {
-                return Err("nokta koordinatı girdisi".into());
+                return Err("point-coordinate input".into());
             }
             let color = id == 0xA000 || id == 0xB000;
             let ty = match info & 0x3010_0000 {
@@ -417,7 +417,7 @@ pub(crate) fn feeds(program: &Program) -> Result<Vec<Feed>, String> {
                 0x0010_0000 if color => Type::F32,
                 _ if color => Type::U8,
                 0 => Type::F32,
-                _ => return Err(format!("girdi türü 0x{info:08x}")),
+                _ => return Err(format!("input type 0x{info:08x}")),
             };
             let count = ((info >> 22) & 3) as usize + 1;
             out.push(if id == 0xD000 {
@@ -427,7 +427,7 @@ pub(crate) fn feeds(program: &Program) -> Result<Vec<Feed>, String> {
                     ty,
                 }
             } else {
-                let slot = slot_of(id).ok_or(format!("girdi 0x{id:x}"))?;
+                let slot = slot_of(id).ok_or(format!("input 0x{id:x}"))?;
                 Feed::Varying {
                     register,
                     slot,
@@ -440,13 +440,13 @@ pub(crate) fn feeds(program: &Program) -> Result<Vec<Feed>, String> {
         let coord = info & 0x40F;
         if coord != 0xF {
             if coord == 0x400 {
-                return Err("nokta koordinatlı örnekleme".into());
+                return Err("point-coordinate sampling".into());
             }
             let ty = match (input.component_info >> 4) & 3 {
                 2 => Type::F16,
                 3 => Type::F32,
                 0 => Type::Sampler,
-                other => return Err(format!("örnek türü {other}")),
+                other => return Err(format!("sample type {other}")),
             };
             let divide = match info & 0x300 {
                 0x300 => Some(2),
@@ -594,7 +594,7 @@ const CACHED_IMAGES: usize = 512;
 impl TextureCache {
     fn get(&mut self, t: &Texture, memory: &Memory) -> Result<Arc<Image>, String> {
         let size = texture::top_level_size(t).map_err(|e| e.to_string())?;
-        let missing = || "doku verisi dökümde yok".to_string();
+        let missing = || "texture data not in the dump".to_string();
         let (_, hash, data) = memory
             .ranges
             .iter()
@@ -622,7 +622,10 @@ fn bind(
     let image = if let Some(s) = surfaces.get(&t.data) {
         let stride = s.desc.stride_pixels;
         if t.width > stride || t.width * t.height > stride * s.desc.height.max(t.height) {
-            return Err(format!("yüzey dokusu {}x{} uymuyor", t.width, t.height));
+            return Err(format!(
+                "surface texture {}x{} does not match",
+                t.width, t.height
+            ));
         }
         let mut texels = vec![[0f32; 4]; (t.width * t.height) as usize];
         for y in 0..t.height.min(s.desc.height) {
@@ -660,7 +663,7 @@ fn fetch_vertex(
     memory: &Memory,
     index: u32,
 ) -> Result<(), String> {
-    let v = draw.vertex.as_ref().ok_or("köşe programı yok")?;
+    let v = draw.vertex.as_ref().ok_or("no vertex program")?;
     for p in program
         .parameters
         .iter()
@@ -673,14 +676,17 @@ fn fetch_vertex(
         else {
             continue;
         };
-        let ty = type_of(p.kind).ok_or("öznitelik türü")?;
-        let layout = v.streams.get(usize::from(a.stream)).ok_or("akış düzeni")?;
+        let ty = type_of(p.kind).ok_or("attribute type")?;
+        let layout = v
+            .streams
+            .get(usize::from(a.stream))
+            .ok_or("stream layout")?;
         let base = draw
             .vertex_streams
             .iter()
             .find(|(i, _)| *i == u32::from(a.stream))
             .map(|(_, address)| *address)
-            .ok_or("akış bağlı değil")?;
+            .ok_or("stream not bound")?;
         // Instance sources repeat the first element for the single instance of sceGxmDraw.
         let n = if layout.index_source & 2 != 0 {
             0
@@ -696,13 +702,13 @@ fn fetch_vertex(
         {
             let i = i as u32;
             *value = match a.format {
-                9 => f32::from_bits(memory.u32(at + 4 * i).ok_or("köşe verisi")?),
+                9 => f32::from_bits(memory.u32(at + 4 * i).ok_or("vertex data")?),
                 8 => {
-                    let b = memory.bytes(at + 2 * i, 2).ok_or("köşe verisi")?;
+                    let b = memory.bytes(at + 2 * i, 2).ok_or("vertex data")?;
                     texture::half(u16::from_le_bytes([b[0], b[1]]))
                 }
                 0 | 1 | 4 | 5 => {
-                    let b = memory.bytes(at + i, 1).ok_or("köşe verisi")?[0];
+                    let b = memory.bytes(at + i, 1).ok_or("vertex data")?[0];
                     match a.format {
                         0 => f32::from(b),
                         1 => f32::from(b as i8),
@@ -711,7 +717,7 @@ fn fetch_vertex(
                     }
                 }
                 2 | 3 | 6 | 7 => {
-                    let b = memory.bytes(at + 2 * i, 2).ok_or("köşe verisi")?;
+                    let b = memory.bytes(at + 2 * i, 2).ok_or("vertex data")?;
                     let b = u16::from_le_bytes([b[0], b[1]]);
                     match a.format {
                         2 => f32::from(b),
@@ -720,7 +726,7 @@ fn fetch_vertex(
                         _ => (f32::from(b as i16) / 32767.0).max(-1.0),
                     }
                 }
-                other => return Err(format!("öznitelik biçimi {other}")),
+                other => return Err(format!("attribute format {other}")),
             };
         }
         let count = usize::from(p.component_count.min(4));
@@ -736,7 +742,7 @@ fn triangles(draw: &Draw, memory: &Memory) -> Result<Vec<[u32; 3]>, String> {
     let size = if wide { 4 } else { 2 };
     let bytes = memory
         .bytes(draw.indices, draw.index_count * size)
-        .ok_or("indeks verisi dökümde yok")?;
+        .ok_or("index data not in the dump")?;
     let index: Vec<u32> = bytes
         .chunks_exact(size as usize)
         .map(|b| b.iter().rev().fold(0, |v, b| v << 8 | u32::from(*b)))
@@ -756,7 +762,7 @@ fn triangles(draw: &Draw, memory: &Memory) -> Result<Vec<[u32; 3]>, String> {
         4 => (2..index.len())
             .map(|i| [index[0], index[i - 1], index[i]])
             .collect(),
-        other => return Err(format!("ilkel türü {other}")),
+        other => return Err(format!("primitive type {other}")),
     })
 }
 
@@ -833,7 +839,7 @@ impl Shading<'_> {
                         .world
                         .textures
                         .get(unit)
-                        .ok_or(Fault::Unsupported("bağlı olmayan doku"))?;
+                        .ok_or(Fault::Unsupported("unbound texture"))?;
                     let texel = bound.sample([c[0] / q, c[1] / q, c[2] / q]);
                     let ty = if *ty == Type::Sampler {
                         bound.natural
@@ -908,7 +914,8 @@ fn raster_rows(
                 Some(b) => blend(b, color, texels[at]),
                 None => color,
             };
-            texels[at] = store_format(&s.desc, color).ok_or(Fault::Unsupported("yüzey biçimi"))?;
+            texels[at] =
+                store_format(&s.desc, color).ok_or(Fault::Unsupported("surface format"))?;
         }
     }
     Ok(())
@@ -936,8 +943,8 @@ fn draw_one(
     cache: &mut TextureCache,
     outcome_counts: &mut (usize, usize),
 ) -> Result<(), String> {
-    let vp = draw.vertex.as_ref().ok_or("köşe programı yok")?;
-    let fp = draw.fragment.as_ref().ok_or("parça programı yok")?;
+    let vp = draw.vertex.as_ref().ok_or("no vertex program")?;
+    let fp = draw.fragment.as_ref().ok_or("no fragment program")?;
     let none = HashMap::new();
     let uniforms = |(address, size): (u32, u32)| -> Result<&[u8], String> {
         if size == 0 {
@@ -945,18 +952,22 @@ fn draw_one(
         }
         memory
             .bytes(address, size)
-            .ok_or("uniform verisi dökümde yok".to_string())
+            .ok_or("uniform data not in the dump".to_string())
     };
-    let vertex_bytes = store.program(vp.hash).ok_or("köşe programı dökümde yok")?;
-    let fragment_bytes = store.program(fp.hash).ok_or("parça programı dökümde yok")?;
+    let vertex_bytes = store
+        .program(vp.hash)
+        .ok_or("vertex program not in the dump")?;
+    let fragment_bytes = store
+        .program(fp.hash)
+        .ok_or("fragment program not in the dump")?;
     let vs = Stage::new(&vertex_bytes, uniforms(draw.vertex_uniforms)?, &none)?;
     // Textures the fragment program names.
     let parsed = Program::parse(&fragment_bytes).map_err(|e| e.to_string())?;
     if parsed.kind != Kind::Fragment {
-        return Err("parça programı değil".into());
+        return Err("not a fragment program".into());
     }
     if parsed.flags & gxp::FLAG_FRAGCOLOR_USED != 0 {
-        return Err("programlanabilir karıştırma".into());
+        return Err("programmable blending".into());
     }
     let mut textures = HashMap::new();
     let mut wanted: Vec<u32> = parsed
@@ -973,10 +984,10 @@ fn draw_one(
             .iter()
             .find(|(u, _)| *u == unit)
             .map(|(_, t)| t)
-            .ok_or(format!("doku birimi {unit} boş"))?;
+            .ok_or(format!("texture unit {unit} is empty"))?;
         textures.insert(
             unit,
-            bind(t, memory, surfaces, cache).map_err(|e| format!("doku {unit}: {e}"))?,
+            bind(t, memory, surfaces, cache).map_err(|e| format!("texture {unit}: {e}"))?,
         );
     }
     let fs = Stage::new(
@@ -985,7 +996,7 @@ fn draw_one(
         &textures,
     )?;
     let feeds = feeds(&fs.program)?;
-    let (output, _) = fs.program.fragment_output.ok_or("çıkış türü")?;
+    let (output, _) = fs.program.fragment_output.ok_or("output type")?;
     let shading = Shading {
         stage: &fs,
         feeds: &feeds,
@@ -995,13 +1006,13 @@ fn draw_one(
             samplers: fs.samplers.clone(),
         },
         blend: fp.blend,
-        output: type_of(output).ok_or("çıkış türü")?,
+        output: type_of(output).ok_or("output type")?,
         output_register: u32::from(fs.program.fragment_output_start),
         desc: target.desc,
         depth: (!depth.is_empty()).then_some((draw.state.depth_func, draw.state.depth_write)),
     };
     if store_format(&target.desc, [0.0; 4]).is_none() {
-        return Err(format!("yüzey biçimi 0x{:08x}", target.desc.format));
+        return Err(format!("surface format 0x{:08x}", target.desc.format));
     }
 
     // Vertices, each index once.
@@ -1016,7 +1027,7 @@ fn draw_one(
         if !cache.contains_key(index) {
             let mut m = vs.start.clone();
             fetch_vertex(&mut m, draw, &vs.program, memory, *index)?;
-            exec::run(&vs.primary, &mut m, &world).map_err(|e| format!("köşe: {e}"))?;
+            exec::run(&vs.primary, &mut m, &world).map_err(|e| format!("vertex: {e}"))?;
             outcome_counts.0 += 1;
             cache.insert(*index, read_outputs(&vs.program, &m));
         }
@@ -1033,11 +1044,11 @@ fn draw_one(
             bottom = bottom.min(y1.saturating_add(1));
         }
         (0, _) => {}
-        (mode, _) => return Err(format!("bölge kırpma kipi 0x{mode:x}")),
+        (mode, _) => return Err(format!("region clip mode 0x{mode:x}")),
     }
     let view = draw.state.viewport;
     if !view.enabled {
-        return Err("görünüm alanı yok".into());
+        return Err("no viewport".into());
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     for tri in &triangles {
@@ -1124,13 +1135,13 @@ fn draw_one(
                     .into_iter()
                     .map(|h| {
                         h.join()
-                            .unwrap_or((0, Err(Fault::Unsupported("iş parçacığı çöktü"))))
+                            .unwrap_or((0, Err(Fault::Unsupported("a thread panicked"))))
                     })
                     .collect()
             });
             for (shaded, r) in results {
                 outcome_counts.1 += shaded;
-                r.map_err(|e| format!("parça: {e}"))?;
+                r.map_err(|e| format!("fragment: {e}"))?;
             }
         }
     }
@@ -1157,20 +1168,17 @@ impl Renderer {
         for scene in &frame.scenes {
             let desc = scene.color;
             if desc.stride_pixels == 0 || desc.height == 0 {
-                note(&mut outcome, "renk yüzeyi yok".into());
+                note(&mut outcome, "no colour surface".into());
                 continue;
             }
             if desc.surface_type != 0 {
                 note(
                     &mut outcome,
-                    format!("yüzey düzeni 0x{:x}", desc.surface_type),
+                    format!("surface layout 0x{:x}", desc.surface_type),
                 );
             }
             if desc.scale_mode != 0 {
-                note(
-                    &mut outcome,
-                    "yaklaşık: çoklu örnekleme küçültmesi yok".into(),
-                );
+                note(&mut outcome, "approximate: no multisample resolve".into());
             }
             // A surface keeps what was drawn to it before; a new one is black.
             let size = (desc.stride_pixels * desc.height) as usize;
@@ -1218,7 +1226,10 @@ impl Renderer {
                     .iter()
                     .any(|(_, t)| t.mip_count > 1 && t.mip_filter != 0)
                 {
-                    note(&mut outcome, "yaklaşık: mip zinciri kullanılmıyor".into());
+                    note(
+                        &mut outcome,
+                        "approximate: the mip chain is not used".into(),
+                    );
                 }
                 match result {
                     Ok(()) => outcome.draws += 1,

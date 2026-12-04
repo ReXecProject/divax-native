@@ -20,10 +20,10 @@ pub enum Fault {
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fault::Unsupported(what) => write!(f, "yürütülmüyor: {what}"),
-            Fault::Register(bank, n) => write!(f, "{bank:?} {n} yok"),
-            Fault::Memory(a) => write!(f, "bellek 0x{a:x}"),
-            Fault::Steps => write!(f, "adım sınırı"),
+            Fault::Unsupported(what) => write!(f, "not executed: {what}"),
+            Fault::Register(bank, n) => write!(f, "{bank:?} {n} missing"),
+            Fault::Memory(a) => write!(f, "memory 0x{a:x}"),
+            Fault::Steps => write!(f, "step limit"),
         }
     }
 }
@@ -183,7 +183,7 @@ impl Machine {
             Bank::SecAttr => &self.sa,
             Bank::Output => &self.out,
             Bank::Internal => &self.internal,
-            _ => return Err(Fault::Unsupported("yazmaç bankası")),
+            _ => return Err(Fault::Unsupported("register bank")),
         };
         usize::try_from(n)
             .ok()
@@ -252,7 +252,7 @@ impl Machine {
             Chan::One => return Ok(Err(1.0)),
             Chan::Two => return Ok(Err(2.0)),
             Chan::Half => return Ok(Err(0.5)),
-            Chan::Undefined => return Err(Fault::Unsupported("tanımsız swizzle")),
+            Chan::Undefined => return Err(Fault::Unsupported("undefined swizzle")),
         };
         match op.bank {
             Bank::Constant => {
@@ -261,7 +261,7 @@ impl Machine {
                     Type::F32 | Type::U32 | Type::I32 if c == 1 => constants::F32_Y.get(n),
                     Type::F32 | Type::U32 | Type::I32 => constants::F32_X.get(n),
                     Type::F16 => constants::F16[c as usize].get(n),
-                    _ => return Err(Fault::Unsupported("sabit türü")),
+                    _ => return Err(Fault::Unsupported("constant type")),
                 };
                 let bits = *bits.ok_or(Fault::Register(op.bank, i32::from(op.num)))?;
                 let ty = if op.ty == Type::F16 { Type::F32 } else { op.ty };
@@ -272,7 +272,7 @@ impl Machine {
             } else {
                 Ok((u32::from(op.num), op.ty))
             }),
-            Bank::Global => Err(Fault::Unsupported("genel yazmaç")),
+            Bank::Global => Err(Fault::Unsupported("global register")),
             _ => {
                 let (n, ty) = Self::place(op, shift);
                 Ok(Ok((self.read_bits(op.bank, n, c, ty)?, ty)))
@@ -402,7 +402,7 @@ fn alu(op: Alu, a: f32, b: f32) -> Result<f32, Fault> {
         Alu::Exp if a.is_nan() => 1.0,
         Alu::Exp => a.exp2(),
         Alu::Mov => a,
-        _ => return Err(Fault::Unsupported("işlem")),
+        _ => return Err(Fault::Unsupported("operation")),
     })
 }
 
@@ -423,7 +423,7 @@ fn alu_result(m: &Machine, inst: &Inst, op: Alu, i: u8, steps: &Steps) -> Result
     let get = |n: usize, lane: usize| -> Result<f32, Fault> {
         match src[n] {
             Some((s, shift)) => m.float(s, lane, shift),
-            None => Err(Fault::Unsupported("eksik kaynak")),
+            None => Err(Fault::Unsupported("missing source")),
         }
     };
     let mut out = [0f32; 4];
@@ -486,7 +486,7 @@ pub fn run(code: &Code, m: &mut Machine, outside: &dyn Outside) -> Result<(), Fa
             Pred::Always => true,
             Pred::If(p) => m.predicate[usize::from(p)],
             Pred::IfNot(p) => !m.predicate[usize::from(p)],
-            Pred::PerComponent => return Err(Fault::Unsupported("bileşen yüklemi")),
+            Pred::PerComponent => return Err(Fault::Unsupported("per-component predicate")),
         };
         if !go {
             continue;
@@ -494,10 +494,10 @@ pub fn run(code: &Code, m: &mut Machine, outside: &dyn Outside) -> Result<(), Fa
         match &inst.op {
             Op::Branch { offset, link } => {
                 if *link {
-                    return Err(Fault::Unsupported("bağlantılı dal"));
+                    return Err(Fault::Unsupported("branch with link"));
                 }
                 let target = pc as i64 - 1 + i64::from(*offset);
-                pc = usize::try_from(target).map_err(|_| Fault::Unsupported("dal hedefi"))?;
+                pc = usize::try_from(target).map_err(|_| Fault::Unsupported("branch target"))?;
             }
             Op::Kill => {
                 m.killed = true;
@@ -521,7 +521,7 @@ fn execute(
         let mut results = [[0f32; 4]; 2];
         for (r, half) in results.iter_mut().zip([first, second]) {
             let Op::Alu { op, .. } = half.op else {
-                return Err(Fault::Unsupported("ikili işlem"));
+                return Err(Fault::Unsupported("dual-issue operation"));
             };
             *r = alu_result(m, half, op, 0, steps)?;
         }
@@ -558,7 +558,7 @@ fn execute(
             }
             Op::Move { select } => {
                 let (Some(d), Some(a)) = (dest, &inst.src[1]) else {
-                    return Err(Fault::Unsupported("taşıma"));
+                    return Err(Fault::Unsupported("move"));
                 };
                 // Copied before any write: source and destination may overlap.
                 let mut picked = [None; 4];
@@ -625,7 +625,7 @@ fn execute(
                         Alu::And => (wide(x & y), 0),
                         Alu::Or => (wide(x | y), 0),
                         Alu::Xor => (wide(x ^ y), 0),
-                        _ => return Err(Fault::Unsupported("tamsayı testi")),
+                        _ => return Err(Fault::Unsupported("integer test")),
                     };
                     match cond {
                         Cond::Ne => l != r,
@@ -645,7 +645,7 @@ fn execute(
                 invert,
             } => {
                 let (Some(d), Some(a)) = (dest, &inst.src[1]) else {
-                    return Err(Fault::Unsupported("bit işlemi"));
+                    return Err(Fault::Unsupported("bitwise operation"));
                 };
                 let half = d.ty == Type::U16;
                 let x = m.int(a, 0, shift(a, 1))?;
@@ -660,7 +660,7 @@ fn execute(
                         };
                         if *invert { !v } else { v }
                     }
-                    _ => return Err(Fault::Unsupported("bit işlemi")),
+                    _ => return Err(Fault::Unsupported("bitwise operation")),
                 };
                 let r = match op {
                     Alu::And => x & y,
@@ -670,7 +670,7 @@ fn execute(
                     Alu::Shr => x.checked_shr(y).unwrap_or(0),
                     Alu::Asr => ((x as i32) >> y.min(31)) as u32,
                     Alu::Rol => x.rotate_left(y),
-                    _ => return Err(Fault::Unsupported("bit işlemi")),
+                    _ => return Err(Fault::Unsupported("bitwise operation")),
                 };
                 m.store_bits(d, 0, shift(d, 3), r)?;
             }
@@ -678,7 +678,7 @@ fn execute(
                 let (Some(d), Some(a), Some(b), Some(c)) =
                     (dest, &inst.src[0], &inst.src[1], &inst.src[2])
                 else {
-                    return Err(Fault::Unsupported("tamsayı çarpma"));
+                    return Err(Fault::Unsupported("integer multiply"));
                 };
                 let x = m.int(a, usize::from(high[0]), shift(a, 0))?;
                 let y = m.int(b, usize::from(high[1]), shift(b, 1))?;
@@ -687,7 +687,7 @@ fn execute(
             }
             Op::Load { count, moe_expand } => {
                 let (Some(d), [Some(a), Some(b), Some(c)]) = (dest, &inst.src) else {
-                    return Err(Fault::Unsupported("yükleme"));
+                    return Err(Fault::Unsupported("load"));
                 };
                 // An offset in a register counts from 0x10000.
                 let bias = if b.bank == Bank::Immediate {
@@ -702,7 +702,7 @@ fn execute(
                     .wrapping_add(m.int(c, 0, 0)?)
                     .wrapping_add(if *moe_expand { 0 } else { 4 });
                 if d.ty.size() != 4 {
-                    return Err(Fault::Unsupported("yükleme biçimi"));
+                    return Err(Fault::Unsupported("load format"));
                 }
                 for k in 0..u32::from(*count) {
                     let address = base.wrapping_add(4 * k);
@@ -716,10 +716,10 @@ fn execute(
                 sb_mode,
             } => {
                 let (Some(d), Some(a), Some(s)) = (dest, &inst.src[0], &inst.src[1]) else {
-                    return Err(Fault::Unsupported("örnekleme"));
+                    return Err(Fault::Unsupported("sampling"));
                 };
                 if *sb_mode != 0 {
-                    return Err(Fault::Unsupported("örnekleme kipi"));
+                    return Err(Fault::Unsupported("sampling mode"));
                 }
                 let mut coord = [0f32; 3];
                 for (lane, c) in coord.iter_mut().enumerate().take(usize::from(*dim)) {
@@ -727,7 +727,7 @@ fn execute(
                 }
                 let (texel, natural) = outside
                     .sample(s.num, coord)
-                    .ok_or(Fault::Unsupported("örnekleyici"))?;
+                    .ok_or(Fault::Unsupported("sampler"))?;
                 let mut d = *d;
                 if d.ty == Type::Sampler {
                     d.ty = natural;
@@ -762,7 +762,7 @@ fn pack_op(
     shift: &dyn Fn(&Operand, usize) -> i32,
 ) -> Result<(), Fault> {
     let (Some(d), Some(a)) = (&inst.dest, &inst.src[1]) else {
-        return Err(Fault::Unsupported("dönüşüm"));
+        return Err(Fault::Unsupported("conversion"));
     };
     let mut values = [Ok(0f32); 4];
     for lane in lanes(mask) {

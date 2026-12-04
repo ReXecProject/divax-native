@@ -193,15 +193,15 @@ pub struct LibrarySettings {
 /// A settings file that exists but cannot be read or parsed.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
-    #[error("{path} okunamadı: {source}")]
+    #[error("cannot read {path}: {source}")]
     Io {
         path: String,
         #[source]
         source: std::io::Error,
     },
-    #[error("ayar dosyası çözümlenemedi: {0}")]
+    #[error("cannot parse the settings file: {0}")]
     Parse(#[from] toml::de::Error),
-    #[error("ayar dosyası yazılamadı: {0}")]
+    #[error("cannot write the settings file: {0}")]
     Serialise(#[from] toml::ser::Error),
 }
 

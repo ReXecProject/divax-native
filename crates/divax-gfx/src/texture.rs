@@ -43,9 +43,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Format(v) => write!(f, "doku biçimi 0x{v:08x} çözülmüyor"),
-            Error::Layout(v) => write!(f, "doku düzeni {v} çözülmüyor"),
-            Error::Truncated => write!(f, "doku verisi eksik"),
+            Error::Format(v) => write!(f, "texture format 0x{v:08x} is not decoded"),
+            Error::Layout(v) => write!(f, "texture layout {v} is not decoded"),
+            Error::Truncated => write!(f, "texture data truncated"),
         }
     }
 }

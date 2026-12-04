@@ -42,7 +42,7 @@ impl Form {
             .fields
             .iter()
             .find(|(n, ..)| *n == name)
-            .unwrap_or_else(|| panic!("{}: {name} alanı yok", self.name));
+            .unwrap_or_else(|| panic!("{}: no field {name}", self.name));
         ((word >> shift) & ((1 << width) - 1)) as u32
     }
 }

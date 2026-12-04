@@ -151,7 +151,7 @@ pub fn check(program: &Program) -> Report {
                     if target < 0 || target > code.len() as i64 {
                         report
                             .violations
-                            .push(format!("{word:016x} dal hedefi {target}"));
+                            .push(format!("{word:016x} branch target {target}"));
                     }
                 }
                 _ => walk(&mut report, program, &inst, &steps),

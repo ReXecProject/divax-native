@@ -83,7 +83,7 @@ impl PkgInfo {
     /// A one-line identification, for logs and the CLI.
     pub fn summary(&self) -> String {
         format!(
-            "{} · {} · {} · v{} · {} · anahtar rev {}",
+            "{} · {} · {} · v{} · {} · key rev {}",
             self.kind.as_str(),
             self.title_id,
             self.content_id,
@@ -164,7 +164,7 @@ impl Pkg {
             .len();
         if size < (HEADER_SIZE + EXT_HEADER_SIZE) as u64 {
             return Err(Error::Pkg(format!(
-                "{}: {} bayt — bir PKG için çok kısa",
+                "{}: {} bytes — too short for a PKG",
                 path.display(),
                 size
             )));
@@ -180,7 +180,7 @@ impl Pkg {
             CONTENT_TYPE_THEME => Kind::Theme,
             other => {
                 return Err(Error::Pkg(format!(
-                    "desteklenmeyen içerik türü 0x{other:X} (yalnızca Vita app/DLC/theme)"
+                    "unsupported content type 0x{other:X} (only Vita app/DLC/theme)"
                 )));
             }
         };
@@ -207,7 +207,7 @@ impl Pkg {
         let entries = read_entries(&mut file, &header, path)?;
         if entries.is_empty() {
             return Err(Error::Pkg(
-                "dosya tablosu boş — anahtar revizyonu ya da uzunluk alanı hatalı".into(),
+                "the file table is empty — wrong key revision or length field".into(),
             ));
         }
 
@@ -382,7 +382,7 @@ impl Pkg {
             })?;
             if streamed != entry.size {
                 report.problems.push(format!(
-                    "{}: {} bayt okundu, {} bekleniyordu",
+                    "{}: read {} bytes, expected {}",
                     entry.name, streamed, entry.size
                 ));
             }
@@ -393,7 +393,7 @@ impl Pkg {
                     if !files_db {
                         report
                             .problems
-                            .push("sce_pfs/files.db: SCENGPFS imzası yok".into());
+                            .push("sce_pfs/files.db: no SCENGPFS signature".into());
                     }
                 }
                 "sce_pfs/unicv.db" => {
@@ -401,7 +401,7 @@ impl Pkg {
                     if !unicv_db {
                         report
                             .problems
-                            .push("sce_pfs/unicv.db: SCEIRODB imzası yok".into());
+                            .push("sce_pfs/unicv.db: no SCEIRODB signature".into());
                     }
                 }
                 _ => {}
@@ -411,7 +411,7 @@ impl Pkg {
         report.bytes = total;
         report.pfs_image = files_db && unicv_db;
         if report.files == 0 {
-            report.problems.push("paket hiç dosya içermiyor".into());
+            report.problems.push("the package contains no files".into());
         }
         Ok(report)
     }
@@ -427,7 +427,7 @@ pub fn identify(path: &Path) -> Result<PkgInfo> {
         .len();
     if size < (HEADER_SIZE + EXT_HEADER_SIZE) as u64 {
         return Err(Error::Pkg(format!(
-            "{}: {} bayt — bir PKG için çok kısa",
+            "{}: {} bytes — too short for a PKG",
             path.display(),
             size
         )));
@@ -444,7 +444,7 @@ pub fn identify(path: &Path) -> Result<PkgInfo> {
         CONTENT_TYPE_THEME => Kind::Theme,
         other => {
             return Err(Error::Pkg(format!(
-                "desteklenmeyen içerik türü 0x{other:X} (yalnızca Vita app/DLC/theme)"
+                "unsupported content type 0x{other:X} (only Vita app/DLC/theme)"
             )));
         }
     };
@@ -503,26 +503,26 @@ fn parse_header_with(head: &[u8], file_size: u64, path: &Path, keyed: bool) -> R
     let magic = be32(0);
     if magic != PKG_MAGIC {
         return Err(Error::Pkg(format!(
-            "{}: PKG imzası hatalı (0x{magic:08X})",
+            "{}: bad PKG signature (0x{magic:08X})",
             path.display()
         )));
     }
     let total_size = be64(24);
     if file_size < total_size {
         return Err(Error::Pkg(format!(
-            "{}: dosya {file_size} bayt, başlık {total_size} diyor — indirme yarım kalmış olabilir",
+            "{}: the file is {file_size} bytes, the header says {total_size} — the download may be incomplete",
             path.display()
         )));
     }
     let data_offset = be64(32);
     if data_offset >= file_size {
-        return Err(Error::Pkg("veri bölgesi dosyanın dışında".into()));
+        return Err(Error::Pkg("the data region lies outside the file".into()));
     }
 
     let ext_magic = be32(HEADER_SIZE);
     if ext_magic != EXT_MAGIC {
         return Err(Error::Pkg(format!(
-            "genişletilmiş başlık imzası hatalı (0x{ext_magic:08X})"
+            "bad extended header signature (0x{ext_magic:08X})"
         )));
     }
     // The field is big-endian, so the revision lives in its last byte.
@@ -532,7 +532,7 @@ fn parse_header_with(head: &[u8], file_size: u64, path: &Path, keyed: bool) -> R
     let main_key = if keyed {
         let Some(pkg_key) = pkg_vita_key(key_type) else {
             return Err(Error::Pkg(format!(
-                "paket anahtar revizyonu {key_type} için anahtar yok — DIVAX_KEYS_FILE ile bir anahtar dosyası verin"
+                "no key for package key revision {key_type} — provide a key file (keys.txt or DIVAX_KEYS_FILE)"
             )));
         };
         derive_main_key(pkg_key, &iv)
@@ -588,13 +588,13 @@ fn resolve_info_table(file: &mut BufReader<File>, header: &mut Header, path: &Pa
     }
 
     if header.sfo_offset == 0 || header.sfo_size == 0 {
-        return Err(Error::Pkg("bilgi tablosunda param.sfo kaydı yok".into()));
+        return Err(Error::Pkg("no param.sfo record in the info table".into()));
     }
     Ok(())
 }
 
 fn derive_main_key(package_key: &[u8; 16], iv: &[u8; 16]) -> [u8; 16] {
-    let cipher = Aes128::new_from_slice(package_key).expect("AES-128 anahtarı 16 bayt");
+    let cipher = Aes128::new_from_slice(package_key).expect("an AES-128 key is 16 bytes");
     let mut block = *iv;
     cipher.encrypt_block((&mut block).into());
     block
@@ -653,13 +653,13 @@ fn read_entries(file: &mut BufReader<File>, header: &Header, path: &Path) -> Res
 
         let name = read_name(file, header, name_offset, name_size, path)?;
         if name.is_empty() || name == "." || name == ".." || name.starts_with('/') {
-            return Err(Error::Pkg(format!("{index}. girdi: geçersiz ad {name:?}")));
+            return Err(Error::Pkg(format!("entry {index}: invalid name {name:?}")));
         }
         if name
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
         {
-            return Err(Error::Pkg(format!("{index}. girdi: güvensiz yol {name:?}")));
+            return Err(Error::Pkg(format!("entry {index}: unsafe path {name:?}")));
         }
         entries.push(Entry {
             name,
@@ -710,7 +710,7 @@ fn safe_join(root: &Path, name: &str) -> Result<PathBuf> {
     let mut out = root.to_path_buf();
     for part in name.split('/') {
         if part.is_empty() || part == "." || part == ".." {
-            return Err(Error::Pkg(format!("güvensiz yol bileşeni {name:?}")));
+            return Err(Error::Pkg(format!("unsafe path component {name:?}")));
         }
         out.push(part);
     }
@@ -823,7 +823,7 @@ mod tests {
 
     fn write_temp(name: &str, bytes: &[u8]) -> PathBuf {
         let path = std::env::temp_dir().join(format!("divax-pkg-{}-{name}", std::process::id()));
-        std::fs::write(&path, bytes).expect("geçici paket yazılamadı");
+        std::fs::write(&path, bytes).expect("cannot write the temporary package");
         path
     }
 
@@ -835,7 +835,7 @@ mod tests {
             ("sce_pfs/unicv.db", b"SCEIRODBfake"),
         ];
         let path = write_temp("ok.pkg", &build_package(&files, 3));
-        let mut package = Pkg::open(&path).expect("açılmalı");
+        let mut package = Pkg::open(&path).expect("should open");
 
         assert_eq!(package.info().title_id, "PCSB01007");
         assert_eq!(package.info().title, "Self Test DIVA");
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(package.info().key_type, 3);
         assert_eq!(package.entries().len(), 3);
 
-        let report = package.verify().expect("doğrulanmalı");
+        let report = package.verify().expect("should verify");
         assert_eq!(report.files, 3);
         assert!(report.pfs_image);
         assert!(report.problems.is_empty(), "{:?}", report.problems);
@@ -854,10 +854,10 @@ mod tests {
         let licence = crate::rif::build("EP0177-PCSB01007_00-SELFTEST", [0x5A; 16]);
         let extracted = package
             .extract(&out, Some(&licence), None, |_, _| {})
-            .expect("çıkarılmalı");
-        assert_eq!(extracted.files, 4, "üç girdi + work.bin");
+            .expect("should extract");
+        assert_eq!(extracted.files, 4, "three entries + work.bin");
         for (name, body) in files {
-            let got = std::fs::read(out.join(name)).expect("dosya okunmalı");
+            let got = std::fs::read(out.join(name)).expect("file should be readable");
             assert_eq!(got, body, "{name}");
         }
         assert!(out.join("sce_sys/package/work.bin").is_file());
@@ -871,13 +871,13 @@ mod tests {
         let files: [(&str, &[u8]); 2] =
             [("eboot.bin", b"SCE\0x"), ("rom/data.psarc", b"psarc-bytes")];
         let path = write_temp("only.pkg", &build_package(&files, 2));
-        let mut package = Pkg::open(&path).expect("açılmalı");
+        let mut package = Pkg::open(&path).expect("should open");
         let out = std::env::temp_dir().join(format!("divax-pkg-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
 
         let report = package
             .extract(&out, None, Some("rom/"), |_, _| {})
-            .expect("çıkarılmalı");
+            .expect("should extract");
         assert_eq!(report.files, 1);
         assert_eq!(report.skipped, 1);
         assert!(!out.join("eboot.bin").exists());

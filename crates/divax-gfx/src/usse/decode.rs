@@ -16,9 +16,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Unmatched(w) => write!(f, "{w:016x}: kodlama yok"),
-            Error::NoSemantics(form, w) => write!(f, "{w:016x}: {form} henüz çözülmüyor"),
-            Error::Invalid(form, what, w) => write!(f, "{w:016x}: {form}: geçersiz {what}"),
+            Error::Unmatched(w) => write!(f, "{w:016x}: no encoding"),
+            Error::NoSemantics(form, w) => write!(f, "{w:016x}: {form} is not decoded yet"),
+            Error::Invalid(form, what, w) => write!(f, "{w:016x}: {form}: invalid {what}"),
         }
     }
 }
@@ -490,7 +490,7 @@ fn vcomp(f: &Fields) -> Result<Inst, Error> {
         0 => Ok(Type::F32),
         1 => Ok(Type::F16),
         2 => Ok(Type::C10),
-        _ => Err(f.invalid("tür")),
+        _ => Err(f.invalid("type")),
     };
     let op = [Alu::Rcp, Alu::Rsq, Alu::Log, Alu::Exp][f.get("op2") as usize];
     let mut dest = f.dest("dest_n", "dest_bank", f.flag("dest_bank_ext"), (true, 8));
@@ -553,7 +553,7 @@ fn vmov(f: &Fields) -> Result<Inst, Error> {
                     [(f.get("test_bit_2") << 1 | f.get("test_bit_1")) as usize],
             )
         }
-        _ => return Err(f.invalid("taşıma türü")),
+        _ => return Err(f.invalid("move type")),
     };
     let step = if matches!(ty, Type::F16 | Type::F32) {
         2
@@ -680,7 +680,7 @@ fn vtst(f: &Fields) -> Result<Inst, Error> {
         (3, 4) => (Alu::Shr, Type::U32),
         (3, 5) => (Alu::Rol, Type::U32),
         (3, 7) => (Alu::Asr, Type::U32),
-        _ => return Err(f.invalid("test işlemi")),
+        _ => return Err(f.invalid("test operation")),
     };
     // Sign test 0 leaves only the zero test: zero_test 1 is "zero", otherwise "not zero".
     let equal = f.get("zero_test") == 1;
@@ -691,11 +691,11 @@ fn vtst(f: &Fields) -> Result<Inst, Error> {
         (1, true) => Cond::Le,
         (2, false) => Cond::Gt,
         (2, true) => Cond::Ge,
-        _ => return Err(f.invalid("işaret testi")),
+        _ => return Err(f.invalid("sign test")),
     };
     let channel = f.get("chan_cc") as u8;
     if channel >= 4 {
-        return Err(f.invalid("kanal birleştirme"));
+        return Err(f.invalid("channel merge"));
     }
     let w = if sel == 0 { (true, 8) } else { SCALAR };
     let mut s1 = f.src12("src1_n", "src1_bank", f.flag("src1_ext"), w);
@@ -729,7 +729,7 @@ fn vbw(f: &Fields) -> Result<Inst, Error> {
         (0b100, true) => Alu::Rol,
         (0b101, false) => Alu::Shr,
         (0b101, true) => Alu::Asr,
-        _ => return Err(f.invalid("bit işlemi")),
+        _ => return Err(f.invalid("bitwise operation")),
     };
     let ty = if f.flag("bitwise_partial") {
         Type::U16
@@ -817,7 +817,7 @@ fn smp(f: &Fields) -> Result<Inst, Error> {
         0 => Type::F32,
         1 => Type::F16,
         2 => Type::C10,
-        _ => return Err(f.invalid("koordinat türü")),
+        _ => return Err(f.invalid("coordinate type")),
     };
     let bank = if f.flag("dest_use_pa") {
         Bank::PrimAttr
@@ -862,13 +862,13 @@ fn vldst(f: &Fields) -> Result<Inst, Error> {
     let store = match f.get("op1") {
         1 => false,
         2 => true,
-        _ => return Err(f.invalid("bellek işlemi")),
+        _ => return Err(f.invalid("memory operation")),
     };
     let ty = match f.get("data_type") {
         0 => Type::F32,
         1 => Type::I16,
         2 => Type::I8,
-        _ => return Err(f.invalid("bellek türü")),
+        _ => return Err(f.invalid("memory type")),
     };
     let mut s0 = f.src0("src0_n", "src0_bank", f.flag("src0_bank_ext"), SCALAR);
     let mut s1 = f.src12("src1_n", "src1_bank", f.flag("src1_bank_ext"), SCALAR);
@@ -926,7 +926,7 @@ fn br(f: &Fields) -> Result<Inst, Error> {
     let offset = f.get("br_off") as i32;
     // Bit 38 marks a relative branch: the offset is a signed 20-bit count.
     if f.get("br_type") == 0 {
-        return Err(f.invalid("mutlak dal"));
+        return Err(f.invalid("absolute branch"));
     }
     let offset = (offset << 12) >> 12;
     Ok(f.inst(
@@ -1012,10 +1012,10 @@ fn vdual(f: &Fields) -> Result<Inst, Error> {
     let ext = f.flag("dual_op1_ext_vec3_or_has_w_vec4");
     let code1 = (u32::from(!vec4 && ext) << 3 | f.get("dual_op1")) as usize;
     let code2 = (u32::from(f.flag("dual_op2_ext")) << 3 | f.get("dual_op2")) as usize;
-    let alu1 = OPS[code1].ok_or(f.invalid("birinci işlem"))?;
+    let alu1 = OPS[code1].ok_or(f.invalid("first operation"))?;
     let alu2 = OPS[code2]
         .filter(|_| code2 != 0)
-        .ok_or(f.invalid("ikinci işlem"))?;
+        .ok_or(f.invalid("second operation"))?;
     // Codes 0–5 work on vectors (dot products write one value), the others on scalars.
     let vector_load = |code: usize| code < 6;
     let vector_store = |code: usize| matches!(code, 0 | 3 | 4 | 5);
@@ -1036,7 +1036,7 @@ fn vdual(f: &Fields) -> Result<Inst, Error> {
         (3, 1) => &[Gpi(0), Unified, Gpi(2)],
         (3, 2) => &[Gpi(0), Gpi(1), Unified],
         (3, _) => &[Gpi(0), Gpi(1), Gpi(2)],
-        _ => return Err(f.invalid("kaynak düzeni")),
+        _ => return Err(f.invalid("source layout")),
     };
     let layout2: &[Slot] = match (n1, n2, config) {
         (1, 1, 0) => &[Gpi(0)],
@@ -1059,7 +1059,7 @@ fn vdual(f: &Fields) -> Result<Inst, Error> {
         (3, 1, 1) => &[Gpi(1)],
         (3, 1, 2) => &[Gpi(2)],
         (3, 1, _) => &[Unified],
-        _ => return Err(f.invalid("ikinci kaynak düzeni")),
+        _ => return Err(f.invalid("second source layout")),
     };
     let ty = if f.flag("type_f16") {
         Type::F16

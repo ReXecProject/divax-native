@@ -69,7 +69,7 @@ pub fn stay_awake() {
         NSActivityOptions::UserInitiated
             | NSActivityOptions::LatencyCritical
             | NSActivityOptions::IdleDisplaySleepDisabled,
-        ns_string!("oyun çalışıyor"),
+        ns_string!("game running"),
     );
     std::mem::forget(activity);
 }

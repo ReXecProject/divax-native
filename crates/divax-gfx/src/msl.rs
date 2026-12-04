@@ -73,11 +73,11 @@ impl Gen {
             Bank::SecAttr => 's',
             Bank::Output => 'o',
             Bank::Internal => 'i',
-            _ => return Err(unsupported("yazmaç bankası")),
+            _ => return Err(unsupported("register bank")),
         };
         let limit = if bank == Bank::Internal { 16 } else { 256 };
         if !(0..limit).contains(&n) {
-            return Err(format!("{bank:?} {n} yok"));
+            return Err(format!("{bank:?} {n} missing"));
         }
         self.used.insert((letter, n));
         Ok(format!("{letter}{n}"))
@@ -125,7 +125,7 @@ impl Gen {
             Chan::One => return Ok(Err(1.0)),
             Chan::Two => return Ok(Err(2.0)),
             Chan::Half => return Ok(Err(0.5)),
-            Chan::Undefined => return Err(unsupported("tanımsız swizzle")),
+            Chan::Undefined => return Err(unsupported("undefined swizzle")),
         };
         match op.bank {
             Bank::Constant => {
@@ -134,9 +134,9 @@ impl Gen {
                     Type::F32 | Type::U32 | Type::I32 if c == 1 => constants::F32_Y.get(n),
                     Type::F32 | Type::U32 | Type::I32 => constants::F32_X.get(n),
                     Type::F16 => constants::F16[c as usize].get(n),
-                    _ => return Err(unsupported("sabit türü")),
+                    _ => return Err(unsupported("constant type")),
                 };
-                let bits = bits.ok_or("sabit yok")?;
+                let bits = bits.ok_or("no constant")?;
                 let ty = if op.ty == Type::F16 { Type::F32 } else { op.ty };
                 Ok(Ok((format!("0x{bits:08x}u"), ty)))
             }
@@ -145,7 +145,7 @@ impl Gen {
             } else {
                 Ok((format!("{}u", op.num), op.ty))
             }),
-            Bank::Global => Err(unsupported("genel yazmaç")),
+            Bank::Global => Err(unsupported("global register")),
             _ => {
                 let (n, ty) = exec::Machine::place(op, shift);
                 Ok(Ok((self.read_bits(op.bank, n, c, ty)?, ty)))
@@ -195,7 +195,7 @@ impl Gen {
             .map(|(slot, s)| (*s, step(inst, s, slot, i, steps)))
             .collect();
         let get = |g: &mut Self, n: usize, lane: usize| -> Result<String, String> {
-            let (s, shift) = src.get(n).ok_or("eksik kaynak")?;
+            let (s, shift) = src.get(n).ok_or("missing source")?;
             g.float(s, lane, *shift)
         };
         let mut out: [String; 4] = std::array::from_fn(|_| "0.0f".to_string());
@@ -256,7 +256,7 @@ impl Gen {
         if let Op::Dual { first, second } = &inst.op {
             for (half, name) in [(first, "a"), (second, "b")] {
                 let Op::Alu { op, .. } = half.op else {
-                    return Err(unsupported("ikili işlem"));
+                    return Err(unsupported("dual-issue operation"));
                 };
                 self.alu(half, op, 0, steps, name)?;
             }
@@ -294,7 +294,7 @@ impl Gen {
                 }
                 Op::Move { select } => {
                     let (Some(d), Some(a)) = (dest, &inst.src[1]) else {
-                        return Err(unsupported("taşıma"));
+                        return Err(unsupported("move"));
                     };
                     for lane in lanes(mask) {
                         let float = a.ty.is_float();
@@ -310,7 +310,7 @@ impl Gen {
                         if let (Some(cond), Some(t), Some(b)) = (select, &inst.src[0], &inst.src[2])
                         {
                             if b.ty.is_float() != float {
-                                return Err(unsupported("karışık seçim"));
+                                return Err(unsupported("mixed select"));
                             }
                             let t = self.float(t, lane, shift(t, 0))?;
                             v = format!(
@@ -371,7 +371,7 @@ impl Gen {
                             Alu::And => Some("&"),
                             Alu::Or => Some("|"),
                             Alu::Xor => Some("^"),
-                            _ => return Err(unsupported("tamsayı testi")),
+                            _ => return Err(unsupported("integer test")),
                         };
                         match symbol {
                             None => (format!("{sign}({x})"), format!("{sign}({y})")),
@@ -387,7 +387,7 @@ impl Gen {
                     invert,
                 } => {
                     let (Some(d), Some(a)) = (dest, &inst.src[1]) else {
-                        return Err(unsupported("bit işlemi"));
+                        return Err(unsupported("bitwise operation"));
                     };
                     let x = self.int(a, 0, shift(a, 1))?;
                     let y = match (immediate, &inst.src[2]) {
@@ -401,7 +401,7 @@ impl Gen {
                             };
                             if *invert { format!("(~{v})") } else { v }
                         }
-                        _ => return Err(unsupported("bit işlemi")),
+                        _ => return Err(unsupported("bitwise operation")),
                     };
                     let v = match op {
                         Alu::And => format!("{x} & {y}"),
@@ -411,13 +411,13 @@ impl Gen {
                         Alu::Shr => format!("shr({x}, {y})"),
                         Alu::Asr => format!("uint(int({x}) >> min({y}, 31u))"),
                         Alu::Rol => format!("rotate(uint({x}), uint({y}))"),
-                        _ => return Err(unsupported("bit işlemi")),
+                        _ => return Err(unsupported("bitwise operation")),
                     };
                     self.store_bits(d, 0, shift(d, 3), &format!("({v})"))?;
                 }
                 Op::IMad { high, .. } => {
                     let (Some(d), [Some(a), Some(b), Some(c)]) = (dest, &inst.src) else {
-                        return Err(unsupported("tamsayı çarpma"));
+                        return Err(unsupported("integer multiply"));
                     };
                     let x = self.int(a, usize::from(high[0]), shift(a, 0))?;
                     let y = self.int(b, usize::from(high[1]), shift(b, 1))?;
@@ -426,10 +426,10 @@ impl Gen {
                 }
                 Op::Load { count, moe_expand } => {
                     let (Some(d), [Some(a), Some(b), Some(c)]) = (dest, &inst.src) else {
-                        return Err(unsupported("yükleme"));
+                        return Err(unsupported("load"));
                     };
                     if d.ty.size() != 4 {
-                        return Err(unsupported("yükleme biçimi"));
+                        return Err(unsupported("load format"));
                     }
                     let bias = if b.bank == Bank::Immediate {
                         0
@@ -448,12 +448,12 @@ impl Gen {
                 }
                 Op::Sample { dim, sb_mode, .. } => {
                     let (Some(d), Some(a), Some(s)) = (dest, &inst.src[0], &inst.src[1]) else {
-                        return Err(unsupported("örnekleme"));
+                        return Err(unsupported("sampling"));
                     };
                     if *sb_mode != 0 || !self.fragment {
-                        return Err(unsupported("örnekleme kipi"));
+                        return Err(unsupported("sampling mode"));
                     }
-                    let unit = *self.samplers.get(&s.num).ok_or("örnekleyici")?;
+                    let unit = *self.samplers.get(&s.num).ok_or("sampler")?;
                     self.units.insert(unit);
                     let u = self.float(a, 0, 0)?;
                     let v = if *dim > 1 {
@@ -464,7 +464,7 @@ impl Gen {
                     let cube = self.cubes >> unit & 1 != 0;
                     let at = match (*dim, cube) {
                         (3, true) => format!("float3({u}, {v}, {})", self.float(a, 2, 0)?),
-                        (3, false) | (_, true) => return Err(unsupported("küp dokusu")),
+                        (3, false) | (_, true) => return Err(unsupported("cube texture")),
                         _ => format!("float2({u}, {v})"),
                     };
                     let mut d = *d;
@@ -514,7 +514,7 @@ impl Gen {
         shift: &dyn Fn(&Operand, usize) -> i32,
     ) -> Result<(), String> {
         let (Some(d), Some(a)) = (&inst.dest, &inst.src[1]) else {
-            return Err(unsupported("dönüşüm"));
+            return Err(unsupported("conversion"));
         };
         let mut float = [false; 4];
         for lane in lanes(mask) {
@@ -573,14 +573,14 @@ impl Gen {
             usize::try_from(pc as i64 + i64::from(offset))
                 .ok()
                 .filter(|t| *t <= count)
-                .ok_or_else(|| "dal hedefi".to_string())
+                .ok_or_else(|| "branch target".to_string())
         };
         // Basic blocks start at branch targets and after branches.
         let mut leaders = BTreeSet::new();
         for (pc, inst) in code.0.iter().enumerate() {
             if let Op::Branch { offset, link } = inst.op {
                 if link {
-                    return Err(unsupported("bağlantılı dal"));
+                    return Err(unsupported("branch with link"));
                 }
                 leaders.insert(target(pc, offset)?);
                 leaders.insert(pc + 1);
@@ -609,12 +609,12 @@ impl Gen {
                 Pred::Always => None,
                 Pred::If(p) => Some(format!("q{p}")),
                 Pred::IfNot(p) => Some(format!("!q{p}")),
-                Pred::PerComponent => return Err(unsupported("bileşen yüklemi")),
+                Pred::PerComponent => return Err(unsupported("per-component predicate")),
             };
             match &inst.op {
                 Op::Smlsi { .. } | Op::Smbo { .. } => {
                     if guard.is_some() {
-                        return Err(unsupported("koşullu adım"));
+                        return Err(unsupported("conditional step"));
                     }
                     exec::set_steps(&inst.op, &mut steps);
                     continue;
@@ -640,7 +640,7 @@ impl Gen {
             if let Op::Branch { offset, .. } = inst.op {
                 let t = target(pc, offset)?;
                 if t < count && steps_at[t] != steps_at[pc] {
-                    return Err(unsupported("dalda değişen adımlar"));
+                    return Err(unsupported("steps that vary by branch"));
                 }
             }
         }
@@ -693,7 +693,7 @@ fn binary(op: Alu, a: &str, b: &str) -> Result<String, String> {
         Alu::Log => format!("log2({a})"),
         Alu::Exp => format!("texp({a})"),
         Alu::Mov => a.to_string(),
-        _ => return Err(format!("işlem {op:?}")),
+        _ => return Err(format!("operation {op:?}")),
     })
 }
 
@@ -775,11 +775,11 @@ pub fn vertex(program: &Program, code: &Code, layout: &VertexProgram) -> Result<
         else {
             continue;
         };
-        let ty = raster::type_of(p.kind).ok_or("öznitelik türü")?;
+        let ty = raster::type_of(p.kind).ok_or("attribute type")?;
         let stream = layout
             .streams
             .get(usize::from(a.stream))
-            .ok_or("akış düzeni")?;
+            .ok_or("stream layout")?;
         streams.insert(a.stream);
         let n = if stream.index_source & 2 != 0 {
             "0u"
@@ -809,7 +809,7 @@ pub fn vertex(program: &Program, code: &Code, layout: &VertexProgram) -> Result<
                     3 => format!("float(short({short}))"),
                     6 => format!("float({short}) / 65535.0f"),
                     7 => format!("fmax(float(short({short})) / 32767.0f, -1.0f)"),
-                    other => return Err(format!("öznitelik biçimi {other}")),
+                    other => return Err(format!("attribute format {other}")),
                 }
             } else if c == 3 {
                 "1.0f".into()
@@ -889,7 +889,7 @@ out.pos = float4(2.0f * w.x / view.size[0] - c.w, c.w - 2.0f * w.y / view.size[1
 pub fn fragment(program: &Program, code: &Code, natural_f16: u32) -> Result<Function, String> {
     let cubes = program.cubes();
     if program.flags & gxp::FLAG_FRAGCOLOR_USED != 0 {
-        return Err("programlanabilir karıştırma".into());
+        return Err("programmable blending".into());
     }
     let mut g = Gen {
         fragment: true,
@@ -966,8 +966,8 @@ pub fn fragment(program: &Program, code: &Code, natural_f16: u32) -> Result<Func
         g.body.push_str("}\n");
     }
     g.program(code, "discard_fragment(); return float4(0.0f);")?;
-    let (output, _) = program.fragment_output.ok_or("çıkış türü")?;
-    let ty = raster::type_of(output).ok_or("çıkış türü")?;
+    let (output, _) = program.fragment_output.ok_or("output type")?;
+    let ty = raster::type_of(output).ok_or("output type")?;
     let bank = if program.flags & gxp::FLAG_NATIVECOLOR_USED != 0 {
         Bank::Output
     } else {

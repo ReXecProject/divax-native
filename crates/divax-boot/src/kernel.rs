@@ -101,7 +101,7 @@ pub(crate) fn spawn_guest(
                 Ok(()) => new.r[0],
                 Err(Stop::ThreadExit { status }) => status,
                 Err(stop) => {
-                    eprintln!("[{name}] durdu: {stop}");
+                    eprintln!("[{name}] stopped: {stop}");
                     divax_native::ult::SCE_ULT_ERROR_STATE
                 }
             };
@@ -254,7 +254,7 @@ pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_p
                 Ok(()) => new.r[0],
                 Err(Stop::ThreadExit { status }) => status,
                 Err(stop) => {
-                    eprintln!("[thread {name} 0x{uid:x}] durdu: {stop}");
+                    eprintln!("[thread {name} 0x{uid:x}] stopped: {stop}");
                     0x8002_8000
                 }
             };
@@ -344,7 +344,7 @@ pub(crate) fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32>
                 cpu.r[13] = stack + 0x4000 - 16;
                 cpu.r[0] = data;
                 if let Err(stop) = exec::run(&mut cpu, &mut mem, callback) {
-                    eprintln!("[SceGxmDisplayQueue] durdu: {stop}");
+                    eprintln!("[SceGxmDisplayQueue] stopped: {stop}");
                     crate::gxm::display_entry_done();
                     break;
                 }

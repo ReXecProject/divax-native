@@ -78,7 +78,7 @@ mod tests {
         let map = NidMap::parse(
             "SceAVConfig\t0235CA9E\tsceAVConfigHdmiCecCmdOneTouchPlay\n\
              SceKernelThreadMgr\t6E1E4D72\tsceKernelCreateThread\n\
-             bozuk satır\n",
+             broken line\n",
         );
         assert_eq!(map.len(), 2);
         assert_eq!(

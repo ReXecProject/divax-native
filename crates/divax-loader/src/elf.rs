@@ -70,21 +70,21 @@ impl Elf32 {
 
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         if bytes.len() < ELF_HEADER_SIZE {
-            return Err(Error::Truncated("ELF başlığı 0x34 bayttan kısa"));
+            return Err(Error::Truncated("ELF header shorter than 0x34 bytes"));
         }
         if &bytes[..4] != b"\x7fELF" {
-            return Err(Error::NotElf("sihirli sayı 7f 45 4c 46 değil"));
+            return Err(Error::NotElf("magic is not 7f 45 4c 46"));
         }
         if bytes[4] != 1 {
-            return Err(Error::NotElf("ELF sınıfı 32 bit değil"));
+            return Err(Error::NotElf("ELF class is not 32-bit"));
         }
         if bytes[5] != 1 {
-            return Err(Error::NotElf("little-endian değil"));
+            return Err(Error::NotElf("not little-endian"));
         }
         let machine = u16_at(&bytes, 18).ok_or(Error::Truncated("e_machine"))?;
         if machine != EM_ARM {
             return Err(Error::Format(format!(
-                "makine {machine}, ARM (40) bekleniyordu"
+                "machine {machine}, expected ARM (40)"
             )));
         }
         let entry = u32_at(&bytes, 24).ok_or(Error::Truncated("e_entry"))?;
@@ -92,15 +92,17 @@ impl Elf32 {
         let phentsize = u16_at(&bytes, 42).ok_or(Error::Truncated("e_phentsize"))? as usize;
         let phnum = u16_at(&bytes, 44).ok_or(Error::Truncated("e_phnum"))? as usize;
         if phnum == 0 {
-            return Err(Error::Format("program başlığı yok".into()));
+            return Err(Error::Format("no program headers".into()));
         }
         if phentsize < PROGRAM_HEADER_SIZE {
             return Err(Error::Format(format!(
-                "program başlığı {phentsize} bayt, en az {PROGRAM_HEADER_SIZE} olmalı"
+                "program header is {phentsize} bytes, needs at least {PROGRAM_HEADER_SIZE}"
             )));
         }
         if phoff + phnum * phentsize > bytes.len() {
-            return Err(Error::Truncated("program başlığı tablosu dosyanın dışında"));
+            return Err(Error::Truncated(
+                "program header table lies outside the file",
+            ));
         }
 
         let mut segments = Vec::with_capacity(phnum);
@@ -113,7 +115,7 @@ impl Elf32 {
             let memsz = u32_at(&bytes, at + 20).ok_or(Error::Truncated("p_memsz"))? as usize;
             let flags = u32_at(&bytes, at + 24).ok_or(Error::Truncated("p_flags"))?;
             if kind == PT_LOAD && offset + filesz > bytes.len() {
-                return Err(Error::Truncated("yüklenebilir segment dosyanın dışında"));
+                return Err(Error::Truncated("loadable segment lies outside the file"));
             }
             segments.push(Segment {
                 kind,
@@ -249,14 +251,17 @@ mod tests {
 
     #[test]
     fn parses_segments_and_resolves_link_addresses() {
-        let elf = Elf32::parse(sample_elf()).expect("ayrışmalı");
+        let elf = Elf32::parse(sample_elf()).expect("should parse");
         assert_eq!(elf.entry, 0x40);
         assert_eq!(elf.loads().count(), 2);
         assert_eq!(elf.module_info_address(), Some(0x8100_0040));
         assert_eq!(elf.text(), Some((0x8100_0000, 0x8100_0100)));
         assert_eq!(elf.u32(0x8100_0040), Some(0xdead_beef));
         assert_eq!(elf.cstr(0x8100_0050).as_deref(), Some("eboot"));
-        assert!(elf.u32(0x8100_0100).is_none(), "segment dışı okunmamalı");
+        assert!(
+            elf.u32(0x8100_0100).is_none(),
+            "must not read outside a segment"
+        );
     }
 
     #[test]

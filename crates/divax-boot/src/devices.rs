@@ -563,7 +563,7 @@ pub(crate) fn wait_vblank(count: u32) {
         let back = boot_time().elapsed().as_nanos() as u64;
         let work = now.saturating_sub(RETURNED.swap(back, Ordering::Relaxed));
         eprintln!(
-            "[vblank] t={:.4} iş={:.2} geç={:.2} film={}",
+            "[vblank] t={:.4} work={:.2} late={:.2} movie={}",
             back as f64 / 1e9,
             work as f64 / 1e6,
             back.saturating_sub(target) as f64 / 1e6,
@@ -585,13 +585,13 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
             MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
         }
         if crate::video::trace_video() && crate::video::movie_playing(now_ns) {
-            eprintln!("[kare] t={:.4}", now_ns as f64 / 1e9);
+            eprintln!("[frame] t={:.4}", now_ns as f64 / 1e9);
         }
         let word = |i: u32| mem.read_u32(param + 4 * i).unwrap_or(0);
         let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 {
             eprintln!(
-                "[display] ilk kare: 0x{:08x}, {}x{}, satır {} piksel, biçim 0x{:x} ({:.2} s)",
+                "[display] first frame: 0x{:08x}, {}x{}, row {} pixels, format 0x{:x} ({:.2} s)",
                 word(1),
                 word(4),
                 word(5),
@@ -600,7 +600,7 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
                 boot_time().elapsed().as_secs_f32()
             );
         } else if n.is_power_of_two() {
-            eprintln!("[display] {n} kare");
+            eprintln!("[display] {n} frames");
         }
     }
     0

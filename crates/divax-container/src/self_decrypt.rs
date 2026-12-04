@@ -55,7 +55,7 @@ pub struct DecryptedElf {
 /// Decrypt a SELF into its ELF. `klicensee` is required only for NPDRM executables.
 pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf> {
     if raw.len() < HEADER_REGION || &raw[..4] != SELF_MAGIC {
-        return Err(Error::Pkg("SELF imzası yok".into()));
+        return Err(Error::Pkg("no SELF signature".into()));
     }
 
     let u32_at = |offset: usize| {
@@ -75,21 +75,21 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
     let version = u32_at(4);
     if version != 3 {
         return Err(Error::Pkg(format!(
-            "SELF başlık sürümü {version} (3 bekleniyordu)"
+            "SELF header version {version} (expected 3)"
         )));
     }
     let key_revision = raw[9];
     let sce_type = u16::from_le_bytes([raw[10], raw[11]]);
     if sce_type != 1 {
-        return Err(Error::Pkg(format!(
-            "SCE türü {sce_type}, SELF bekleniyordu"
-        )));
+        return Err(Error::Pkg(format!("SCE type {sce_type}, expected SELF")));
     }
     let metadata_offset = u32_at(12) as usize;
     let header_length = u64_at(16) as usize;
     let elf_size = u64_at(24) as usize;
     if header_length > raw.len() || metadata_offset + 48 > header_length {
-        return Err(Error::Pkg("SELF başlık uzunluğu dosyayla uyuşmuyor".into()));
+        return Err(Error::Pkg(
+            "the SELF header length does not match the file".into(),
+        ));
     }
 
     let appinfo_offset = u64_at(SELF_HEADER_OFFSET + 8 * 3) as usize;
@@ -100,7 +100,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
     let control_info_length = u64_at(SELF_HEADER_OFFSET + 8 * 10) as usize;
 
     if appinfo_offset + 32 > raw.len() || elf_offset + ELF_HEADER_SIZE > raw.len() {
-        return Err(Error::Pkg("SELF başlığı dosyanın dışına çıkıyor".into()));
+        return Err(Error::Pkg("the SELF header runs past the file".into()));
     }
     let self_type = u32_at(appinfo_offset + 12);
     let sys_version = u64_at(appinfo_offset + 16);
@@ -109,14 +109,14 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
 
     if &raw[elf_offset..elf_offset + 4] != b"\x7fELF" {
         return Err(Error::Pkg(
-            "gömülü ELF başlığı bulunamadı — SELF düzeni beklenenden farklı".into(),
+            "embedded ELF header not found — unexpected SELF layout".into(),
         ));
     }
     let program_headers = u16::from_le_bytes([raw[elf_offset + 44], raw[elf_offset + 45]]) as usize;
     let ph_entry_size = u16::from_le_bytes([raw[elf_offset + 42], raw[elf_offset + 43]]) as usize;
     if ph_entry_size != ELF_PROGRAM_HEADER_SIZE {
         return Err(Error::Pkg(format!(
-            "ELF program başlığı boyutu {ph_entry_size} (32 bekleniyordu)"
+            "ELF program header size {ph_entry_size} (expected 32)"
         )));
     }
 
@@ -124,7 +124,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
         .map(|index| {
             let at = phdr_offset + index * ELF_PROGRAM_HEADER_SIZE;
             if at + ELF_PROGRAM_HEADER_SIZE > raw.len() {
-                return Err(Error::Pkg("program başlığı dosyanın dışında".into()));
+                return Err(Error::Pkg("program header lies outside the file".into()));
             }
             let mut fields = [0u32; 8];
             for (slot, field) in fields.iter_mut().enumerate() {
@@ -135,7 +135,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
         .collect::<Result<_>>()?;
 
     if segment_info_offset + program_headers * SEGMENT_INFO_SIZE > raw.len() {
-        return Err(Error::Pkg("segment bilgileri dosyanın dışında".into()));
+        return Err(Error::Pkg("segment info lies outside the file".into()));
     }
 
     // Segment info: offset(u64), size(u64), compressed, _, plaintext, _.
@@ -167,7 +167,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
     };
     if !segments.is_empty() && segments.len() != program_headers {
         return Err(Error::Pkg(format!(
-            "metadata {} şifreli bölüm diyor, ELF'te {program_headers} program başlığı var",
+            "the metadata lists {} encrypted sections, the ELF has {program_headers} program headers",
             segments.len()
         )));
     }
@@ -176,12 +176,12 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
     out[..ELF_HEADER_SIZE].copy_from_slice(&raw[elf_offset..elf_offset + ELF_HEADER_SIZE]);
     let phdr_end = phdr_offset + program_headers * ELF_PROGRAM_HEADER_SIZE;
     if phdr_end > raw.len() {
-        return Err(Error::Pkg("program başlıkları dosyanın dışında".into()));
+        return Err(Error::Pkg("program headers lie outside the file".into()));
     }
     let phdr_target = u32_at(elf_offset + 28) as usize;
     if phdr_target + program_headers * ELF_PROGRAM_HEADER_SIZE > out.len() {
         return Err(Error::Pkg(
-            "program başlıkları çıktı ELF'ine sığmıyor".into(),
+            "program headers do not fit the output ELF".into(),
         ));
     }
     out[phdr_target..phdr_target + program_headers * ELF_PROGRAM_HEADER_SIZE]
@@ -195,7 +195,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
             segments[index].program_index as usize
         };
         if slot >= program_headers {
-            return Err(Error::Pkg("segment indeksi aralık dışında".into()));
+            return Err(Error::Pkg("segment index out of range".into()));
         }
         let p_offset = phdrs[slot][1] as usize;
         let p_filesz = phdrs[slot][4] as usize;
@@ -206,7 +206,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
         let offset = seg_offset(slot);
         let size = seg_size(slot);
         if offset + size > raw.len() {
-            return Err(Error::Pkg("segment verisi dosyanın dışında".into()));
+            return Err(Error::Pkg("segment data lies outside the file".into()));
         }
         let mut data = raw[offset..offset + size].to_vec();
 
@@ -223,18 +223,18 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
             data = inflate(&data)?;
         } else if compression != COMPRESSION_NONE {
             return Err(Error::Pkg(format!(
-                "segment {slot}: bilinmeyen sıkıştırma {compression}"
+                "segment {slot}: unknown compression {compression}"
             )));
         }
 
         if data.len() != p_filesz {
             return Err(Error::Pkg(format!(
-                "segment {slot}: çözülen boyut {} , ELF p_filesz {p_filesz}",
+                "segment {slot}: decoded size {}, ELF p_filesz {p_filesz}",
                 data.len()
             )));
         }
         if p_offset + p_filesz > out.len() {
-            return Err(Error::Pkg("segment çıktı ELF'inin dışına taşıyor".into()));
+            return Err(Error::Pkg("segment runs past the output ELF".into()));
         }
         out[p_offset..p_offset + p_filesz].copy_from_slice(&data);
     }
@@ -244,7 +244,7 @@ pub fn decrypt(raw: &[u8], klicensee: Option<&[u8; 16]>) -> Result<DecryptedElf>
             let got: [u8; 32] = Sha256::digest(&out).into();
             if got != expected {
                 return Err(Error::Pkg(
-                    "çözülen ELF, SELF'in kendi SHA-256 özetiyle uyuşmuyor".into(),
+                    "the decrypted ELF does not match the SELF's own SHA-256 digest".into(),
                 ));
             }
             true
@@ -293,25 +293,25 @@ fn read_segments(
 ) -> Result<Vec<Segment>> {
     let body = &raw[metadata_offset + 48..header_length];
     if body.len() < METADATA_INFO_SIZE {
-        return Err(Error::Pkg("metadata bloğu çok kısa".into()));
+        return Err(Error::Pkg("metadata block too short".into()));
     }
 
     let npdrm = self_type == SELF_TYPE_APP;
     let info = decrypt_metadata_info(body, key_revision, sys_version, self_type, klicensee, npdrm)?;
 
-    let seg_key: [u8; 16] = info[..16].try_into().expect("16 bayt");
-    let seg_iv: [u8; 16] = info[32..48].try_into().expect("16 bayt");
+    let seg_key: [u8; 16] = info[..16].try_into().expect("16 bytes");
+    let seg_iv: [u8; 16] = info[32..48].try_into().expect("16 bytes");
     let padding_zero = info[16..32].iter().all(|b| *b == 0) && info[48..64].iter().all(|b| *b == 0);
     if !padding_zero {
         return Err(Error::Pkg(
-            "metadata dolgusu sıfır değil — SELF anahtarı uyuşmuyor".into(),
+            "metadata padding is not zero — the SELF key does not match".into(),
         ));
     }
 
     let rest = body[METADATA_INFO_SIZE..].to_vec();
     let rest = cbc_decrypt_128(&seg_key, &seg_iv, &rest);
     if rest.len() < METADATA_HEADER_SIZE {
-        return Err(Error::Pkg("metadata başlığı eksik".into()));
+        return Err(Error::Pkg("metadata header missing".into()));
     }
     let section_count = u32::from_le_bytes([rest[12], rest[13], rest[14], rest[15]]) as usize;
     let key_count = u32::from_le_bytes([rest[16], rest[17], rest[18], rest[19]]) as usize;
@@ -319,7 +319,7 @@ fn read_segments(
     let section_start = METADATA_HEADER_SIZE;
     let vault_start = section_start + section_count * METADATA_SECTION_SIZE;
     if vault_start + key_count * 16 > rest.len() {
-        return Err(Error::Pkg("metadata bölümleri dosyanın dışında".into()));
+        return Err(Error::Pkg("metadata sections lie outside the file".into()));
     }
 
     let mut segments = Vec::new();
@@ -341,7 +341,7 @@ fn read_segments(
         let key_index = read_u32(36) as usize;
         let iv_index = read_u32(40) as usize;
         if key_index >= key_count || iv_index >= key_count {
-            return Err(Error::Pkg("metadata anahtar indeksi aralık dışında".into()));
+            return Err(Error::Pkg("metadata key index out of range".into()));
         }
         let mut key = [0u8; 16];
         key.copy_from_slice(&rest[vault_start + 16 * key_index..vault_start + 16 * key_index + 16]);
@@ -382,20 +382,20 @@ fn decrypt_metadata_info(
     let mut encrypted = body[..METADATA_INFO_SIZE].to_vec();
     if npdrm {
         let licence = klicensee.ok_or_else(|| {
-            Error::Pkg("bu SELF NPDRM ile sarılmış; 16 baytlık klicensee gerekli".into())
+            Error::Pkg("this SELF is NPDRM-wrapped; a 16-byte klicensee is needed".into())
         })?;
         let npdrm_revision = u8::from(key_revision >= 2);
-        let key = npdrm_key(npdrm_revision)
-            .ok_or_else(|| Error::Pkg("NPDRM anahtarı tanımlı değil".into()))?;
+        let key =
+            npdrm_key(npdrm_revision).ok_or_else(|| Error::Pkg("no NPDRM key defined".into()))?;
         let title_key = cbc_decrypt_128(&key, &[0u8; 16], licence);
         if title_key.len() < 16 {
-            return Err(Error::Pkg("başlık anahtarı türetilemedi".into()));
+            return Err(Error::Pkg("cannot derive the title key".into()));
         }
-        let title_key: [u8; 16] = title_key[..16].try_into().expect("16 bayt");
+        let title_key: [u8; 16] = title_key[..16].try_into().expect("16 bytes");
         encrypted = cbc_decrypt_128(&title_key, &[0u8; 16], &encrypted);
     }
 
-    let mut last_problem = String::from("metadata anahtarı bulunamadı");
+    let mut last_problem = String::from("metadata key not found");
     for candidate in candidates {
         let plain = cbc_decrypt_256(&candidate.key(), &candidate.iv(), &encrypted);
         if plain.len() < METADATA_INFO_SIZE {
@@ -409,7 +409,7 @@ fn decrypt_metadata_info(
             return Ok(out);
         }
         last_problem = format!(
-            "metadata anahtarı (rev {}, sysver {sys_version:#x}) dolguyu doğrulamadı",
+            "metadata key (rev {}, sysver {sys_version:#x}) did not verify the padding",
             candidate.key_revision
         );
     }
@@ -417,12 +417,12 @@ fn decrypt_metadata_info(
 }
 
 fn cbc_decrypt_128(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("AES-128 anahtarı 16 bayt");
+    let cipher = Aes128::new_from_slice(key).expect("an AES-128 key is 16 bytes");
     cbc_decrypt_with(|block| cipher.decrypt_block(block.into()), iv, data)
 }
 
 fn cbc_decrypt_256(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes256::new_from_slice(key).expect("AES-256 anahtarı 32 bayt");
+    let cipher = Aes256::new_from_slice(key).expect("an AES-256 key is 32 bytes");
     cbc_decrypt_with(|block| cipher.decrypt_block(block.into()), iv, data)
 }
 
@@ -456,7 +456,7 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
-        .map_err(|error| Error::Pkg(format!("segment sıkıştırması açılamadı: {error}")))?;
+        .map_err(|error| Error::Pkg(format!("cannot decompress the segment: {error}")))?;
     Ok(out)
 }
 
@@ -464,7 +464,7 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>> {
 fn read_digest(raw: &[u8], offset: usize, length: usize) -> Result<Option<[u8; 32]>> {
     let end = offset
         .checked_add(length)
-        .ok_or_else(|| Error::Pkg("kontrol bilgisi konumu taştı".into()))?;
+        .ok_or_else(|| Error::Pkg("control info offset overflows".into()))?;
     if length == 0 || end > raw.len() {
         return Ok(None);
     }
@@ -605,7 +605,7 @@ mod tests {
         let digest: [u8; 32] = Sha256::digest(&elf).into();
         let self_bytes = build_plain_self(&elf, digest);
 
-        let out = decrypt(&self_bytes, None).expect("çözülmeli");
+        let out = decrypt(&self_bytes, None).expect("should decrypt");
         assert!(out.digest_verified);
         assert_eq!(out.segments, 1);
         assert_eq!(out.compressed_segments, 0);

@@ -46,7 +46,7 @@ pub type Sfo = BTreeMap<String, Value>;
 /// Parse a `param.sfo` buffer.
 pub fn parse(data: &[u8]) -> Result<Sfo> {
     if data.len() < HEADER_SIZE {
-        return Err(Error::Sfo("dosya bir SFO başlığından kısa".into()));
+        return Err(Error::Sfo("the file is shorter than an SFO header".into()));
     }
     let word = |offset: usize| -> u32 {
         u32::from_le_bytes([
@@ -59,7 +59,7 @@ pub fn parse(data: &[u8]) -> Result<Sfo> {
     let magic = word(0);
     if magic != SFO_MAGIC {
         return Err(Error::Sfo(format!(
-            "bayt sırası hatalı (0x{magic:08X}, 0x{SFO_MAGIC:08X} bekleniyordu)"
+            "wrong byte order (0x{magic:08X}, expected 0x{SFO_MAGIC:08X})"
         )));
     }
     let key_table_start = word(8) as usize;
@@ -68,9 +68,9 @@ pub fn parse(data: &[u8]) -> Result<Sfo> {
 
     let index_end = HEADER_SIZE
         .checked_add(count.saturating_mul(INDEX_ENTRY_SIZE))
-        .ok_or_else(|| Error::Sfo("girdi sayısı taşdı".into()))?;
+        .ok_or_else(|| Error::Sfo("entry count overflows".into()))?;
     if index_end > data.len() {
-        return Err(Error::Sfo("girdi tablosu dosyanın dışına çıkıyor".into()));
+        return Err(Error::Sfo("the entry table runs past the file".into()));
     }
 
     let entries: Vec<(usize, u16, usize, usize)> = (0..count)
@@ -97,34 +97,32 @@ pub fn parse(data: &[u8]) -> Result<Sfo> {
     for (index, (key_offset, format, length, data_offset)) in entries.iter().enumerate() {
         let key_end = key_offsets[index + 1];
         if key_end <= *key_offset {
-            return Err(Error::Sfo(format!("{index}. anahtarın uzunluğu geçersiz")));
+            return Err(Error::Sfo(format!("key {index} has an invalid length")));
         }
         let key_start = key_table_start
             .checked_add(*key_offset)
-            .ok_or_else(|| Error::Sfo("anahtar konumu taştı".into()))?;
+            .ok_or_else(|| Error::Sfo("key offset overflows".into()))?;
         let key_stop = key_table_start + key_end - 1; // drop the terminating NUL
         if key_stop > data.len() || key_start > key_stop {
-            return Err(Error::Sfo(format!(
-                "{index}. anahtar dosyanın dışına çıkıyor"
-            )));
+            return Err(Error::Sfo(format!("key {index} runs past the file")));
         }
         let key = String::from_utf8_lossy(&data[key_start..key_stop]).into_owned();
 
         let value_start = data_table_start
             .checked_add(*data_offset)
-            .ok_or_else(|| Error::Sfo("değer konumu taştı".into()))?;
+            .ok_or_else(|| Error::Sfo("value offset overflows".into()))?;
         let value_end = value_start
             .checked_add(*length)
-            .ok_or_else(|| Error::Sfo("değer uzunluğu taştı".into()))?;
+            .ok_or_else(|| Error::Sfo("value length overflows".into()))?;
         if value_end > data.len() {
-            return Err(Error::Sfo(format!("{key}: değer dosyanın dışına çıkıyor")));
+            return Err(Error::Sfo(format!("{key}: the value runs past the file")));
         }
         let raw = &data[value_start..value_end];
 
         let value = match *format {
             FORMAT_UINT32 => {
                 if raw.len() < 4 {
-                    return Err(Error::Sfo(format!("{key}: u32 değeri kısa")));
+                    return Err(Error::Sfo(format!("{key}: u32 value too short")));
                 }
                 Value::Int(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
             }
@@ -135,7 +133,7 @@ pub fn parse(data: &[u8]) -> Result<Sfo> {
             }
             other => {
                 return Err(Error::Sfo(format!(
-                    "{key}: bilinmeyen veri biçimi 0x{other:04X}"
+                    "{key}: unknown data format 0x{other:04X}"
                 )));
             }
         };

@@ -109,10 +109,10 @@ impl ModuleInfo {
     pub fn read(elf: &Elf32) -> Result<Self> {
         let address = elf
             .module_info_address()
-            .ok_or_else(|| Error::Format("e_entry geçerli bir segment göstermiyor".into()))?;
+            .ok_or_else(|| Error::Format("e_entry does not point into a valid segment".into()))?;
         let block = elf
             .read(address, MODULE_INFO_SIZE)
-            .ok_or(Error::Truncated("modül bilgisi bloğu okunamadı"))?;
+            .ok_or(Error::Truncated("cannot read the module info block"))?;
         let attribute = u16::from_le_bytes([block[0], block[1]]);
         let version = u16::from_le_bytes([block[2], block[3]]);
         let raw_name = &block[4..4 + NAME_LEN];
@@ -131,7 +131,7 @@ impl ModuleInfo {
 
         let segment = elf
             .module_info_segment()
-            .ok_or_else(|| Error::Format("modül bilgisi segmenti yok".into()))?;
+            .ok_or_else(|| Error::Format("no module info segment".into()))?;
         let exports = read_exports(elf, segment.vaddr, export_range)?;
         let imports = read_imports(elf, segment.vaddr, import_range)?;
 
@@ -190,38 +190,30 @@ fn read_exports(elf: &Elf32, base: u32, range: (u32, u32)) -> Result<Vec<Export>
         if at >= end {
             break;
         }
-        let size = elf
-            .u16(at)
-            .ok_or(Error::Truncated("dışa aktarım girdisi"))? as u32;
+        let size = elf.u16(at).ok_or(Error::Truncated("export entry"))? as u32;
         if size == 0 {
             break;
         }
         if size < 0x20 {
             return Err(Error::Format(format!(
-                "dışa aktarım girdisi {size:#x} bayt, en az 0x20 olmalı"
+                "export entry is {size:#x} bytes, needs at least 0x20"
             )));
         }
-        let functions = elf
-            .u16(at + 6)
-            .ok_or(Error::Truncated("dışa aktarım sayısı"))? as usize;
-        let variables = elf
-            .u16(at + 8)
-            .ok_or(Error::Truncated("dışa aktarım sayısı"))? as usize;
+        let functions = elf.u16(at + 6).ok_or(Error::Truncated("export count"))? as usize;
+        let variables = elf.u16(at + 8).ok_or(Error::Truncated("export count"))? as usize;
         let library = match elf.u32(at + 0x14) {
             Some(0) | None => None,
             Some(name) => elf.cstr(name),
         };
-        let nids = elf.u32(at + 0x18).ok_or(Error::Truncated("NID tablosu"))?;
-        let entries = elf
-            .u32(at + 0x1C)
-            .ok_or(Error::Truncated("girdi tablosu"))?;
+        let nids = elf.u32(at + 0x18).ok_or(Error::Truncated("NID table"))?;
+        let entries = elf.u32(at + 0x1C).ok_or(Error::Truncated("entry table"))?;
         for index in 0..functions + variables {
             let nid = elf
                 .u32(nids.wrapping_add(index as u32 * 4))
                 .ok_or(Error::Truncated("NID"))?;
             let address = elf
                 .u32(entries.wrapping_add(index as u32 * 4))
-                .ok_or(Error::Truncated("girdi adresi"))?;
+                .ok_or(Error::Truncated("entry address"))?;
             exports.push(Export {
                 library: library.clone(),
                 nid,
@@ -246,48 +238,44 @@ fn read_imports(elf: &Elf32, base: u32, range: (u32, u32)) -> Result<Vec<ImportL
         if at >= end {
             break;
         }
-        let size = elf.u16(at).ok_or(Error::Truncated("içe aktarım girdisi"))? as u32;
+        let size = elf.u16(at).ok_or(Error::Truncated("import entry"))? as u32;
         if size == 0 {
             break;
         }
-        let functions = elf
-            .u16(at + 6)
-            .ok_or(Error::Truncated("içe aktarım sayısı"))? as usize;
-        let variables = elf
-            .u16(at + 8)
-            .ok_or(Error::Truncated("içe aktarım sayısı"))? as usize;
+        let functions = elf.u16(at + 6).ok_or(Error::Truncated("import count"))? as usize;
+        let variables = elf.u16(at + 8).ok_or(Error::Truncated("import count"))? as usize;
         // Two spellings: games ship 0x34-byte entries, some system modules the compact 0x24 one.
         let fields = match size {
             0x34 => (0x10, 0x14, 0x1C, 0x20, 0x24, 0x28),
             0x24 => (0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20),
             other => {
                 return Err(Error::Format(format!(
-                    "içe aktarım girdisi {other:#x} bayt: 0x24 ya da 0x34 bekleniyordu"
+                    "import entry is {other:#x} bytes: expected 0x24 or 0x34"
                 )));
             }
         };
         let (nid_at, name_at, fn_nids, fn_stubs, var_nids, var_tables) = fields;
         let library_nid = elf
             .u32(at + nid_at)
-            .ok_or(Error::Truncated("kitaplık NID'i"))?;
+            .ok_or(Error::Truncated("library NID"))?;
         let library = elf
             .u32(at + name_at)
             .and_then(|name| elf.cstr(name))
             .unwrap_or_else(|| format!("lib_{library_nid:08X}"));
         let fn_nids = elf
             .u32(at + fn_nids)
-            .ok_or(Error::Truncated("fonksiyon NID tablosu"))?;
+            .ok_or(Error::Truncated("function NID table"))?;
         let fn_stubs = elf
             .u32(at + fn_stubs)
-            .ok_or(Error::Truncated("fonksiyon stub tablosu"))?;
+            .ok_or(Error::Truncated("function stub table"))?;
         let mut imported = Vec::with_capacity(functions.min(1024));
         for index in 0..functions.min(1024) {
             let nid = elf
                 .u32(fn_nids.wrapping_add(index as u32 * 4))
-                .ok_or(Error::Truncated("fonksiyon NID'i"))?;
+                .ok_or(Error::Truncated("function NID"))?;
             let stub = elf
                 .u32(fn_stubs.wrapping_add(index as u32 * 4))
-                .ok_or(Error::Truncated("fonksiyon stub'ı"))?;
+                .ok_or(Error::Truncated("function stub"))?;
             imported.push(ImportFunction { nid, stub });
         }
         let mut variable_nids = Vec::with_capacity(variables.min(1024));
@@ -321,6 +309,6 @@ fn read_imports(elf: &Elf32, base: u32, range: (u32, u32)) -> Result<Vec<ImportL
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
     let raw = bytes
         .get(at..at + 4)
-        .ok_or(Error::Truncated("modül bilgisi alanı"))?;
+        .ok_or(Error::Truncated("module info field"))?;
     Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }

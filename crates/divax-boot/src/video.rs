@@ -287,7 +287,7 @@ mod vt {
         if status != 0 || image_buffer.is_null() {
             if status != 0 && !sink.logged_err {
                 sink.logged_err = true;
-                eprintln!("[video] VideoToolbox kare hatası: {status}");
+                eprintln!("[video] VideoToolbox frame error: {status}");
             }
             return;
         }
@@ -398,7 +398,7 @@ mod vt {
             if status != 0 || desc.is_null() {
                 if !self.logged_err {
                     self.logged_err = true;
-                    eprintln!("[video] H.264 parametre seti hatası: {status}");
+                    eprintln!("[video] H.264 parameter set error: {status}");
                 }
                 return false;
             }
@@ -439,7 +439,7 @@ mod vt {
                 unsafe { CFRelease(desc) };
                 if !self.logged_err {
                     self.logged_err = true;
-                    eprintln!("[video] VideoToolbox oturumu açılamadı: {st}");
+                    eprintln!("[video] cannot open a VideoToolbox session: {st}");
                 }
                 return false;
             }
@@ -499,7 +499,7 @@ mod vt {
             if st != 0 || bb.is_null() {
                 if !self.logged_err {
                     self.logged_err = true;
-                    eprintln!("[video] CMBlockBufferCreateWithMemoryBlock hata: {st}");
+                    eprintln!("[video] CMBlockBufferCreateWithMemoryBlock error: {st}");
                 }
                 return self.pop_frame();
             }
@@ -508,7 +508,7 @@ mod vt {
             if st != 0 {
                 if !self.logged_err {
                     self.logged_err = true;
-                    eprintln!("[video] CMBlockBufferReplaceDataBytes hata: {st}");
+                    eprintln!("[video] CMBlockBufferReplaceDataBytes error: {st}");
                 }
                 unsafe { CFRelease(bb) };
                 return self.pop_frame();
@@ -551,7 +551,7 @@ mod vt {
             if st != 0 || sb.is_null() {
                 if !self.logged_err {
                     self.logged_err = true;
-                    eprintln!("[video] CMSampleBufferCreateReady hata: {st}");
+                    eprintln!("[video] CMSampleBufferCreateReady error: {st}");
                 }
                 return self.pop_frame();
             }
@@ -564,7 +564,7 @@ mod vt {
             if st != 0 && !self.logged_err {
                 self.logged_err = true;
                 eprintln!(
-                    "[video] VTDecompressionSessionDecodeFrame hata: {st} (es={} B)",
+                    "[video] VTDecompressionSessionDecodeFrame error: {st} (es={} B)",
                     es.len()
                 );
             }
@@ -821,7 +821,7 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
                 let n = SHOWN.fetch_add(1, Ordering::Relaxed);
                 if n < 40 || n.is_multiple_of(60) {
                     eprintln!(
-                        "[video] çıkış {n} sırası {} t={:.4}",
+                        "[video] output {n} order {} t={:.4}",
                         f.pts.1,
                         crate::devices::boot_time().elapsed().as_secs_f32()
                     );

@@ -1210,7 +1210,7 @@ pub(crate) fn display_entry_done() {
     g.frames_queued += 1;
     display_shown().notify_all();
     if g.frames_queued == 1 {
-        eprintln!("[gxm] ilk kare görüntüleme kuyruğundan geçti");
+        eprintln!("[gxm] the first frame passed the display queue");
     }
 }
 

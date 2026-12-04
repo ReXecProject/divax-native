@@ -199,7 +199,7 @@ pub fn compare(args: &[String]) -> ExitCode {
         );
         if let Some(out) = &options.out {
             let _ = std::fs::create_dir_all(out);
-            for (name, data) in [("yazilim", &a), ("gpu", &b)] {
+            for (name, data) in [("software", &a), ("gpu", &b)] {
                 let file = out.join(format!("{}_{address:08x}_{name}.png", frame.index));
                 if let Err(e) =
                     divax_gfx::png::encode(w, h, data).and_then(|b| std::fs::write(file, b))

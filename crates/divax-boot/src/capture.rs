@@ -236,7 +236,9 @@ fn wait_done(index: u64) {
         if now >= deadline {
             static ONCE: AtomicBool = AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
-                eprintln!("[gxm] kare {index}: GPU 250 ms içinde bitirmedi, beklenmeden devam");
+                eprintln!(
+                    "[gxm] frame {index}: the GPU did not finish within 250 ms, continuing without waiting"
+                );
             }
             break;
         }
@@ -403,7 +405,7 @@ fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
         let dir = dump_dir().join("programs");
         let file = dir.join(format!("{hash:016x}.gxp"));
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, &bytes)) {
-            eprintln!("[gxm] program {hash:016x} dökülemedi: {e}");
+            eprintln!("[gxm] cannot dump program {hash:016x}: {e}");
         }
     }
     capture().gxp.entry(hash).or_insert_with(|| Arc::new(bytes));
@@ -581,9 +583,9 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let what = format!("birim {unit}: {e}");
+                    let what = format!("unit {unit}: {e}");
                     if c.reported.insert(what.clone()) {
-                        eprintln!("[gxm] döküm: {what}");
+                        eprintln!("[gxm] dump: {what}");
                     }
                 }
             }
@@ -612,7 +614,7 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
             continue;
         }
         let Some(slice) = mem.slice(address, size) else {
-            eprintln!("[gxm] döküm: 0x{address:08x}+{size} okunamadı");
+            eprintln!("[gxm] dump: cannot read 0x{address:08x}+{size}");
             continue;
         };
         let hash = if dumping {
@@ -624,7 +626,7 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
             let file = dir.join(format!("{hash:016x}.bin"));
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, slice))
             {
-                eprintln!("[gxm] döküm: {e}");
+                eprintln!("[gxm] dump: {e}");
             }
         }
         let blob = Blob {
@@ -828,14 +830,14 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
     frame.displayed = displayed;
     if new > 0 {
         eprintln!(
-            "[gxm] kare {index}: {draws} çizim, {new} yeni program (toplam {})",
+            "[gxm] frame {index}: {draws} draws, {new} new programs ({} in all)",
             c.seen_programs.len()
         );
     }
     if c.dump.contains(&index)
         && let Err(e) = dump(&c, &frame)
     {
-        eprintln!("[gxm] kare {index} dökülemedi: {e}");
+        eprintln!("[gxm] cannot dump frame {index}: {e}");
     }
     if let Some(recording) = c.recording.take() {
         let cap = &mut *c;
@@ -934,7 +936,7 @@ fn dump(c: &Capture, frame: &Frame) -> std::io::Result<()> {
         }
     }
     eprintln!(
-        "[gxm] kare {} döküldü: {} sahne, {} çizim, {} program → {}",
+        "[gxm] frame {} dumped: {} scenes, {} draws, {} programs → {}",
         frame.index,
         frame.scenes.len(),
         frame.draw_count(),

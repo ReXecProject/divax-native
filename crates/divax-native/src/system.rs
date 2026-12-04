@@ -197,7 +197,7 @@ pub fn trophy_create(c: &mut Cpu, m: &mut GuestMemory) {
 /// follows (-1).
 pub fn trophy_unlock(c: &mut Cpu, m: &mut GuestMemory) {
     let (id, platinum) = (c.r[2], c.r[3]);
-    eprintln!("[trophy] kupa {id} açıldı");
+    eprintln!("[trophy] trophy {id} unlocked");
     if platinum != 0 {
         w32(m, platinum, u32::MAX);
     }

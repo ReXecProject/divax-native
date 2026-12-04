@@ -38,7 +38,7 @@ impl Licence {
     pub fn parse(raw: &[u8]) -> Result<Self> {
         if raw.len() != RIF_SIZE {
             return Err(Error::Rif(format!(
-                "{} bayt, {RIF_SIZE} bekleniyordu",
+                "{} bytes, expected {RIF_SIZE}",
                 raw.len()
             )));
         }
@@ -58,10 +58,10 @@ impl Licence {
         };
 
         if klicensee.iter().all(|byte| *byte == 0) {
-            return Err(Error::Rif("klicensee tamamen sıfır".into()));
+            return Err(Error::Rif("klicensee is all zeros".into()));
         }
         if title_id.is_empty() {
-            return Err(Error::Rif("içerik kimliği eksik".into()));
+            return Err(Error::Rif("content id missing".into()));
         }
 
         Ok(Self {

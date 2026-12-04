@@ -123,14 +123,14 @@ pub struct PfsReport {
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 20] {
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(key).expect("HMAC kabul eder");
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     mac.update(data);
     mac.finalize().into_bytes().into()
 }
 
 /// The F00D key wrap: AES-128-ECB decrypt under one fixed constant.
 fn f00d_unwrap(key: &[u8; 16]) -> [u8; 16] {
-    let cipher = Aes128::new_from_slice(&CONTRACT_KEY0).expect("16 bayt");
+    let cipher = Aes128::new_from_slice(&CONTRACT_KEY0).expect("16 bytes");
     let mut block = *key;
     cipher.decrypt_block((&mut block).into());
     block
@@ -138,7 +138,7 @@ fn f00d_unwrap(key: &[u8; 16]) -> [u8; 16] {
 
 /// AES-128-CBC with ciphertext stealing. `encrypt == false` decrypts.
 fn cbc_cts(key: &[u8; 16], iv: &[u8; 16], data: &[u8], encrypt: bool) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("16 bayt");
+    let cipher = Aes128::new_from_slice(key).expect("16 bytes");
     let full = data.len() & !15;
     let mut out = Vec::with_capacity(data.len());
     let mut chain = *iv;
@@ -228,7 +228,7 @@ fn classify(kind: u32) -> Result<MemberKind> {
         FT_NORMAL_DIR | FT_SYS_DIR | FT_ACID_DIR => Ok(MemberKind::Dir),
         FT_ENC_SYS_RW | FT_ENC_SYS_RO | FT_NORMAL_FILE => Ok(MemberKind::Encrypted),
         FT_UNENC_SYS_RW | FT_UNENC_SYS_RO => Ok(MemberKind::Unencrypted),
-        other => Err(Error::Pfs(format!("bilinmeyen dosya türü 0x{other:04X}"))),
+        other => Err(Error::Pfs(format!("unknown file type 0x{other:04X}"))),
     }
 }
 
@@ -312,10 +312,10 @@ impl Block {
 /// Parse and verify `sce_pfs/files.db`.
 pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
     if data.len() < PAGE_SIZE {
-        return Err(Error::Pfs("files.db bir sayfadan kısa".into()));
+        return Err(Error::Pfs("files.db is shorter than a page".into()));
     }
     if &data[..8] != FILES_DB_MAGIC {
-        return Err(Error::Pfs("files.db: imza hatalı".into()));
+        return Err(Error::Pfs("files.db: bad signature".into()));
     }
     let version = le_u32(data, 8);
     let image_spec = u16::from_le_bytes([data[12], data[13]]);
@@ -328,30 +328,32 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
     let tail_size = le_u64(data, 40);
 
     if !(3..=5).contains(&version) {
-        return Err(Error::Pfs(format!("files.db: beklenmeyen sürüm {version}")));
+        return Err(Error::Pfs(format!(
+            "files.db: unexpected version {version}"
+        )));
     }
     if !matches!(image_spec, 1 | 4) {
         return Err(Error::Pfs(format!(
-            "files.db: desteklenmeyen image_spec {image_spec} (gamedata/acid_dir)"
+            "files.db: unsupported image_spec {image_spec} (gamedata/acid_dir)"
         )));
     }
     if key_id != 0 {
-        return Err(Error::Pfs("files.db: beklenmeyen key_id".into()));
+        return Err(Error::Pfs("files.db: unexpected key_id".into()));
     }
     if page_size != PAGE_SIZE as u32 || bt_order != 0xA {
         return Err(Error::Pfs(
-            "files.db: sayfa boyutu/ağaç düzeni beklenen değil".into(),
+            "files.db: unexpected page size or tree layout".into(),
         ));
     }
     if unk6 != u64::MAX {
-        return Err(Error::Pfs("files.db: beklenmeyen başlık alanı".into()));
+        return Err(Error::Pfs("files.db: unexpected header field".into()));
     }
     if data[608..PAGE_SIZE].iter().any(|b| *b != 0) {
-        return Err(Error::Pfs("files.db: başlık dolgusu sıfır değil".into()));
+        return Err(Error::Pfs("files.db: header padding is not zero".into()));
     }
     if tail_size != (data.len() - PAGE_SIZE) as u64 {
         return Err(Error::Pfs(
-            "files.db: başlıktaki tailSize dosya boyutuyla uyuşmuyor".into(),
+            "files.db: the header's tailSize does not match the file size".into(),
         ));
     }
 
@@ -366,7 +368,7 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
     signed[96..352].fill(0);
     if hmac(&secret, &signed) != header_icv {
         return Err(Error::Pfs(
-            "files.db: başlık imzası geçersiz — klicensee hatalı olabilir".into(),
+            "files.db: invalid header signature — the klicensee may be wrong".into(),
         ));
     }
 
@@ -380,12 +382,12 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
         let n_files = le_u32(page, 8);
         if btype > 1 {
             return Err(Error::Pfs(format!(
-                "files.db: {position} konumunda geçersiz blok türü {btype}"
+                "files.db: invalid block type {btype} at {position}"
             )));
         }
         if n_files as usize > MAX_FILES_IN_BLOCK {
             return Err(Error::Pfs(
-                "files.db: dosya sayısı blok sınırını aşıyor".into(),
+                "files.db: file count exceeds the block limit".into(),
             ));
         }
         let page_number = (position - PAGE_SIZE) / PAGE_SIZE;
@@ -417,10 +419,12 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
     while let Some(page) = pending.pop() {
         visited += 1;
         if visited > blocks.len() + 1 {
-            return Err(Error::Pfs("files.db: ağaçta döngü var".into()));
+            return Err(Error::Pfs("files.db: the tree has a cycle".into()));
         }
         let Some(parent) = blocks.get(&page) else {
-            return Err(Error::Pfs(format!("files.db: {page}. sayfa ağaçta yok")));
+            return Err(Error::Pfs(format!(
+                "files.db: page {page} is not in the tree"
+            )));
         };
         let slots = parent.hash_slots();
         let usable = parent.n_files as usize + usize::from(parent.btype > 0);
@@ -429,7 +433,7 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
             let icv = child.icv(&secret, version, order);
             if !slots[..usable].contains(&icv) {
                 return Err(Error::Pfs(format!(
-                    "files.db: {child_page}. sayfada ağaç özeti uyuşmuyor (klicensee ya da dump hatalı)"
+                    "files.db: tree digest mismatch at page {child_page} (wrong klicensee or a bad dump)"
                 )));
             }
             pending.push(child_page);
@@ -438,10 +442,10 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
 
     let root = blocks
         .get(&root_page)
-        .ok_or_else(|| Error::Pfs("files.db: kök sayfa bulunamadı".into()))?;
+        .ok_or_else(|| Error::Pfs("files.db: root page not found".into()))?;
     if root.icv(&secret, version, order) != root_icv {
         return Err(Error::Pfs(
-            "files.db: kök özeti geçersiz — klicensee hatalı olabilir".into(),
+            "files.db: invalid root digest — the klicensee may be wrong".into(),
         ));
     }
 
@@ -476,11 +480,11 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
                 break;
             }
             if !seen.insert(current) {
-                return Err(Error::Pfs("files.db: döngüsel dizin zinciri".into()));
+                return Err(Error::Pfs("files.db: circular directory chain".into()));
             }
             let Some((parent_index, part_name, _, _)) = flat.get(&current) else {
                 return Err(Error::Pfs(format!(
-                    "files.db: {current} numaralı dizin eksik"
+                    "files.db: directory {current} is missing"
                 )));
             };
             parts.push(part_name.clone());
@@ -509,25 +513,27 @@ pub fn parse_files_db(data: &[u8], klicensee: &[u8; 16]) -> Result<FilesDb> {
 /// Parse `sce_pfs/unicv.db` into one table per file.
 pub fn parse_unicv_db(data: &[u8]) -> Result<Vec<UnicvTable>> {
     if data.len() < PAGE_SIZE {
-        return Err(Error::Pfs("unicv.db bir sayfadan kısa".into()));
+        return Err(Error::Pfs("unicv.db is shorter than a page".into()));
     }
     if &data[..8] != UNICV_MAGIC {
-        return Err(Error::Pfs("unicv.db: imza hatalı".into()));
+        return Err(Error::Pfs("unicv.db: bad signature".into()));
     }
     let block_size = le_u32(data, 12);
     let unk2 = le_u32(data, 16);
     let unk3 = le_u32(data, 20);
     let data_size = le_u64(data, 24);
     if block_size != PAGE_SIZE as u32 || unk2 != u32::MAX || unk3 != u32::MAX {
-        return Err(Error::Pfs("unicv.db: beklenmeyen başlık alanları".into()));
+        return Err(Error::Pfs("unicv.db: unexpected header fields".into()));
     }
     if data.len() as u64 != data_size + PAGE_SIZE as u64 {
         return Err(Error::Pfs(
-            "unicv.db: dataSize dosya boyutuyla uyuşmuyor".into(),
+            "unicv.db: dataSize does not match the file size".into(),
         ));
     }
     if !data_size.is_multiple_of(PAGE_SIZE as u64) {
-        return Err(Error::Pfs("unicv.db: veri bölgesi tam sayfa değil".into()));
+        return Err(Error::Pfs(
+            "unicv.db: the data region is not whole pages".into(),
+        ));
     }
 
     let bin_tree_max = (PAGE_SIZE - 16) / SIG_SIZE;
@@ -541,7 +547,7 @@ pub fn parse_unicv_db(data: &[u8]) -> Result<Vec<UnicvTable>> {
         }
         if &page[..8] != IFTBL_MAGIC {
             return Err(Error::Pfs(format!(
-                "unicv.db: {position} konumunda SCEIFTBL bekleniyordu"
+                "unicv.db: expected SCEIFTBL at {position}"
             )));
         }
         let version = le_u32(page, 8);
@@ -553,18 +559,16 @@ pub fn parse_unicv_db(data: &[u8]) -> Result<Vec<UnicvTable>> {
             || bt_max as usize != bin_tree_max
             || sector_size as usize != FILE_SECTOR_SIZE
         {
-            return Err(Error::Pfs(
-                "unicv.db: SCEIFTBL alanları beklenen değil".into(),
-            ));
+            return Err(Error::Pfs("unicv.db: unexpected SCEIFTBL fields".into()));
         }
         if !matches!(version, 1 | 2) {
             return Err(Error::Pfs(format!(
-                "unicv.db: beklenmeyen tablo sürümü {version}"
+                "unicv.db: unexpected table version {version}"
             )));
         }
         // `padding` is four zero bytes; `data1` and `dbseed` that follow are real key material.
         if page[28..32].iter().any(|b| *b != 0) || page[72..PAGE_SIZE].iter().any(|b| *b != 0) {
-            return Err(Error::Pfs("unicv.db: tablo dolgusu sıfır değil".into()));
+            return Err(Error::Pfs("unicv.db: table padding is not zero".into()));
         }
         let mut dbseed = [0u8; 20];
         dbseed.copy_from_slice(&page[52..72]);
@@ -586,7 +590,7 @@ pub fn parse_unicv_db(data: &[u8]) -> Result<Vec<UnicvTable>> {
                 || bin_tree_size as usize != bin_tree_max * SIG_SIZE + 16
                 || count != expected
             {
-                return Err(Error::Pfs("unicv.db: imza tablosu başlığı hatalı".into()));
+                return Err(Error::Pfs("unicv.db: bad signature table header".into()));
             }
             let mut at = 16;
             for _ in 0..count {
@@ -597,7 +601,7 @@ pub fn parse_unicv_db(data: &[u8]) -> Result<Vec<UnicvTable>> {
             }
             if table_page[at..].iter().any(|b| *b != 0) {
                 return Err(Error::Pfs(
-                    "unicv.db: imza tablosu dolgusu sıfır değil".into(),
+                    "unicv.db: signature table padding is not zero".into(),
                 ));
             }
             position += PAGE_SIZE;
@@ -630,7 +634,7 @@ fn decrypt_member(
     let sectors = content.len().div_ceil(FILE_SECTOR_SIZE);
     if sectors != table.num_sectors as usize {
         return Err(Error::Pfs(format!(
-            "unicv.db: tablo {} sektör diyor, dosya {sectors}",
+            "unicv.db: the table says {} sectors, the file has {sectors}",
             table.num_sectors
         )));
     }
@@ -640,7 +644,7 @@ fn decrypt_member(
         let sector_key = hmac(&secret, &(index as u32).to_le_bytes());
         if hmac(&sector_key, chunk) != table.signatures[index] {
             return Err(Error::Pfs(format!(
-                "{index}. sektörde ICV uyuşmuyor — klicensee hatalı ya da veri bozuk"
+                "ICV mismatch at sector {index} — wrong klicensee or corrupt data"
             )));
         }
         let mut iv = [0u8; 16];
@@ -691,7 +695,7 @@ pub fn decrypt_tree(root: &Path, out_dir: &Path, klicensee: &[u8; 16]) -> Result
             .position(|&index| hmac(&signature_key, &first_sectors[index].1) == target)
         else {
             return Err(Error::Pfs(format!(
-                "unicv.db: {} konumundaki tabloya uyan dosya yok — klicensee hatalı olabilir",
+                "unicv.db: no file matches the table at {} — the klicensee may be wrong",
                 table.icv_salt
             )));
         };
@@ -724,13 +728,13 @@ pub fn decrypt_tree(root: &Path, out_dir: &Path, klicensee: &[u8; 16]) -> Result
                     .map(|(_, absolute)| absolute.clone())
                     .ok_or_else(|| {
                         Error::Pfs(format!(
-                            "files.db {} diyor ama dosya diskte yok",
+                            "files.db lists {} but the file is not on disk",
                             entry.path
                         ))
                     })?;
                 let content = fs::read(&source).map_err(|error| Error::io(&source, error))?;
                 let table = by_path.get(&entry.path).ok_or_else(|| {
-                    Error::Pfs(format!("{} için unicv.db tablosu eşleşmedi", entry.path))
+                    Error::Pfs(format!("no unicv.db table matched {}", entry.path))
                 })?;
 
                 let plain = if entry.kind == MemberKind::Encrypted {
@@ -765,13 +769,13 @@ fn verify_unencrypted(
     let secret = derive_secret(klicensee, files_salt, table.icv_salt);
     let sectors = content.len().div_ceil(FILE_SECTOR_SIZE);
     if sectors != table.num_sectors as usize {
-        return Err(Error::Pfs("unicv.db: sektör sayısı uyuşmuyor".into()));
+        return Err(Error::Pfs("unicv.db: sector count mismatch".into()));
     }
     for (index, chunk) in content.chunks(FILE_SECTOR_SIZE).enumerate() {
         let sector_key = hmac(&secret, &(index as u32).to_le_bytes());
         if hmac(&sector_key, chunk) != table.signatures[index] {
             return Err(Error::Pfs(format!(
-                "{index}. sektörde ICV uyuşmuyor (şifresiz üye)"
+                "ICV mismatch at sector {index} (unencrypted member)"
             )));
         }
     }
@@ -785,7 +789,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> R
         let path = entry.path();
         let relative = path
             .strip_prefix(root)
-            .map_err(|_| Error::Pfs("yol kökten çıktı".into()))?
+            .map_err(|_| Error::Pfs("path escapes the root".into()))?
             .to_string_lossy()
             .replace('\\', "/");
         if entry
@@ -808,7 +812,7 @@ fn safe_join(root: &Path, name: &str) -> Result<PathBuf> {
     let mut out = root.to_path_buf();
     for part in name.split('/') {
         if part.is_empty() || part == "." || part == ".." {
-            return Err(Error::Pfs(format!("güvensiz yol bileşeni {name:?}")));
+            return Err(Error::Pfs(format!("unsafe path component {name:?}")));
         }
         out.push(part);
     }

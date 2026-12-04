@@ -145,7 +145,7 @@ pub mod trace {
         }
         *last = Some(now);
         eprintln!(
-            "[ses] çekme {} × {} kare · eksik {} ({} kare sessizlik) · en az kuyruk {} · en uzun aralık {} µs",
+            "[audio] pulls {} × {} frames · short {} ({} frames of silence) · least queued {} · longest gap {} µs",
             PULLS.swap(0, Ordering::Relaxed),
             FRAMES.load(Ordering::Relaxed),
             SHORT.swap(0, Ordering::Relaxed),
@@ -165,7 +165,7 @@ fn record(samples: &[i16], channels: usize) {
         let path = std::env::var_os("DIVAX_AUDIO_RAW")?;
         let file = std::fs::File::create(&path).ok()?;
         eprintln!(
-            "[ses] ham kayıt: {channels} kanal → {}",
+            "[audio] raw recording: {channels} channels → {}",
             std::path::Path::new(&path).display()
         );
         Some(Mutex::new(file))
