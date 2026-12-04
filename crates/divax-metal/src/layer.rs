@@ -8,12 +8,29 @@ use objc2_metal::{MTLCreateSystemDefaultDevice, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct WindowLayer(Retained<CAMetalLayer>);
 
 /// Told when a frame reaches the screen, with the time it did (`CACurrentMediaTime` seconds: a
 /// vertical blank of the display).
 static PRESENTED: std::sync::OnceLock<fn(f64)> = std::sync::OnceLock::new();
+
+/// How long the last shown frame took from being handed to the GPU to reaching the screen (µs).
+static SHOWN_AFTER: AtomicU64 = AtomicU64::new(0);
+
+/// How long the last shown frame took from being handed to the GPU to reaching the screen.
+pub fn present_latency() -> Option<f64> {
+    match SHOWN_AFTER.load(Ordering::Relaxed) {
+        0 => None,
+        us => Some(us as f64 / 1e6),
+    }
+}
+
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {
+    fn CACurrentMediaTime() -> f64;
+}
 
 /// Call `f` with the time each presented frame reached the screen.
 pub fn on_presented(f: fn(f64)) {
@@ -23,15 +40,18 @@ pub fn on_presented(f: fn(f64)) {
 /// Report when `drawable` reaches the screen to the [`on_presented`] hook. Call before presenting.
 pub(crate) fn watch_presented(drawable: &ProtocolObject<dyn CAMetalDrawable>) {
     use objc2_metal::MTLDrawable;
-    let Some(&hook) = PRESENTED.get() else {
-        return;
-    };
+    let hook = PRESENTED.get().copied();
+    // SAFETY: a plain clock read.
+    let encoded = unsafe { CACurrentMediaTime() };
     let block = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
         // SAFETY: Metal passes the drawable it presented.
         let time = unsafe { shown.as_ref() }.presentedTime();
         // 0: the frame was dropped, never shown.
         if time > 0.0 {
-            hook(time);
+            SHOWN_AFTER.store(((time - encoded).max(0.0) * 1e6) as u64, Ordering::Relaxed);
+            if let Some(hook) = hook {
+                hook(time);
+            }
         }
     });
     // SAFETY: the drawable keeps the block until it runs.

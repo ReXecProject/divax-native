@@ -666,6 +666,18 @@ fn render_gpu(
             outcome
         };
         let seconds = started.elapsed().as_secs_f32();
+        // With `DIVAX_TRACE_AUDIO`: how long a frame takes from the game handing it over to
+        // the screen, to set against the sound's "heard after".
+        if index.is_multiple_of(120) && std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
+            let shown = divax_metal::present_latency().unwrap_or(0.0);
+            eprintln!(
+                "[video] frame {index}: drawn in {:.1} ms, on screen {:.1} ms later ({:.1} ms after the game made it)",
+                seconds * 1000.0,
+                shown * 1000.0,
+                (started.duration_since(live.made).as_secs_f64() + f64::from(seconds) + shown)
+                    * 1000.0
+            );
+        }
         // Shaders compiled in the middle of the game are what the shader cache is for: with
         // `DIVAX_LOG_FPS`, each frame that had to compile one is reported with its time.
         if outcome.compiled > 0 && std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0") {

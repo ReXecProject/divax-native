@@ -148,6 +148,27 @@ open "target/DivaX Native.app"
 
 You need Rust 1.88 or newer. Run the tests with `cargo test --workspace --release`.
 
+## Acknowledgements
+
+DivaX Native stands on the work of these projects. Their code is not copied in; DivaX was written
+against what they document and how they behave:
+
+- **[Vita3K](https://github.com/Vita3K/Vita3K)**, the PS Vita emulator: the reference for the
+  system's behaviour throughout. That includes module semantics and error codes (kernel, I/O, GXM,
+  AppUtil, common dialogs, video decoding, JPEG), relocation and module loading, the GXP shader
+  format and USSE instruction encodings, the hardware constant bank and SELF structures.
+  `tools/keys_from_vita3k.py` reads keys from a local Vita3K checkout on your own machine.
+- **[vitasdk](https://github.com/vitasdk)** and **vita-toolchain**: `sce-elf.h` (relocation and
+  import formats) and `self.h`.
+- **[TeamMolecule's sceutils](https://github.com/TeamMolecule/sceutils)**: SELF and package
+  structures.
+- **[vgmstream](https://github.com/vgmstream/vgmstream)**: the HEVAG ADPCM predictors.
+- **[Capstone](https://www.capstone-engine.org/)**: the independent disassembler the decoder is
+  checked against.
+- **[Slint](https://slint.dev/)**, **[winit](https://github.com/rust-windowing/winit)** and
+  **[objc2](https://github.com/madsmtm/objc2)**: the launcher, the game window and the macOS
+  frameworks (Metal, Core Audio, GameController, VideoToolbox) from Rust.
+
 ## Legal
 
 DivaX Native is an independent project. It is not affiliated with or endorsed by Sony

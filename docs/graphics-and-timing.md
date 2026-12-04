@@ -110,6 +110,17 @@ and AirPods are polled faster.
 - `divax-audio` drives Core Audio's default output unit. Its real-time callback takes exactly
   one hardware cycle of frames from a lock-free ring, and never locks or allocates. If the
   stream runs short, the output fades out over about 1 ms instead of clicking.
+- The sound thread is clocked by the device. It runs in the real-time class (as Core Audio's own
+  threads do), and after each update it waits on a Mach semaphore that the render callback
+  signals after every pull, until no more than one hardware cycle plus 5 ms (at least 12.5 ms) is
+  queued. Before, it slept for its own estimate, and a default-class sleep can wake milliseconds
+  late: in a 150 s run with a song the ring ran dry 3 times (a 10.7 ms gap, heard as a crackle)
+  and came within one cycle of it 5 more. After the change, runs of the same length had no
+  dry pulls during the song. An update takes about 0.2–0.6 ms of the 10.7 ms it has.
+- `DIVAX_TRACE_AUDIO=1` reports, every two seconds: pulls that found the ring short or empty,
+  the least queued at a pull, the longest update, and how long a sample takes to be heard
+  (queue + the device's latency, safety offset and buffer: about 34 ms on the built-in
+  speakers). The window adds `[video]` lines: how long a frame takes from the game to the screen.
 
 ## Movies
 

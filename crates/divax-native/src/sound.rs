@@ -393,19 +393,12 @@ fn output(samples: &[[f32; 2]]) {
     // The lock is not held while waiting: the game's threads start and stop voices meanwhile.
     drop(x);
     out.push(&pcm);
-    // One hardware cycle plus ~5 ms queued, never less than ~12.5 ms.
+    // One hardware cycle plus ~5 ms queued, never less than ~12.5 ms. The device wakes this
+    // thread each time it takes a cycle, so the next update starts as soon as there is room.
     let target = (out.cycle() + RATE as usize / 200)
         .max(RATE as usize / 80)
         .max(GRANULARITY);
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        let excess = out.queued().saturating_sub(target);
-        if excess == 0 || Instant::now() >= deadline {
-            break;
-        }
-        let micros = (excess as u64 * 1_000_000 / u64::from(RATE)).max(250);
-        std::thread::sleep(Duration::from_micros(micros));
-    }
+    out.wait_until_queued(target, Duration::from_millis(500));
 }
 
 // ---- voices --------------------------------------------------------------------------------------
@@ -1058,12 +1051,21 @@ pub unsafe fn g_8138de8a(c: &mut Cpu, m: &mut GuestMemory) {
         c.r[0] = 0;
         return;
     }
+    // Real time, as Core Audio's own threads: an update every 10.7 ms, a few ms of work, done
+    // well within the 12.5 ms that are queued ahead.
+    let quantum = Duration::from_micros(GRANULARITY as u64 * 1_000_000 / u64::from(RATE));
+    divax_audio::realtime_thread(quantum, Duration::from_millis(3), quantum);
+    let traced = divax_audio::trace::on();
     loop {
         if m.read_u8(system + SYS_QUIT).unwrap_or(0) != 0 {
             let _ = m.write_u8(system + SYS_QUIT, 0);
             break;
         }
+        let started = traced.then(Instant::now);
         let mixed = update(c, m);
+        if let Some(started) = started {
+            divax_audio::trace::worked(started.elapsed().as_micros() as u64);
+        }
         output(&mixed);
     }
     let out = r32(m, system + SYS_OUTPUT);

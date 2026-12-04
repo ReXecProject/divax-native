@@ -143,6 +143,8 @@ struct Recording {
 /// A frame with the programs and memory its draws use.
 pub struct LiveFrame {
     pub frame: Frame,
+    /// When the game handed the frame over.
+    pub made: std::time::Instant,
     data: HashMap<u64, Arc<Vec<u8>>>,
     programs: HashMap<u64, Arc<Vec<u8>>>,
 }
@@ -871,6 +873,7 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
             .filter_map(|hash| Some((hash, c.gxp.get(&hash)?.clone())))
             .collect();
         let live = LiveFrame {
+            made: std::time::Instant::now(),
             frame,
             data: recording.data,
             programs,

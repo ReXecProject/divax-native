@@ -109,6 +109,11 @@ pub mod trace {
     pub static LEAST: AtomicUsize = AtomicUsize::new(usize::MAX);
     pub static FRAMES: AtomicUsize = AtomicUsize::new(0);
     pub static GAP_US: AtomicU64 = AtomicU64::new(0);
+    /// The longest time the producer took to make one update (µs), as it reports.
+    pub static WORK_US: AtomicU64 = AtomicU64::new(0);
+    pub fn worked(micros: u64) {
+        WORK_US.fetch_max(micros, Ordering::Relaxed);
+    }
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
     pub fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -130,13 +135,13 @@ pub mod trace {
         PULLS.fetch_add(1, Ordering::Relaxed);
         FRAMES.store(wanted, Ordering::Relaxed);
         LEAST.fetch_min(queued, Ordering::Relaxed);
-        if queued < wanted && queued > 0 {
+        if queued < wanted {
             SHORT.fetch_add(1, Ordering::Relaxed);
             SILENT_FRAMES.fetch_add((wanted - queued) as u64, Ordering::Relaxed);
         }
     }
     /// Print and reset, at most every two seconds.
-    pub fn report() {
+    pub fn report(latency: f64) {
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
@@ -145,13 +150,15 @@ pub mod trace {
         }
         *last = Some(now);
         eprintln!(
-            "[audio] pulls {} × {} frames · short {} ({} frames of silence) · least queued {} · longest gap {} µs",
+            "[audio] pulls {} × {} frames · short {} ({} frames of silence) · least queued {} · longest gap {} µs · longest mix {} µs · heard after {:.1} ms",
             PULLS.swap(0, Ordering::Relaxed),
             FRAMES.load(Ordering::Relaxed),
             SHORT.swap(0, Ordering::Relaxed),
             SILENT_FRAMES.swap(0, Ordering::Relaxed),
             LEAST.swap(usize::MAX, Ordering::Relaxed),
             GAP_US.swap(0, Ordering::Relaxed),
+            WORK_US.swap(0, Ordering::Relaxed),
+            latency * 1000.0,
         );
     }
 }
@@ -200,7 +207,7 @@ impl Output {
     pub fn push(&self, samples: &[i16]) {
         self.ring.push(samples);
         if trace::on() {
-            trace::report();
+            trace::report(self.latency());
         }
         record(samples, self.channels);
     }
@@ -208,6 +215,32 @@ impl Output {
     /// Frames pushed and not yet taken by the device.
     pub fn queued(&self) -> usize {
         self.ring.queued() / self.channels
+    }
+
+    /// Block until at most `frames` frames are queued, woken by the device each time it takes
+    /// some (no polling, no timer), or until `timeout` passes.
+    pub fn wait_until_queued(&self, frames: usize, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.queued() > frames {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            self._device.wait(deadline - now);
+            #[cfg(not(target_os = "macos"))]
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// How long a sample pushed now takes to be heard (s): what is queued, plus the device's own
+    /// latency, safety offset and one hardware buffer.
+    pub fn latency(&self) -> f64 {
+        #[cfg(target_os = "macos")]
+        let device = macos::device_latency_frames();
+        #[cfg(not(target_os = "macos"))]
+        let device = 0;
+        (self.queued() + device) as f64 / 48_000.0
     }
 
     /// Frames the device takes per hardware cycle (0 until it has run once).
@@ -223,6 +256,50 @@ impl Output {
         for (slot, v) in self.ring.volume.iter().zip(volume) {
             slot.store(v.to_bits(), Ordering::Relaxed);
         }
+    }
+}
+
+/// Put the calling thread in the real-time (time-constraint) class, as Core Audio's own threads
+/// are: it runs every `period`, needs about `computation` of it, and must be done within
+/// `constraint`. Its wake-ups are then on time whatever else the Mac is doing; without this a
+/// sleeping thread can wake milliseconds late and the device runs dry (heard as a crackle).
+pub fn realtime_thread(
+    period: std::time::Duration,
+    computation: std::time::Duration,
+    constraint: std::time::Duration,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct Timebase {
+            numer: u32,
+            denom: u32,
+        }
+        unsafe extern "C" {
+            fn mach_timebase_info(info: *mut Timebase) -> i32;
+            fn pthread_self() -> usize;
+            fn pthread_mach_thread_np(thread: usize) -> u32;
+            fn thread_policy_set(thread: u32, flavor: u32, info: *const u32, count: u32) -> i32;
+        }
+        const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+        let mut tb = Timebase { numer: 1, denom: 1 };
+        // SAFETY: writes the struct it is given.
+        unsafe { mach_timebase_info(&mut tb) };
+        let ticks = |d: std::time::Duration| {
+            (d.as_nanos() * u128::from(tb.denom.max(1)) / u128::from(tb.numer.max(1))) as u32
+        };
+        // period, computation, constraint, preemptible
+        let policy = [ticks(period), ticks(computation), ticks(constraint), 1];
+        // SAFETY: the current thread, a policy of the documented layout.
+        unsafe {
+            let thread = pthread_mach_thread_np(pthread_self());
+            thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY, policy.as_ptr(), 4) == 0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (period, computation, constraint);
+        false
     }
 }
 
@@ -307,6 +384,73 @@ mod macos {
         fn AudioOutputUnitStop(unit: Unit) -> i32;
     }
 
+    #[repr(C)]
+    struct MachTimespec {
+        sec: u32,
+        nsec: i32,
+    }
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn semaphore_create(task: u32, semaphore: *mut u32, policy: i32, value: i32) -> i32;
+        fn semaphore_destroy(task: u32, semaphore: u32) -> i32;
+        fn semaphore_signal(semaphore: u32) -> i32;
+        fn semaphore_timedwait(semaphore: u32, wait: MachTimespec) -> i32;
+    }
+
+    #[repr(C)]
+    struct PropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            object: u32,
+            address: *const PropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+    }
+
+    fn property(object: u32, selector: &[u8; 4], scope: &[u8; 4]) -> Option<u32> {
+        let address = PropertyAddress {
+            selector: u32::from_be_bytes(*selector),
+            scope: u32::from_be_bytes(*scope),
+            element: 0,
+        };
+        let (mut value, mut size) = (0u32, 4u32);
+        // SAFETY: a 4-byte property read into a u32.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                &address,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&raw mut value).cast(),
+            )
+        };
+        (status == 0).then_some(value)
+    }
+
+    /// The default output device's latency, safety offset and buffer, in frames.
+    pub fn device_latency_frames() -> usize {
+        const SYSTEM: u32 = 1;
+        let Some(device) = property(SYSTEM, b"dOut", b"glob") else {
+            return 0;
+        };
+        [b"ltnc", b"saft", b"fsiz"]
+            .iter()
+            .filter_map(|p| property(device, p, b"outp"))
+            .map(|v| v as usize)
+            .sum()
+    }
+
     const PROPERTY_STREAM_FORMAT: u32 = 8;
     const PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
     const SCOPE_INPUT: u32 = 1;
@@ -315,6 +459,9 @@ mod macos {
         ring: Arc<Ring>,
         channels: usize,
         cycle: AtomicUsize,
+        /// Signalled after every pull: the producer waits on it for room. A Mach semaphore is
+        /// safe to signal from the real-time thread (no lock, no allocation).
+        wake: u32,
     }
 
     pub struct Device {
@@ -347,6 +494,9 @@ mod macos {
             let n = (b.size as usize / 2).min(frames as usize * context.channels);
             let out = std::slice::from_raw_parts_mut(b.data.cast::<i16>(), n);
             context.ring.fill(out, context.channels);
+            if context.wake != 0 {
+                semaphore_signal(context.wake);
+            }
         }
         0
     }
@@ -372,10 +522,18 @@ mod macos {
                 flags: 0,
                 mask: 0,
             };
+            let mut wake = 0;
+            // SAFETY: creates a semaphore owned by this task; 0 stays 0 on failure.
+            unsafe {
+                if semaphore_create(mach_task_self_, &mut wake, 0, 0) != 0 {
+                    wake = 0;
+                }
+            }
             let context = Box::into_raw(Box::new(Context {
                 ring,
                 channels,
                 cycle: AtomicUsize::new(0),
+                wake,
             }));
             let mut device = Device {
                 unit: null_mut(),
@@ -420,6 +578,22 @@ mod macos {
             // SAFETY: the context lives as long as the device.
             unsafe { (*self.context).cycle.load(Ordering::Relaxed) }
         }
+
+        /// Wait for the device's next pull, at most `timeout`.
+        pub fn wait(&self, timeout: std::time::Duration) {
+            // SAFETY: the context lives as long as the device.
+            let wake = unsafe { (*self.context).wake };
+            if wake == 0 {
+                std::thread::sleep(timeout.min(std::time::Duration::from_millis(1)));
+                return;
+            }
+            let wait = MachTimespec {
+                sec: timeout.as_secs() as u32,
+                nsec: timeout.subsec_nanos() as i32,
+            };
+            // SAFETY: a live semaphore of this task.
+            unsafe { semaphore_timedwait(wake, wait) };
+        }
     }
 
     impl Drop for Device {
@@ -431,7 +605,10 @@ mod macos {
                     AudioUnitUninitialize(self.unit);
                     AudioComponentInstanceDispose(self.unit);
                 }
-                drop(Box::from_raw(self.context));
+                let context = Box::from_raw(self.context);
+                if context.wake != 0 {
+                    semaphore_destroy(mach_task_self_, context.wake);
+                }
             }
         }
     }

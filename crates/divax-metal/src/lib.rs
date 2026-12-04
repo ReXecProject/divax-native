@@ -9,6 +9,6 @@ mod renderer;
 pub mod shader_cache;
 
 #[cfg(target_os = "macos")]
-pub use layer::{WindowLayer, on_presented, stay_awake};
+pub use layer::{WindowLayer, on_presented, present_latency, stay_awake};
 #[cfg(target_os = "macos")]
 pub use renderer::{Outcome, Renderer};
