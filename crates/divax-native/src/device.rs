@@ -88,7 +88,6 @@ pub unsafe fn g_81284dcc(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-/// The engine functions and links this module replaces.
 // ---- video decoder -----------------------------------------------------------------------------
 //
 // The engine's movie player calls the AVC decoder through these links: set-up around

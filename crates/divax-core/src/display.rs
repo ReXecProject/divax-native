@@ -1,7 +1,7 @@
 //! The primary display, as far as the launcher needs it.
 //!
 //! Only the pixel size matters here: it decides the automatic render scale. Windowing, refresh rate
-//! and colour handling belong to the graphics backend (M5).
+//! and colour handling belong to the game window.
 
 /// Pixel dimensions of the primary display.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,8 +134,7 @@ mod platform {
 mod platform {
     use super::DisplayInfo;
 
-    /// Linux: the display-server query lands with the graphics backend in M5. Until then the
-    /// caller falls back to a sensible default.
+    /// Linux: no display-server query yet, so the caller falls back to a sensible default.
     pub fn primary() -> Option<DisplayInfo> {
         None
     }

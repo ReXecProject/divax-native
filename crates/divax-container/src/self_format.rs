@@ -4,9 +4,8 @@
 //! header and program headers, an encrypted metadata block holding per-segment keys, and then the
 //! segment payloads (each encrypted, optionally deflated).
 //!
-//! M1 only needs the probe — is this really a SELF, is it NPDRM-wrapped (so it needs the title's
-//! key), and how big is the ELF inside — because that is what `verify` reports about `eboot.bin`.
-//! Unwrapping a SELF to an ELF is M2's job, next to the loader that consumes it.
+//! The probe answers: is this really a SELF, is it NPDRM-wrapped (so it needs the title's key), and
+//! how big is the ELF inside. Unwrapping it to an ELF is `self_decrypt`'s job.
 //!
 //! Layouts (`SceHeader`, `SceSelfHeader`, `SceAppInfo`, `Elf32_Ehdr`) follow the field-by-field
 //! agreement between vitasdk's `self.h`, Vita3K's `sce_types.h` and TeamMolecule's sceutils.

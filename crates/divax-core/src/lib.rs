@@ -1,16 +1,16 @@
 //! Shared model for DivaX Native.
 //!
-//! Holds the pieces the launcher, the CLI and (from M1) the pipeline all agree on: where user data
-//! lives, what the user configured, how a render resolution is derived from the display, and which
-//! stages a recompilation goes through.
+//! Holds the pieces the launcher, the installer and the game all agree on: where user data lives
+//! (`paths`), what the user configured (`config`), how a render resolution is derived from the
+//! display (`resolution`), the install stages and save backups (`game`), and what compiling the
+//! game needs on this Mac (`toolchain`).
 
 pub mod config;
 pub mod display;
 pub mod game;
 pub mod paths;
-pub mod progress;
-pub mod toolchain;
 pub mod resolution;
+pub mod toolchain;
 
 pub use config::{
     AudioSettings, GamepadLayout, GraphicsSettings, InputSettings, LibrarySettings, ResolutionMode,
@@ -18,4 +18,3 @@ pub use config::{
 };
 pub use display::DisplayInfo;
 pub use paths::Paths;
-pub use progress::Stage;

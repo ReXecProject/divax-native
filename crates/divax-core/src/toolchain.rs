@@ -58,7 +58,10 @@ impl Toolchain {
 
 /// `RUSTUP_HOME` and `CARGO_HOME` of the toolchain setup installs.
 pub fn own_homes(paths: &Paths) -> (PathBuf, PathBuf) {
-    (paths.components.join("rustup"), paths.components.join("cargo"))
+    (
+        paths.components.join("rustup"),
+        paths.components.join("cargo"),
+    )
 }
 
 /// A PATH with `first`, the usual Rust locations and the system's tools.
@@ -254,7 +257,12 @@ impl Status {
         [
             (
                 self.developer_tools,
-                if self.developer_tools { "installed" } else { "missing" }.into(),
+                if self.developer_tools {
+                    "installed"
+                } else {
+                    "missing"
+                }
+                .into(),
             ),
             match &self.rust {
                 Some(tc) => (
@@ -269,11 +277,21 @@ impl Status {
             },
             (
                 self.runtime.is_some(),
-                if self.runtime.is_some() { "ready" } else { "missing" }.into(),
+                if self.runtime.is_some() {
+                    "ready"
+                } else {
+                    "missing"
+                }
+                .into(),
             ),
             (
                 self.fetched,
-                if self.fetched { "downloaded" } else { "not downloaded" }.into(),
+                if self.fetched {
+                    "downloaded"
+                } else {
+                    "not downloaded"
+                }
+                .into(),
             ),
         ]
     }
@@ -309,7 +327,10 @@ mod tests {
         mark_fetched(&paths, &runtime).unwrap();
         assert!(fetched(&paths, &runtime));
         std::fs::write(runtime.join("Cargo.lock"), "ab").unwrap();
-        assert!(!fetched(&paths, &runtime), "a changed lock file needs a new fetch");
+        assert!(
+            !fetched(&paths, &runtime),
+            "a changed lock file needs a new fetch"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

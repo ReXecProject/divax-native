@@ -316,7 +316,12 @@ pub(crate) fn pwrite_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, o
 }
 
 /// `kernel::Platform::path_op`: make or remove a directory, remove or rename a file.
-pub(crate) fn path_op(mem: &mut GuestMemory, op: divax_native::kernel::PathOp, path: u32, to: u32) -> u32 {
+pub(crate) fn path_op(
+    mem: &mut GuestMemory,
+    op: divax_native::kernel::PathOp,
+    path: u32,
+    to: u32,
+) -> u32 {
     use divax_native::kernel::PathOp;
     let host = |p: u32| -> Result<PathBuf, u32> {
         let path = path_at(mem, p).ok_or(SCE_ERROR_ERRNO_EINVAL)?;

@@ -26,10 +26,10 @@ pub enum ControllerKind {
 impl ControllerKind {
     fn label(self) -> &'static str {
         match self {
-            Self::PlayStation => "PlayStation düzeni",
-            Self::Xbox => "Xbox -> PlayStation konumsal eşlemesi",
-            Self::SwitchPositional => "Switch (konumsal) -> PlayStation eşlemesi",
-            Self::SwitchLabelled => "Switch (A↔B / X↔Y takaslı) -> PlayStation eşlemesi",
+            Self::PlayStation => "PlayStation layout",
+            Self::Xbox => "Xbox -> PlayStation, by position",
+            Self::SwitchPositional => "Switch -> PlayStation, by position",
+            Self::SwitchLabelled => "Switch -> PlayStation, by label (A↔B, X↔Y swapped)",
         }
     }
 }
@@ -298,7 +298,7 @@ mod macos {
             }
         };
         let (buttons, sticks) = remap(&raw, kind, deadzone);
-        let name = vendor.unwrap_or_else(|| "Kontrolcü".to_string());
+        let name = vendor.unwrap_or_else(|| "Controller".to_string());
         Some((buttons, sticks, raw.touchpad_btn, name, kind))
     }
 
@@ -370,7 +370,7 @@ mod macos {
                                 prev_touchpad = touchpad;
                             }
                             if !label.is_empty() && label != last_announced {
-                                eprintln!("[gamepad] bağlandı: {label}");
+                                eprintln!("[gamepad] connected: {label}");
                                 last_announced = label;
                             }
                         } else if had_controller {
@@ -380,7 +380,7 @@ mod macos {
                                 prev_touchpad = false;
                             }
                             last_announced.clear();
-                            eprintln!("[gamepad] bağlantı kesildi");
+                            eprintln!("[gamepad] disconnected");
                         }
                         any_extended
                     });

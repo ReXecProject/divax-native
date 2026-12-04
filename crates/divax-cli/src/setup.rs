@@ -63,7 +63,11 @@ fn developer_tools() -> Result<(), String> {
         "do shell script \"{}\" with prompt \"DivaX Native needs Apple's Command Line Tools to compile the game. macOS will download and install them.\" with administrator privileges",
         script.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    progress(0, 0.2, "downloading Apple's Command Line Tools (several minutes)");
+    progress(
+        0,
+        0.2,
+        "downloading Apple's Command Line Tools (several minutes)",
+    );
     let out = Command::new("/usr/bin/osascript")
         .args(["-e", &apple_script])
         .output()
@@ -77,8 +81,13 @@ fn developer_tools() -> Result<(), String> {
         return Err("The developer tools are needed to compile the game; setup was cancelled at the password prompt.".into());
     }
     // No package offered (or it failed): Apple's own installer window.
-    let _ = Command::new("/usr/bin/xcode-select").arg("--install").status();
-    Err("Apple's installer for the Command Line Tools is open. Finish it, then press Set up again.".into())
+    let _ = Command::new("/usr/bin/xcode-select")
+        .arg("--install")
+        .status();
+    Err(
+        "Apple's installer for the Command Line Tools is open. Finish it, then press Set up again."
+            .into(),
+    )
 }
 
 /// 1. A Rust toolchain.
@@ -99,11 +108,18 @@ fn rust(paths: &Paths) -> Result<Toolchain, String> {
     progress(1, 0.02, "downloading rustup");
     download(&url, &init)?;
     let published = download_text(&format!("{url}.sha256"))?;
-    let expected = published.split_whitespace().next().unwrap_or_default().to_lowercase();
+    let expected = published
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
     let bytes = std::fs::read(&init).map_err(|e| e.to_string())?;
     let actual: String = {
         use sha2::Digest;
-        sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+        sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     };
     if expected.len() != 64 || actual != expected {
         let _ = std::fs::remove_file(&init);
@@ -139,9 +155,17 @@ fn rust(paths: &Paths) -> Result<Toolchain, String> {
             eprintln!("{line}");
             if let Some(what) = line.strip_prefix("info: downloading component '") {
                 fraction = (fraction + 0.2).min(0.8);
-                progress(1, fraction, &format!("downloading {}", what.trim_end_matches('\'')));
+                progress(
+                    1,
+                    fraction,
+                    &format!("downloading {}", what.trim_end_matches('\'')),
+                );
             } else if let Some(what) = line.strip_prefix("info: installing component '") {
-                progress(1, fraction, &format!("installing {}", what.trim_end_matches('\'')));
+                progress(
+                    1,
+                    fraction,
+                    &format!("installing {}", what.trim_end_matches('\'')),
+                );
             }
             tail.push(line);
             if tail.len() > 8 {

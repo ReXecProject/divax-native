@@ -1,7 +1,6 @@
 //! Thumb / Thumb-2 instruction decoding into IR.
 //!
-//! M3 covers the integer core at the granularity the golden tests need. Instructions outside the
-//! covered set decode as [`Insn::Unsupported`], so the emitter traps instead of producing code with
+//! Instructions outside the covered set decode as [`Insn::Unsupported`], so the emitter traps instead of producing code with
 //! wrong semantics. Encodings follow the ARMv7-A manual (§A5.2 for 16-bit, §A5.3 for 32-bit).
 
 use crate::decode::common::sext;

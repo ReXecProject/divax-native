@@ -147,16 +147,16 @@ impl Backend {
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 let handle = window.window_handle().map_err(|e| e.to_string())?;
                 let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                    return Err("AppKit penceresi değil".into());
+                    return Err("not an AppKit window".into());
                 };
                 // SAFETY: the handle's view lives as long as the window, and winit calls this on
                 // the main thread.
                 let layer = unsafe { divax_metal::WindowLayer::attach(handle.ns_view) }
-                    .ok_or("Metal aygıtı yok")?;
+                    .ok_or("no Metal device")?;
                 let size = window.inner_size();
                 layer.resize(size.width, size.height);
                 send.send(Target::Layer(layer))
-                    .map_err(|_| "çizim iş parçacığı bitti")?;
+                    .map_err(|_| "the render thread ended")?;
                 let _ = send.send(Target::Size(size.width, size.height));
                 Ok(Screen::Gpu(send.clone()))
             }
@@ -269,7 +269,7 @@ impl ApplicationHandler<Event> for App {
             })
             .unwrap_or((960.0, 544.0));
         let mut attributes = Window::default_attributes()
-            .with_title("DivaX — ilk kare bekleniyor")
+            .with_title("DivaX — waiting for the first frame")
             .with_inner_size(winit::dpi::LogicalSize::new(width, height))
             .with_min_inner_size(winit::dpi::LogicalSize::new(480, 272));
         if self.fullscreen {
@@ -279,7 +279,7 @@ impl ApplicationHandler<Event> for App {
         let window = match events.create_window(attributes) {
             Ok(w) => Rc::new(w),
             Err(e) => {
-                eprintln!("pencere açılamadı: {e}");
+                eprintln!("cannot open the window: {e}");
                 self.exit = 1;
                 events.exit();
                 return;
@@ -288,7 +288,7 @@ impl ApplicationHandler<Event> for App {
         match self.backend.screen(&window) {
             Ok(screen) => self.screen = Some((window, screen)),
             Err(e) => {
-                eprintln!("pencere yüzeyi açılamadı: {e}");
+                eprintln!("cannot create the window surface: {e}");
                 self.exit = 1;
                 events.exit();
             }
@@ -312,7 +312,7 @@ impl ApplicationHandler<Event> for App {
                         self.last_title = Some(now);
                         let (rw, rh) = divax_core::resolution::render_size(shown.scale);
                         window.set_title(&format!(
-                            "DivaX — kare {} · {:.1} fps · {}x ({}×{}) · çizim {:.1} ms",
+                            "DivaX — frame {} · {:.1} fps · {}x ({}×{}) · render {:.1} ms",
                             shown.frame,
                             fps,
                             shown.scale,
@@ -328,7 +328,7 @@ impl ApplicationHandler<Event> for App {
                     {
                         self.last_fps_log = Some(now);
                         eprintln!(
-                            "[pencere] kare {} · {:.1} fps · {}x · çizim {:.1} ms",
+                            "[window] frame {} · {:.1} fps · {}x · render {:.1} ms",
                             shown.frame,
                             fps,
                             shown.scale,
@@ -353,7 +353,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw() {
-                    eprintln!("pencereye çizilemedi: {e}");
+                    eprintln!("cannot draw to the window: {e}");
                 }
             }
             WindowEvent::Resized(_size) => match &self.screen {
@@ -478,7 +478,7 @@ struct Notes(BTreeSet<String>);
 impl Notes {
     fn add(&mut self, frame: u64, what: &str) {
         if self.0.insert(what.to_string()) {
-            eprintln!("[pencere] kare {frame}: {what}");
+            eprintln!("[window] frame {frame}: {what}");
         }
     }
 }
@@ -560,17 +560,17 @@ fn render_gpu(
         renderer.set_shader_cache(&dir);
         let ready = renderer.warm(crate::SHADER_SEED, |_, _| {});
         eprintln!(
-            "[pencere] gölgelendirici önbelleği: {ready} değişke hazır ({:.2} s)",
+            "[window] shader cache: {ready} variants ready ({:.2} s)",
             started.elapsed().as_secs_f32()
         );
     }
     eprintln!(
-        "[pencere] GPU: {} · ölçek {}x · vsync {}{}",
+        "[window] GPU: {} · scale {}x · vsync {}{}",
         renderer.device_name(),
         renderer.scale(),
-        if options.vsync { "açık" } else { "kapalı" },
+        if options.vsync { "on" } else { "off" },
         if options.low_end {
-            " · düşük donanım kipi"
+            " · low-end mode"
         } else {
             ""
         }
@@ -678,7 +678,7 @@ fn render_gpu(
         // `DIVAX_LOG_FPS`, each frame that had to compile one is reported with its time.
         if outcome.compiled > 0 && std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0") {
             eprintln!(
-                "[pencere] kare {index}: {} gölgelendirici/işlem hattı derlendi ({:.1} ms)",
+                "[window] frame {index}: compiled {} shaders/pipelines ({:.1} ms)",
                 outcome.compiled,
                 seconds * 1000.0
             );
@@ -699,7 +699,7 @@ fn render_gpu(
             )
         {
             eprintln!(
-                "[pencere] dinamik çözünürlük: {}x → {next}x (GPU {:.1} ms)",
+                "[window] dynamic resolution: {}x → {next}x (GPU {:.1} ms)",
                 renderer.scale(),
                 pacer.average * 1000.0
             );
@@ -719,7 +719,7 @@ fn render_gpu(
 /// stopped from outside.
 pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) -> ! {
     let fail = |what: &dyn std::fmt::Display| -> ! {
-        eprintln!("pencere açılamadı: {what}");
+        eprintln!("cannot open the window: {what}");
         std::process::exit(1)
     };
     let events = match EventLoop::<Event>::with_user_event().build() {
@@ -753,7 +753,7 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
             let (tell, target) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 if let Err(e) = render_gpu(&frames, &target, send, dir.as_deref(), options) {
-                    eprintln!("[pencere] GPU ile çizilemiyor ({e}); --software deneyin");
+                    eprintln!("[window] cannot render with the GPU ({e}); try --software");
                 }
             });
             Backend::Gpu(tell)

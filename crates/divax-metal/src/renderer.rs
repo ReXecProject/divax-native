@@ -1,8 +1,8 @@
 //! The renderer.
 
 use crate::WindowLayer;
-use divax_gfx::gxp::{Category, Kind, Program};
 use crate::shader_cache::{ShaderCache, Variant};
+use divax_gfx::gxp::{Category, Kind, Program};
 use divax_gfx::msl::{self, Function};
 use divax_gfx::raster::{SURFACE_LIFE, Store, secondary_attributes};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
@@ -909,13 +909,21 @@ impl Renderer {
 
     /// The functions and pipeline for one shader variant, compiled on first use. A new one is
     /// recorded in the shader cache, so the next start compiles it before the first frame.
+    #[allow(clippy::type_complexity)]
     fn prepare(
         &mut self,
         v: &Variant,
         (vs, fs): (&Parsed, &Parsed),
         store: &dyn Store,
         outcome: &mut Outcome,
-    ) -> Result<(Rc<Compiled>, Rc<Compiled>, Object<dyn MTLRenderPipelineState>), String> {
+    ) -> Result<
+        (
+            Rc<Compiled>,
+            Rc<Compiled>,
+            Object<dyn MTLRenderPipelineState>,
+        ),
+        String,
+    > {
         let vp = &v.vertex;
         let vertex_key = VertexKey::new(vp);
         let vertex = match self.vertex.get(&vertex_key) {

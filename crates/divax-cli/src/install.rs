@@ -16,8 +16,8 @@
 
 use divax_container::{keys, pfs, pkg, rif};
 use divax_core::Paths;
-use divax_core::toolchain::{self, Toolchain};
 use divax_core::game::{self, Installed, Layout};
+use divax_core::toolchain::{self, Toolchain};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,7 +76,8 @@ pub fn install(request: &Request) -> Result<(), String> {
 
     // 0. check
     stage(0);
-    let info = pkg::identify(&request.pkg).map_err(|e| format!("Could not read the package: {e}"))?;
+    let info =
+        pkg::identify(&request.pkg).map_err(|e| format!("Could not read the package: {e}"))?;
     println!("{}", info.summary());
     game::check_identity(
         &info.title_id,
@@ -182,7 +183,7 @@ fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
     shader_cache(layout)
 }
 
-/// 7. Fill the shader cache with the installed program (`precache`). A failure here does not undo
+/// Stage 7: fill the shader cache with the installed program (`precache`). A failure here does not undo
 /// the install: the game then compiles its shaders as it meets them.
 fn shader_cache(layout: &Layout) -> Result<(), String> {
     stage(7);
@@ -216,7 +217,8 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
                     progress(7, 0.1, &format!("{n} shader programs found"));
                 }
                 (Some("@warm"), Some(done), Some(total)) => {
-                    let (d, t): (f64, f64) = (done.parse().unwrap_or(0.0), total.parse().unwrap_or(1.0));
+                    let (d, t): (f64, f64) =
+                        (done.parse().unwrap_or(0.0), total.parse().unwrap_or(1.0));
                     progress(
                         7,
                         0.15 + 0.85 * d / t.max(1.0),
@@ -290,7 +292,7 @@ fn extract(request: &Request, layout: &Layout) -> Result<(), String> {
     progress(
         1,
         1.0,
-        &format!("{} dosya, {:.2} GiB", report.files, gib(report.bytes)),
+        &format!("{} files, {:.2} GiB", report.files, gib(report.bytes)),
     );
     Ok(())
 }
@@ -348,11 +350,7 @@ fn decrypt_selfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> 
             .to_string_lossy()
             .to_string();
         divax_container::self_decrypt::decrypt_file(&from, &to, Some(&licence.klicensee)).map_err(
-            |e| {
-                format!(
-                    "Could not decrypt {name}: {e} (the key file may lack SELF keys)"
-                )
-            },
+            |e| format!("Could not decrypt {name}: {e} (the key file may lack SELF keys)"),
         )?;
         progress(3, (i + 1) as f64 / count as f64, &name);
     }
@@ -490,10 +488,7 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
             for line in error.lines() {
                 eprintln!("{line}");
             }
-            println!(
-                "@error {}",
-                error.lines().next().unwrap_or("unknown error")
-            );
+            println!("@error {}", error.lines().next().unwrap_or("unknown error"));
             std::process::ExitCode::FAILURE
         }
     }

@@ -74,6 +74,7 @@ pub struct Platform {
     /// Run guest code at `entry` with `argument` on a new host thread named `name`, its stack
     /// ending at `stack_top` and `id` as its thread id; `done` gets its exit status. False if
     /// the thread could not start.
+    #[allow(clippy::type_complexity)]
     pub spawn: fn(
         name: String,
         id: u32,
@@ -519,4 +520,3 @@ mod tests {
         assert_eq!(tls_slot(&c, 0x100), 0);
     }
 }
-

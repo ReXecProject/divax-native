@@ -11,8 +11,7 @@
 //! 4. **SFO** — the small property list that names the title (`sfo`), plus the **RIF** licence that
 //!    carries the per-title key (`rif`).
 //!
-//! M1 implements layers 1, 2 (read + decrypt) and 4. SELF unpacking follows in M2 with the loader,
-//! where the ELF it produces is actually consumed.
+//! All four layers are read and decrypted here; `self_decrypt` turns a SELF into a plain ELF.
 //!
 //! Nothing here ships game content or a per-title key: the package-layer constants are the same
 //! publicly documented values the reference implementations use, and the per-title key comes from

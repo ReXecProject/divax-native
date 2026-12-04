@@ -1,9 +1,9 @@
 //! Intermediate representation: one `Insn` per decoded ARM/Thumb-2 instruction.
 //!
-//! The first M3 pass covers the integer core: data-processing, multiply/divide,
-//! saturating/signed/unsigned-extending helpers, loads/stores, LDM/STM, all branches and calls.
-//! VFP/NEON and coprocessor instructions decode as [`Insn::Unsupported`] and are flagged at emit
-//! time instead of silently producing wrong code.
+//! It covers the integer core (data-processing, multiply/divide, extends, bit fields, loads and
+//! stores, LDM/STM, exclusives, branches and calls), scalar VFP and NEON. Encodings outside that
+//! set decode as [`Insn::Unsupported`] and trap at run time instead of silently producing wrong
+//! code.
 //!
 //! Every instruction is self-contained: all operands, all addresses and all condition codes needed
 //! to execute it are stored inline. The IR is decoded from both ARM and Thumb-2 encodings, so a

@@ -1,8 +1,6 @@
-//! `divaxctl` — the headless entry point.
-//!
-//! M0 exposed what already existed (paths, display, settings, stages). M1 adds the container
-//! commands: peek at a package, verify it end to end, extract it, and decrypt a PFS image. Each
-//! command reports what it actually did; nothing pretends to work before its milestone.
+//! `divaxctl`: the installer (`setup`, `install`, `precache`), the game's entry point (`run`, via
+//! [`main_with`]) and the developer tools (package, code and shader commands). Each command
+//! reports what it actually did.
 
 mod gamepad;
 #[cfg(target_os = "macos")]
@@ -19,7 +17,6 @@ use std::sync::Arc;
 use divax_container::{pfs, pkg, rif};
 use divax_core::display::DisplayInfo;
 use divax_core::paths::Paths;
-use divax_core::progress::ALL_STAGES;
 use divax_core::{ResolutionMode, Settings, resolution};
 
 /// The recompiled functions this program was built with (none in the plain `divaxctl`).
@@ -67,18 +64,8 @@ pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCo
         Some("render") => render(&args[1..]),
         Some("dump") => dump_words(&args[1..]),
         Some(command) => {
-            let milestone = match command {
-                "translate" => "M3",
-                "build" => "M4",
-                "run" | "e2e" => "M6",
-                "saves" => "M9",
-                _ => {
-                    eprintln!("bilinmeyen komut: {command}\n");
-                    help();
-                    return ExitCode::from(2);
-                }
-            };
-            eprintln!("`{command}` henüz uygulanmadı: {milestone} kilometre taşına ait.");
+            eprintln!("unknown command: {command}\n");
+            help();
             ExitCode::from(2)
         }
     }
@@ -114,7 +101,11 @@ fn use_key_file(args: &mut Vec<String>) {
         };
         let found = beside("--pkg").or_else(|| beside("--license"))?;
         let kept = paths.root.join("keys.txt");
-        Some(if std::fs::copy(&found, &kept).is_ok() { kept } else { found })
+        Some(if std::fs::copy(&found, &kept).is_ok() {
+            kept
+        } else {
+            found
+        })
     });
     if let Some(file) = chosen {
         // SAFETY: called first thing in `main`, before any other thread exists.
@@ -124,46 +115,54 @@ fn use_key_file(args: &mut Vec<String>) {
 
 fn help() {
     println!(
-        "divaxctl {} — DivaX Native (headless)\n\
+        "divaxctl {} — DivaX Native installer and tools\n\
          \n\
-         KULLANIM:\n\
-         \x20   divaxctl <komut> [seçenekler]\n\
+         USAGE:\n\
+         \x20   divaxctl <command> [options]     (--keys <keys.txt> works with every command)\n\
          \n\
-         ORTAM:\n\
-         \x20   doctor                        Ortamı, veri klasörlerini, ekranı, çözünürlüğü yazdır\n\
-         \x20   stages                        Yeniden derleme aşamalarını sırasıyla listele\n\
-         \x20   settings                      Kaydedilmiş ayarları yazdır\n\
+         SET UP AND INSTALL:\n\
+         \x20   setup                            Get the developer tools, Rust, the runtime and its crates\n\
+         \x20   install --pkg <.pkg> --license <work.bin> [--jobs <n>]\n\
+         \x20                                    Decrypt, recompile, build and pre-cache the game\n\
+         \x20   install --rebuild                Recompile and rebuild the installed game\n\
+         \x20   precache --file <eboot.elf> --app <app0> --modules <dir>\n\
+         \x20                                    Compile the game's Metal pipelines ahead of time\n\
          \n\
-         PAKET (M1):\n\
-         \x20   peek    --pkg <yol>            Paketin kimliğini oku (lisans gerekmez)\n\
-         \x20   verify  --pkg <yol>            Tüm girdileri çöz ve imzalarını denetle\n\
-         \x20   decrypt --pkg <yol> [--license <work.bin>] [--out <klasör>] [--only <önek>]\n\
-         \x20                                   PKG katmanını çöz (ağaç hâlâ PFS korumalı)\n\
-         \x20   pfs     --root <klasör> --license <work.bin> [--out <klasör>]\n\
-         \x20                                   PFS katmanını çöz: düz dosya ağacı\n\
+         PLAY:\n\
+         \x20   run --file <eboot.elf> --app <app0> --modules <dir> [--window]\n\
+         \x20       [--fps <60|120|0>] [--scale <auto|1..6>] [--no-vsync] [--low-end] [--fullscreen]\n\
+         \x20       [--gamepad-layout <auto|ps|xbox|switch>] [--software]\n\
          \n\
-         YÜRÜTÜLEBİLİR (M2):\n\
-         \x20   probe   --file <eboot.bin>     SELF başlığını oku\n\
+         INFORMATION:\n\
+         \x20   doctor                           Data folder, display and render resolution\n\
+         \x20   stages                           The install stages, in order\n\
+         \x20   settings                         The saved settings\n\
+         \n\
+         PACKAGE:\n\
+         \x20   peek    --pkg <.pkg>             Read the package's identity (no licence needed)\n\
+         \x20   verify  --pkg <.pkg>             Decrypt every entry and check it\n\
+         \x20   decrypt --pkg <.pkg> [--license <work.bin>] [--out <dir>] [--only <prefix>]\n\
+         \x20                                    Decrypt the PKG layer (the tree is still PFS-encrypted)\n\
+         \x20   pfs     --root <dir> --license <work.bin> [--out <dir>]\n\
+         \x20                                    Decrypt the PFS layer into plain files\n\
+         \x20   probe   --file <eboot.bin>       Read a SELF header\n\
          \x20   self    --file <eboot.bin> [--license <work.bin>] [-o <eboot.elf>]\n\
-         \x20                                   SELF'i ELF'e aç (SHA-256 özetiyle doğrular)\n\
-         \x20   analyze --file <eboot.elf> [--nidmap <nidmap.tsv>] [--json <çıktı>]\n\
-         \x20                                   Segment, modül bilgisi, NID çözümü ve fonksiyon keşfi\n\
+         \x20                                    Turn a SELF into an ELF (checked against its SHA-256)\n\
          \n\
-         KOD ÜRETİMİ (M3):\n\
-         \x20   decode  --file <eboot.elf> [--at <adres>] [--count <n>]\n\
-         \x20                                   ARM/Thumb-2 komutlarını IR'ye çöz ve yazdır\n\
-         \x20   codegen --file <eboot.elf> [--out <dizin>]\n\
-         \x20   recompile --file <eboot.elf> [--modules <dizin>] --out <dizin>\n\
-         \x20                                   Keşfedilen fonksiyonları Rust kaynağına çevir\n\
-         \x20   census  --file <eboot.elf> [--top <n>]\n\
-         \x20                                   Çevrilemeyen komutların kodlama dağılımı\n\
+         CODE:\n\
+         \x20   analyze   --file <eboot.elf> [--nidmap <tsv>] [--json <out>]\n\
+         \x20                                    Segments, module info, imports, function discovery\n\
+         \x20   decode    --file <eboot.elf> [--at <addr>] [--count <n>]   Print instructions as IR\n\
+         \x20   dump      --file <eboot.elf> --out <tsv>   Every instruction, for the Capstone checks\n\
+         \x20   census    --file <eboot.elf> [--top <n>]   Untranslated instructions by encoding\n\
+         \x20   recompile --file <eboot.elf> [--modules <dir>] --out <dir>   Translate to Rust crates\n\
+         \x20   imports   --file <eboot.elf>       Which import stubs are linked or bound\n\
          \n\
-         DİĞER:\n\
-         \x20   build (M4) · run | e2e (M6) · saves (M9)\n\
-         \x20   run seçenekleri: [--window] [--software] [--fps <N>] [--scale <auto|1..6>] [--no-vsync] [--gamepad-layout <auto|ps|xbox|switch>]\n\
+         SHADERS:\n\
+         \x20   gxp, msl, compare, render        Parse, translate and render GXP shaders offline\n\
          \n\
-         ORTAM DEĞİŞKENİ:\n\
-         \x20   DIVAX_DATA_DIR                Veri klasörünü geçersiz kıl",
+         The docs: https://github.com/ReXecProject/divax-native/tree/main/docs\n\
+         Environment variables are listed in docs/development.md (DIVAX_DATA_DIR moves the data folder).",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -252,14 +251,14 @@ impl Options {
                 }
                 "--vsync" => {
                     let Some(v) = args.get(index + 1).map(String::as_str) else {
-                        eprintln!("--vsync için on veya off gerekli");
+                        eprintln!("--vsync needs on or off");
                         return None;
                     };
                     options.vsync = match v {
                         "on" | "true" | "1" => Some(true),
                         "off" | "false" | "0" => Some(false),
                         _ => {
-                            eprintln!("geçersiz --vsync değeri: {v}");
+                            eprintln!("invalid --vsync value: {v}");
                             return None;
                         }
                     };
@@ -272,11 +271,11 @@ impl Options {
                 }
                 "--gamepad-layout" => {
                     let Some(v) = args.get(index + 1).map(String::as_str) else {
-                        eprintln!("--gamepad-layout için auto, ps, xbox veya switch gerekli");
+                        eprintln!("--gamepad-layout needs auto, ps, xbox or switch");
                         return None;
                     };
                     let Some(parsed) = divax_core::GamepadLayout::parse(v) else {
-                        eprintln!("geçersiz --gamepad-layout değeri: {v}");
+                        eprintln!("invalid --gamepad-layout value: {v}");
                         return None;
                     };
                     options.gamepad_layout = Some(parsed);
@@ -290,7 +289,7 @@ impl Options {
                     options.count = args.get(index + 1).and_then(|v| parse_u32(v));
                 }
                 _ => {
-                    eprintln!("bilinmeyen seçenek: {key}");
+                    eprintln!("unknown option: {key}");
                     return None;
                 }
             }
@@ -313,18 +312,18 @@ fn peek(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.pkg else {
-        eprintln!("--pkg gerekli");
+        eprintln!("--pkg is required");
         return ExitCode::from(2);
     };
     match pkg::identify(&path) {
         Ok(info) => {
             println!("{}", info.summary());
-            println!("  toplam boyut  {} bayt", info.total_size);
-            println!("  paket anahtarı rev {}", info.key_type);
+            println!("  total size    {} bytes", info.total_size);
+            println!("  package key   rev {}", info.key_type);
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("paket okunamadı: {error}");
+            eprintln!("cannot read the package: {error}");
             ExitCode::FAILURE
         }
     }
@@ -335,13 +334,13 @@ fn verify(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.pkg else {
-        eprintln!("--pkg gerekli");
+        eprintln!("--pkg is required");
         return ExitCode::from(2);
     };
     let mut package = match pkg::Pkg::open(&path) {
         Ok(package) => package,
         Err(error) => {
-            eprintln!("paket açılamadı: {error}");
+            eprintln!("cannot open the package: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -350,21 +349,21 @@ fn verify(args: &[String]) -> ExitCode {
         match rif::Licence::read(licence) {
             Ok(licence) => {
                 println!(
-                    "  lisans        {} (başlık {})",
+                    "  licence       {} (title {})",
                     licence.content_id, licence.title_id
                 );
                 if !package.info().title_id.is_empty()
                     && licence.title_id != package.info().title_id
                 {
                     eprintln!(
-                        "  uyarı         lisans {} için, paket {} için",
+                        "  warning       the licence is for {}, the package is {}",
                         licence.title_id,
                         package.info().title_id
                     );
                 }
             }
             Err(error) => {
-                eprintln!("lisans okunamadı: {error}");
+                eprintln!("cannot read the licence: {error}");
                 return ExitCode::FAILURE;
             }
         }
@@ -374,21 +373,21 @@ fn verify(args: &[String]) -> ExitCode {
     match package.verify() {
         Ok(report) => {
             println!(
-                "  {} dosya, {} bayt çözüldü ({:.1} s)",
+                "  {} files, {} bytes decrypted ({:.1} s)",
                 report.files,
                 report.bytes,
                 started.elapsed().as_secs_f32()
             );
             println!(
-                "  PFS görüntüsü   {}",
+                "  PFS image     {}",
                 if report.pfs_image {
-                    "var — files.db ve unicv.db doğrulandı"
+                    "present — files.db and unicv.db verified"
                 } else {
-                    "yok ya da eksik"
+                    "missing or incomplete"
                 }
             );
             if report.problems.is_empty() {
-                println!("  sonuç           tutarlı");
+                println!("  result        consistent");
                 ExitCode::SUCCESS
             } else {
                 for problem in &report.problems {
@@ -398,7 +397,7 @@ fn verify(args: &[String]) -> ExitCode {
             }
         }
         Err(error) => {
-            eprintln!("doğrulama başarısız: {error}");
+            eprintln!("verification failed: {error}");
             ExitCode::FAILURE
         }
     }
@@ -409,13 +408,13 @@ fn decrypt(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.pkg else {
-        eprintln!("--pkg gerekli");
+        eprintln!("--pkg is required");
         return ExitCode::from(2);
     };
     let mut package = match pkg::Pkg::open(&path) {
         Ok(package) => package,
         Err(error) => {
-            eprintln!("paket açılamadı: {error}");
+            eprintln!("cannot open the package: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -437,7 +436,7 @@ fn decrypt(args: &[String]) -> ExitCode {
         Some(path) => match std::fs::read(path) {
             Ok(bytes) => Some(bytes),
             Err(error) => {
-                eprintln!("lisans okunamadı ({error}): {}", path.display());
+                eprintln!("cannot read the licence ({error}): {}", path.display());
                 return ExitCode::FAILURE;
             }
         },
@@ -451,14 +450,14 @@ fn decrypt(args: &[String]) -> ExitCode {
         options.only.as_deref(),
         |entry, size| {
             if entry.size > 8 * 1024 * 1024 {
-                println!("  {:<44} {:>10} bayt", entry.name, size);
+                println!("  {:<44} {:>10} bytes", entry.name, size);
             }
         },
     );
     match result {
         Ok(report) => {
             println!(
-                "  {} dosya, {} klasör, {} bayt → {} ({:.1} s)",
+                "  {} files, {} folders, {} bytes → {} ({:.1} s)",
                 report.files,
                 report.dirs,
                 report.bytes,
@@ -466,18 +465,18 @@ fn decrypt(args: &[String]) -> ExitCode {
                 started.elapsed().as_secs_f32()
             );
             if report.skipped > 0 {
-                println!("  {} girdi --only nedeniyle atlandı", report.skipped);
+                println!("  {} entries skipped by --only", report.skipped);
             }
             if pfs::is_pfs_image(&out) {
                 println!(
-                    "  ağaç PFS korumalı: `divaxctl pfs --root {} --license <work.bin>`",
+                    "  the tree is still PFS-encrypted: `divaxctl pfs --root {} --license <work.bin>`",
                     out.display()
                 );
             }
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("çıkarma başarısız: {error}");
+            eprintln!("extraction failed: {error}");
             ExitCode::FAILURE
         }
     }
@@ -488,17 +487,17 @@ fn pfs_decrypt(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(root) = options.out else {
-        eprintln!("--root gerekli");
+        eprintln!("--root is required");
         return ExitCode::from(2);
     };
     let Some(license_path) = options.license.as_deref() else {
-        eprintln!("--license (work.bin) gerekli");
+        eprintln!("--license (work.bin) is required");
         return ExitCode::from(2);
     };
     let licence = match rif::Licence::read(license_path) {
         Ok(licence) => licence,
         Err(error) => {
-            eprintln!("lisans okunamadı: {error}");
+            eprintln!("cannot read the licence: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -507,7 +506,7 @@ fn pfs_decrypt(args: &[String]) -> ExitCode {
     match pfs::decrypt_tree(&root, &out, &licence.klicensee) {
         Ok(report) => {
             println!(
-                "  {} çözüldü, {} kopyalandı, {} boş, {} klasör, {} bayt ({:.1} s)",
+                "  {} decrypted, {} copied, {} empty, {} folders, {} bytes ({:.1} s)",
                 report.decrypted,
                 report.copied,
                 report.empty,
@@ -519,7 +518,7 @@ fn pfs_decrypt(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("PFS çözülemedi: {error}");
+            eprintln!("cannot decrypt the PFS: {error}");
             ExitCode::FAILURE
         }
     }
@@ -530,34 +529,34 @@ fn probe_self(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file gerekli");
+        eprintln!("--file is required");
         return ExitCode::from(2);
     };
     let raw = match std::fs::read(&path) {
         Ok(raw) => raw,
         Err(error) => {
-            eprintln!("okunamadı: {error}");
+            eprintln!("cannot read: {error}");
             return ExitCode::FAILURE;
         }
     };
     match divax_container::self_format::probe(&raw) {
         Ok(Some(header)) => {
             println!("SELF · {}", path.display());
-            println!("  tür            {:?}", header.kind);
-            println!("  başlık sürümü  {}", header.version);
+            println!("  kind           {:?}", header.kind);
+            println!("  header version {}", header.version);
             println!("  anahtar rev    {}", header.key_revision);
             println!("  sysver         {:#x}", header.sys_version);
-            println!("  başlık boyutu  {:#x}", header.header_len);
-            println!("  ELF boyutu     {} bayt", header.elf_size);
+            println!("  header size    {:#x}", header.header_len);
+            println!("  ELF size       {} bytes", header.elf_size);
             println!("  segment        {}", header.segments);
             ExitCode::SUCCESS
         }
         Ok(None) => {
-            println!("{}: SELF değil (ELF ya da başka bir biçim)", path.display());
+            println!("{}: not a SELF (an ELF or another format)", path.display());
             ExitCode::from(1)
         }
         Err(error) => {
-            eprintln!("okunamadı: {error}");
+            eprintln!("cannot read: {error}");
             ExitCode::FAILURE
         }
     }
@@ -568,14 +567,14 @@ fn self_to_elf(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(source) = options.input else {
-        eprintln!("--file (eboot.bin / .suprx) gerekli");
+        eprintln!("--file (eboot.bin / .suprx) is required");
         return ExitCode::from(2);
     };
     let klicensee = match options.license.as_deref() {
         Some(path) => match rif::Licence::read(path) {
             Ok(licence) => Some(licence.klicensee),
             Err(error) => {
-                eprintln!("lisans okunamadı: {error}");
+                eprintln!("cannot read the licence: {error}");
                 return ExitCode::FAILURE;
             }
         },
@@ -587,27 +586,27 @@ fn self_to_elf(args: &[String]) -> ExitCode {
     match divax_container::self_decrypt::decrypt_file(&source, &target, klicensee.as_ref()) {
         Ok(elf) => {
             println!(
-                "  {} bayt ELF → {} ({:.1} s)",
+                "  {} byte ELF → {} ({:.1} s)",
                 elf.bytes.len(),
                 target.display(),
                 started.elapsed().as_secs_f32()
             );
             println!(
-                "  {} segment ({} sıkıştırılmış)",
+                "  {} segments ({} compressed)",
                 elf.segments, elf.compressed_segments
             );
             println!(
-                "  SHA-256 özeti  {}",
+                "  SHA-256        {}",
                 if elf.digest_verified {
-                    "SELF'in kendi özetiyle doğrulandı"
+                    "matches the SELF's own digest"
                 } else {
-                    "SELF özet taşımıyor (doğrulanamadı)"
+                    "the SELF carries no digest (not verified)"
                 }
             );
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("SELF çözülemedi: {error}");
+            eprintln!("cannot decrypt the SELF: {error}");
             ExitCode::FAILURE
         }
     }
@@ -618,21 +617,21 @@ fn analyze_elf(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file (self'ten çıkarılmış .elf) gerekli");
+        eprintln!("--file (an .elf made by `self`) is required");
         return ExitCode::from(2);
     };
     let started = std::time::Instant::now();
     let elf = match divax_loader::Elf32::open(&path) {
         Ok(elf) => elf,
         Err(error) => {
-            eprintln!("ELF okunamadı: {error}");
+            eprintln!("cannot read the ELF: {error}");
             return ExitCode::FAILURE;
         }
     };
     let module = match divax_loader::ModuleInfo::read(&elf) {
         Ok(module) => module,
         Err(error) => {
-            eprintln!("modül bilgisi okunamadı: {error}");
+            eprintln!("cannot read the module info: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -640,7 +639,7 @@ fn analyze_elf(args: &[String]) -> ExitCode {
         Some(path) => match divax_loader::NidMap::load(path) {
             Ok(map) => map,
             Err(error) => {
-                eprintln!("NID tablosu okunamadı: {error}");
+                eprintln!("cannot read the NID table: {error}");
                 return ExitCode::FAILURE;
             }
         },
@@ -657,30 +656,30 @@ fn analyze_elf(args: &[String]) -> ExitCode {
         module.name,
         analysis.text_bytes as f64 / (1024.0 * 1024.0)
     );
-    println!("  metin aralığı  {text_lo:#010x}–{text_hi:#010x}");
+    println!("  text           {text_lo:#010x}–{text_hi:#010x}");
     let exported = module.exported_functions().count();
     let exported_vars = module.exports.len() - exported;
-    println!("  dışa aktarım   {exported} fonksiyon, {exported_vars} değişken");
+    println!("  exports        {exported} functions, {exported_vars} variables");
     println!(
-        "  içe aktarım    {} kitaplık, {} fonksiyon, {} değişken",
+        "  imports        {} libraries, {} functions, {} variables",
         module.imports.len(),
         module.imported_function_count(),
         module.imported_variable_count()
     );
     println!(
-        "  NID tablosu    {} / {} import adlandırıldı (tablo {} satır)",
+        "  NID table      {} / {} imports named (table of {} lines)",
         analysis.named_imports(),
         analysis.imports.len(),
         nids.len()
     );
     println!(
-        "  keşfedilen     {} fonksiyon ({} thumb, {} arm)",
+        "  discovered     {} functions ({} thumb, {} arm)",
         analysis.functions.len(),
         analysis.thumb_functions(),
         analysis.arm_functions()
     );
     println!(
-        "                 export {}, çağrı {}, prolog {}, yaprak {}, işaretçi {}",
+        "                 export {}, call {}, prologue {}, leaf {}, pointer {}",
         analysis.functions_by_source(divax_analyze::Source::Export),
         analysis.functions_by_source(divax_analyze::Source::Call),
         analysis.functions_by_source(divax_analyze::Source::Prologue),
@@ -693,7 +692,7 @@ fn analyze_elf(args: &[String]) -> ExitCode {
         analysis.text_covered_bytes as f64 * 100.0 / analysis.text_bytes as f64
     };
     println!(
-        "  kapsanan metin {:.1}% ({:.1} MiB, komut sayısı {})",
+        "  text covered   {:.1}% ({:.1} MiB, {} instructions)",
         covered,
         analysis.text_covered_bytes as f64 / (1024.0 * 1024.0),
         analysis
@@ -703,14 +702,14 @@ fn analyze_elf(args: &[String]) -> ExitCode {
             .sum::<usize>()
     );
     println!(
-        "  çağrı          {} → {} fonksiyon, {} import, {} metin dışı",
+        "  calls          {} → {} functions, {} imports, {} outside the text",
         analysis.calls,
         analysis.calls_to_functions,
         analysis.calls_to_imports,
         analysis.calls_outside
     );
     println!(
-        "  çözülemeyen    {} çağrı hedefi ({} tanesi başka bir fonksiyonun gövdesine düşüyor)",
+        "  unresolved     {} call targets ({} inside another function's body)",
         analysis.unresolved.len(),
         analysis.unresolved_inside_bodies
     );
@@ -722,7 +721,7 @@ fn analyze_elf(args: &[String]) -> ExitCode {
             .map(|caller| format!("{caller:#010x}"))
             .collect();
         println!(
-            "    {:#010x} ({}) · {} çağrı: {}{}",
+            "    {:#010x} ({}) · {} calls: {}{}",
             unresolved.target,
             if unresolved.thumb { "thumb" } else { "arm" },
             unresolved.callers.len(),
@@ -744,7 +743,7 @@ fn analyze_elf(args: &[String]) -> ExitCode {
         .collect();
     busiest.sort_by_key(|import| std::cmp::Reverse(import.calls));
     if !busiest.is_empty() {
-        println!("  en çok çağrılan import'lar");
+        println!("  most called imports");
         for import in busiest.iter().take(5) {
             println!(
                 "    {:>6} × {}",
@@ -759,14 +758,14 @@ fn analyze_elf(args: &[String]) -> ExitCode {
     }
     if let Some(path) = options.json.as_deref() {
         match write_analysis_json(path, &module, &analysis) {
-            Ok(bytes) => println!("  JSON           {} ({} bayt)", path.display(), bytes),
+            Ok(bytes) => println!("  JSON           {} ({} bytes)", path.display(), bytes),
             Err(error) => {
-                eprintln!("JSON yazılamadı: {error}");
+                eprintln!("cannot write the JSON: {error}");
                 return ExitCode::FAILURE;
             }
         }
     }
-    println!("  süre           {elapsed:.1} s");
+    println!("  time           {elapsed:.1} s");
     ExitCode::SUCCESS
 }
 
@@ -849,7 +848,7 @@ fn doctor() -> ExitCode {
     let settings = match Settings::load(&paths.config) {
         Ok(settings) => settings,
         Err(error) => {
-            eprintln!("ayarlar okunamadı: {error}");
+            eprintln!("cannot read the settings: {error}");
             Settings::default()
         }
     };
@@ -862,28 +861,24 @@ fn doctor() -> ExitCode {
 
     println!("DivaX Native {}", env!("CARGO_PKG_VERSION"));
     println!(
-        "  işletim sistemi  {}-{}",
+        "  system           {}-{}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    println!("  veri klasörü     {}", paths.root.display());
-    println!("  ayar dosyası     {}", paths.config.display());
-    println!("  ekran            {}", display.describe());
-    println!("  çözünürlük       {width} × {height} ({scale}x, mod: {mode})");
+    println!("  data folder      {}", paths.root.display());
+    println!("  settings file    {}", paths.config.display());
+    println!("  display          {}", display.describe());
+    println!("  resolution       {width} × {height} ({scale}x, {mode})");
     println!(
-        "  hedef            {} fps, vsync {}",
+        "  song frame rate  {} fps, vsync {}",
         settings.graphics.target_fps, settings.graphics.vsync
     );
-    println!(
-        "  renderer         {} ({})",
-        settings.graphics.renderer, settings.graphics.driver
-    );
-    println!("  bileşenler       {}", paths.components.display());
+    println!("  toolchain        {}", paths.components.display());
 
     match paths.ensure() {
-        Ok(()) => println!("  klasörler        hazır"),
+        Ok(()) => println!("  folders          ready"),
         Err(error) => {
-            eprintln!("  klasörler        oluşturulamadı: {error}");
+            eprintln!("  folders          cannot be created: {error}");
             return ExitCode::FAILURE;
         }
     }
@@ -891,8 +886,8 @@ fn doctor() -> ExitCode {
 }
 
 fn stages() -> ExitCode {
-    for (index, stage) in ALL_STAGES.iter().enumerate() {
-        println!("{}. {:<10} {}", index + 1, stage.key(), stage.title());
+    for (index, (name, _)) in divax_core::game::INSTALL_STAGES.iter().enumerate() {
+        println!("{index}. {name}");
     }
     ExitCode::SUCCESS
 }
@@ -902,7 +897,7 @@ fn settings() -> ExitCode {
     let settings = match Settings::load(&paths.config) {
         Ok(settings) => settings,
         Err(error) => {
-            eprintln!("ayarlar okunamadı: {error}");
+            eprintln!("cannot read the settings: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -913,7 +908,7 @@ fn settings() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("ayarlar yazdırılamadı: {error}");
+            eprintln!("cannot print the settings: {error}");
             ExitCode::FAILURE
         }
     }
@@ -925,18 +920,18 @@ fn decode_file(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file (self'ten çıkarılmış .elf) gerekli");
+        eprintln!("--file (an .elf made by `self`) is required");
         return ExitCode::from(2);
     };
     let elf = match divax_loader::Elf32::open(&path) {
         Ok(elf) => elf,
         Err(error) => {
-            eprintln!("ELF okunamadı: {error}");
+            eprintln!("cannot read the ELF: {error}");
             return ExitCode::FAILURE;
         }
     };
     let Some((text_lo, text_hi)) = elf.text() else {
-        eprintln!("metin segmenti yok");
+        eprintln!("no text segment");
         return ExitCode::FAILURE;
     };
     let at = options.at.unwrap_or(text_lo);
@@ -947,7 +942,7 @@ fn decode_file(args: &[String]) -> ExitCode {
     let mut it = divax_codegen::ItState::default();
     while shown < count && address < text_hi {
         let Some(half) = read_half(&elf, address) else {
-            eprintln!("0x{address:08x}: okunamadı");
+            eprintln!("0x{address:08x}: cannot read");
             break;
         };
         // Thumb state is the low bit of the address for entry points; for a raw walk we try the
@@ -988,21 +983,21 @@ fn codegen_file(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file (self'ten çıkarılmış .elf) gerekli");
+        eprintln!("--file (an .elf made by `self`) is required");
         return ExitCode::from(2);
     };
     let started = std::time::Instant::now();
     let elf = match divax_loader::Elf32::open(&path) {
         Ok(elf) => elf,
         Err(error) => {
-            eprintln!("ELF okunamadı: {error}");
+            eprintln!("cannot read the ELF: {error}");
             return ExitCode::FAILURE;
         }
     };
     let module = match divax_loader::ModuleInfo::read(&elf) {
         Ok(module) => module,
         Err(error) => {
-            eprintln!("modül bilgisi okunamadı: {error}");
+            eprintln!("cannot read the module info: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -1130,7 +1125,7 @@ fn codegen_file(args: &[String]) -> ExitCode {
             kept
         });
         println!(
-            "module_start'tan doğrudan ulaşılan {} / {total} fonksiyon",
+            "{} / {total} functions reachable from module_start",
             functions.len()
         );
     }
@@ -1140,7 +1135,7 @@ fn codegen_file(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| std::path::PathBuf::from("guest"));
     // A Cargo project: the translated functions as a library, and a binary that boots them.
     if let Err(error) = std::fs::create_dir_all(out_dir.join("src")) {
-        eprintln!("çıktı dizini oluşturulamadı: {error}");
+        eprintln!("cannot create the output folder: {error}");
         return ExitCode::FAILURE;
     }
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1160,12 +1155,12 @@ fn codegen_file(args: &[String]) -> ExitCode {
         .and_then(|()| std::fs::write(out_dir.join("src/main.rs"), main))
         .and_then(|()| std::fs::write(&out_file, source));
     if let Err(error) = written {
-        eprintln!("yazılamadı: {error}");
+        eprintln!("cannot write: {error}");
         return ExitCode::FAILURE;
     }
 
     println!(
-        "{} fonksiyon → {} ({:.1} KiB kaynak, {} komut çevrildi, {} çevrilmedi, {:.1} s)",
+        "{} functions → {} ({:.1} KiB of source, {} instructions translated, {} not, {:.1} s)",
         functions.len(),
         out_file.display(),
         std::fs::metadata(&out_file)
@@ -1176,7 +1171,7 @@ fn codegen_file(args: &[String]) -> ExitCode {
         started.elapsed().as_secs_f32()
     );
     if unsupported > 0 {
-        println!("not: çevrilmeyen komutlar üretilen kodda trap() ile işaretlendi");
+        println!("note: instructions not translated are trap() in the generated code");
     }
     ExitCode::SUCCESS
 }
@@ -1546,7 +1541,7 @@ fn list_imports(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file gerekli");
+        eprintln!("--file is required");
         return ExitCode::from(2);
     };
     let Ok(elf) = divax_loader::Elf32::open(&path) else {
@@ -1580,7 +1575,11 @@ fn list_imports(args: &[String]) -> ExitCode {
         let provided = |nid: u32, stub: u32| {
             lle.contains(&(library.library.clone(), nid)) || native.contains(&stub)
         };
-        let have = library.functions.iter().filter(|f| provided(f.nid, f.stub)).count();
+        let have = library
+            .functions
+            .iter()
+            .filter(|f| provided(f.nid, f.stub))
+            .count();
         println!("{} ({}/{})", library.library, have, library.functions.len());
         for function in &library.functions {
             let name = name_of(function.nid);
@@ -1596,7 +1595,7 @@ fn list_imports(args: &[String]) -> ExitCode {
         total += library.functions.len();
         done += have;
     }
-    println!("toplam {done} / {total} import bağlı");
+    println!("{done} / {total} imports provided");
     ExitCode::SUCCESS
 }
 
@@ -1621,7 +1620,7 @@ fn render(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file <frame_N.json> gerekli");
+        eprintln!("--file <frame_N.json> is required");
         return ExitCode::from(2);
     };
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -1639,7 +1638,7 @@ fn render(args: &[String]) -> ExitCode {
     let mut renderer = divax_gfx::raster::Renderer::default();
     let outcome = renderer.render(&frame, &Dump(dir.clone()));
     println!(
-        "kare {} · {} sahne · {}/{} çizim · {} köşe · {} parça · {:.1} s",
+        "frame {} · {} scenes · {}/{} draws · {} vertices · {} fragments · {:.1} s",
         frame.index,
         frame.scenes.len(),
         outcome.draws,
@@ -1659,7 +1658,7 @@ fn render(args: &[String]) -> ExitCode {
     for (address, s) in &renderer.surfaces {
         let (w, h, rgb) = s.rgb8();
         let shown = if *address == frame.displayed {
-            " (gösterilen)"
+            " (shown)"
         } else {
             ""
         };
@@ -1692,7 +1691,7 @@ fn gxp(args: &[String]) -> ExitCode {
             }
         };
         println!(
-            "{:?} {:016x} · PA {} · SA {} · geçici {}",
+            "{:?} {:016x} · PA {} · SA {} · temp {}",
             program.kind,
             program.hash,
             program.primary_regs,
@@ -1718,16 +1717,16 @@ fn gxp(args: &[String]) -> ExitCode {
             }
         }
         for v in usse::check(&program).violations {
-            println!("SINIR DIŞI {v}");
+            println!("OUT OF BOUNDS {v}");
         }
         return ExitCode::SUCCESS;
     }
     let Some(root) = &options.out else {
-        eprintln!("--file ya da --root gerekli");
+        eprintln!("--file or --root is required");
         return ExitCode::from(2);
     };
     let Ok(entries) = std::fs::read_dir(root) else {
-        eprintln!("{} okunamadı", root.display());
+        eprintln!("cannot read {}", root.display());
         return ExitCode::FAILURE;
     };
     let (mut programs, mut decoded, mut compared, mut bad_programs) = (0, 0, 0, 0);
@@ -1764,9 +1763,9 @@ fn gxp(args: &[String]) -> ExitCode {
         }
         for e in &report.errors {
             let key = match e {
-                usse::Error::Unmatched(_) => "kodlama yok".to_string(),
-                usse::Error::NoSemantics(form, _) => format!("{form}: çözülmüyor"),
-                usse::Error::Invalid(form, what, _) => format!("{form}: geçersiz {what}"),
+                usse::Error::Unmatched(_) => "no encoding".to_string(),
+                usse::Error::NoSemantics(form, _) => format!("{form}: not decoded"),
+                usse::Error::Invalid(form, what, _) => format!("{form}: invalid {what}"),
             };
             *errors.entry(key).or_default() += 1;
         }
@@ -1779,20 +1778,20 @@ fn gxp(args: &[String]) -> ExitCode {
         }
     }
     println!(
-        "{programs} program · {decoded} komut çözüldü · çözülemeyen {}",
+        "{programs} programs · {decoded} instructions decoded · not decoded {}",
         errors.values().sum::<usize>()
     );
     for (what, n) in &errors {
         println!("  {n:6} {what}");
     }
     println!(
-        "{compared} yazmaç/dal karşılaştırması · sınır dışı {violations} ({bad_programs} program)"
+        "{compared} register/branch checks · out of bounds {violations} ({bad_programs} programs)"
     );
     for (what, (n, example)) in &examples {
         println!("  {n:6} {what}: {example}");
     }
     println!(
-        "bildirilen sayıya tam ulaşan: PA {} · SA {} · geçici {}",
+        "exactly at the declared count: PA {} · SA {} · temp {}",
         exact[0], exact[1], exact[2]
     );
     ExitCode::SUCCESS
@@ -1805,7 +1804,7 @@ fn run_guest(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file gerekli");
+        eprintln!("--file is required");
         return ExitCode::from(2);
     };
     std::panic::set_hook(Box::new(|info| {
@@ -1839,7 +1838,7 @@ fn run_guest(args: &[String]) -> ExitCode {
         Some(s) => match s.parse::<u32>() {
             Ok(n) => (n.clamp(resolution::MIN_SCALE, resolution::MAX_SCALE), false),
             Err(_) => {
-                eprintln!("geçersiz --scale değeri: {s}");
+                eprintln!("invalid --scale value: {s}");
                 return ExitCode::from(2);
             }
         },
@@ -1978,7 +1977,7 @@ fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
     let elapsed = started.elapsed().as_secs_f32();
     match result {
         Ok(Ok(divax_boot::Outcome::Returned(value))) => {
-            println!("module_start döndü: 0x{value:08x} ({elapsed:.2} s)");
+            println!("module_start returned 0x{value:08x} ({elapsed:.2} s)");
             0
         }
         Ok(Ok(divax_boot::Outcome::Stopped(stop))) => {
@@ -1999,7 +1998,7 @@ fn recompile_game(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let (Some(path), Some(out)) = (options.input, options.out) else {
-        eprintln!("--file ve --out gerekli");
+        eprintln!("--file and --out are required");
         return ExitCode::from(2);
     };
     match recompile::recompile(&path, options.modules.as_deref(), &out) {
@@ -2019,13 +2018,13 @@ fn reloc(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file gerekli");
+        eprintln!("--file is required");
         return ExitCode::from(2);
     };
     let elf = match divax_loader::Elf32::open(&path) {
         Ok(elf) => elf,
         Err(error) => {
-            eprintln!("ELF okunamadı: {error}");
+            eprintln!("cannot read the ELF: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -2041,14 +2040,14 @@ fn reloc(args: &[String]) -> ExitCode {
     for (i, stream) in divax_loader::reloc::streams(&elf).iter().enumerate() {
         match divax_loader::reloc::apply(stream, &placements, &mut image) {
             Ok(applied) => println!(
-                "akış {i}: {} bayt · {} yama · {} değişti · {} bilinmeyen kod",
+                "stream {i}: {} bytes · {} patches · {} changed · {} unknown codes",
                 stream.len(),
                 applied.patches,
                 applied.changed,
                 applied.unhandled
             ),
             Err(error) => {
-                eprintln!("akış {i}: {error}");
+                eprintln!("stream {i}: {error}");
                 return ExitCode::FAILURE;
             }
         }
@@ -2071,7 +2070,7 @@ fn reloc(args: &[String]) -> ExitCode {
             })
             .count();
         print!(
-            "segment {base:#010x}: {} sözcük farklı ({moved} tanesi tam olarak +kaydırma)",
+            "segment {base:#010x}: {} words differ ({moved} by exactly the offset)",
             diffs.len()
         );
         for off in diffs.iter().take(4) {
@@ -2098,20 +2097,20 @@ fn census(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file (self'ten çıkarılmış .elf) gerekli");
+        eprintln!("--file (an .elf made by `self`) is required");
         return ExitCode::from(2);
     };
     let elf = match divax_loader::Elf32::open(&path) {
         Ok(elf) => elf,
         Err(error) => {
-            eprintln!("ELF okunamadı: {error}");
+            eprintln!("cannot read the ELF: {error}");
             return ExitCode::FAILURE;
         }
     };
     let module = match divax_loader::ModuleInfo::read(&elf) {
         Ok(module) => module,
         Err(error) => {
-            eprintln!("modül bilgisi okunamadı: {error}");
+            eprintln!("cannot read the module info: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -2149,11 +2148,14 @@ fn census(args: &[String]) -> ExitCode {
 
     let total = covered + untranslated;
     println!(
-        "toplam {total} komut · çevrilen {covered} (%{:.1}) · çevrilmeyen {untranslated} (%{:.1})",
+        "{total} instructions · translated {covered} ({:.1} %) · not translated {untranslated} ({:.1} %)",
         covered as f64 * 100.0 / total.max(1) as f64,
         untranslated as f64 * 100.0 / total.max(1) as f64
     );
-    println!("\n{:<10} {:>10}  {:<10} açıklama", "grup", "adet", "örnek");
+    println!(
+        "\n{:<10} {:>10}  {:<10} description",
+        "group", "count", "example"
+    );
     for (key, count, word) in rows.iter().take(top) {
         println!(
             "{:<10} {:>10}  0x{word:08x}  {}",
@@ -2201,24 +2203,24 @@ fn dump_words(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file gerekli");
+        eprintln!("--file is required");
         return ExitCode::from(2);
     };
     let Some(out_path) = options.out else {
-        eprintln!("--out gerekli");
+        eprintln!("--out is required");
         return ExitCode::from(2);
     };
     let elf = match divax_loader::Elf32::open(&path) {
         Ok(elf) => elf,
         Err(error) => {
-            eprintln!("ELF okunamadı: {error}");
+            eprintln!("cannot read the ELF: {error}");
             return ExitCode::FAILURE;
         }
     };
     let module = match divax_loader::ModuleInfo::read(&elf) {
         Ok(module) => module,
         Err(error) => {
-            eprintln!("modül bilgisi okunamadı: {error}");
+            eprintln!("cannot read the module info: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -2253,10 +2255,10 @@ fn dump_words(args: &[String]) -> ExitCode {
     );
     let lines = text.lines().count();
     if let Err(error) = std::fs::write(&out_path, text) {
-        eprintln!("yazılamadı: {error}");
+        eprintln!("cannot write: {error}");
         return ExitCode::FAILURE;
     }
-    println!("{lines} satır → {}", out_path.display());
+    println!("{lines} lines → {}", out_path.display());
     ExitCode::SUCCESS
 }
 

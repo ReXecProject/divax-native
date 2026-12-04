@@ -268,7 +268,12 @@ pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_p
 
 /// The platform's wait for a thread's end (`timeout`: microseconds at the address, none if 0):
 /// the exit status, also written to `status_out` if it is not 0; or an error code.
-pub(crate) fn thread_wait_end(mem: &mut GuestMemory, uid: u32, status_out: u32, timeout: u32) -> u32 {
+pub(crate) fn thread_wait_end(
+    mem: &mut GuestMemory,
+    uid: u32,
+    status_out: u32,
+    timeout: u32,
+) -> u32 {
     if !lock().threads.contains_key(&uid) {
         return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
     }

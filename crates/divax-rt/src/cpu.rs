@@ -19,8 +19,8 @@ impl Reg {
 pub struct Cpu {
     /// r0–r15. `r[15]` is the program counter (bit 0 = Thumb state when written by a branch).
     pub r: [u32; 16],
-    /// CPSR: N = bit 31, Z = 30, C = 29, V = 28, Q = 27. Mode/geometry bits are owned by the
-    /// kernel layer (M4); until then they stay zero.
+    /// CPSR: N = bit 31, Z = 30, C = 29, V = 28, Q = 27. Mode bits are not modelled and stay
+    /// zero.
     pub cpsr: u32,
     /// VFP/NEON register file: d0–d31. Single-precision s(2n) is the low word of d(n) and
     /// s(2n+1) the high word, as on the hardware.

@@ -8,8 +8,10 @@
 //! 2. [`cpu`] — the [`Cpu`] register file the generated `unsafe fn`s operate on: r0–r15 and the
 //!    CPSR flags, with ARM condition evaluation.
 //!
-//! Kernel objects, threads, files and savedata (M4) will be added on top of this crate; nothing
-//! here schedules or executes guest code by itself.
+//! Beside them: the shared semantics of every operation (`alu`, `ops`, `vfp`, `neon`), call
+//! dispatch (`exec`) and the state the native layer and the platform share (`system`). Threads,
+//! files and the rest of the system live in `divax-native` and `divax-boot`; nothing here
+//! schedules guest code by itself.
 
 pub mod alu;
 pub mod cpu;

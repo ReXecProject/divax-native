@@ -383,7 +383,8 @@ pub(crate) fn registered(mem: &GuestMemory, header: u32) {
         if !file.is_file()
             && let Some(bytes) = capture().gxp.get(&hash).cloned()
         {
-            let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(file, bytes.as_slice()));
+            let _ =
+                std::fs::create_dir_all(dir).and_then(|()| std::fs::write(file, bytes.as_slice()));
         }
     }
 }
@@ -410,7 +411,13 @@ fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
 }
 
 /// A vertex program patched from `gxp` with `count` 8-byte attributes and 4-byte streams.
-pub(crate) fn patched_vertex(mem: &GuestMemory, handle: u32, gxp: u32, attributes: &[u8], streams: &[u8]) {
+pub(crate) fn patched_vertex(
+    mem: &GuestMemory,
+    handle: u32,
+    gxp: u32,
+    attributes: &[u8],
+    streams: &[u8],
+) {
     let hash = gxp_hash(mem, gxp);
     let attributes = attributes
         .as_chunks::<8>()
@@ -782,11 +789,7 @@ pub(crate) fn draw(mem: &GuestMemory, call: DrawCall) {
         _ => None,
     };
     let (vertex_streams, textures, state) = match c.contexts.get(&call.ctx) {
-        Some(ctx) => (
-            ctx.collect_streams(),
-            ctx.collect_textures(),
-            ctx.state.clone(),
-        ),
+        Some(ctx) => (ctx.collect_streams(), ctx.collect_textures(), ctx.state),
         None => (Vec::new(), Vec::new(), State::default()),
     };
     let mut draw = Draw {
@@ -889,7 +892,9 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
         }
         return;
     }
-    let wanted = || WANTED.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    // `fetch_update`, not its newer name `try_update` (Rust 1.95): installs build with Rust 1.88.
+    #[allow(deprecated)]
+    let wanted = || WANTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     if c.live.is_some() && wanted().is_ok() {
         c.recording = Some(Recording::default());
     }

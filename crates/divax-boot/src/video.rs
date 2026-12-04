@@ -121,8 +121,11 @@ mod vt {
     use std::ptr::{null, null_mut};
 
     #[link(name = "VideoToolbox", kind = "framework")]
+    unsafe extern "C" {}
     #[link(name = "CoreMedia", kind = "framework")]
+    unsafe extern "C" {}
     #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {}
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {}
 

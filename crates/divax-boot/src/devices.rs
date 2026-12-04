@@ -779,7 +779,6 @@ mod press_tests {
         STAR_TAP.store(0, Ordering::Release);
         STAR_FRAME_TAP.store(0, Ordering::Release);
         STAR_BURST_UNTIL.store(0, Ordering::Release);
-
     }
 
     #[test]

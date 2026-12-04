@@ -1,4 +1,4 @@
-//! ARMv7 / Thumb-2 → Rust translation (M3).
+//! ARMv7 Thumb-2 (with VFPv3 and NEON) → Rust translation.
 //!
 //! The pipeline inside this crate:
 //!
@@ -10,8 +10,9 @@
 //! 4. [`emit`] — Rust source emission: one `unsafe fn` per guest function, basic blocks as a flat
 //!    `loop` + `match`.
 //!
-//! VFP/NEON and the coprocessor space decode as [`ir::Insn::Unsupported`] in the first M3 pass
-//! and are filled in next.
+//! The meaning of each operation lives once, in `divax-rt` (`alu`, `ops`, `vfp`, `neon`): the
+//! executor and the emitted Rust call the same functions. Encodings the game does not use decode as
+//! [`ir::Insn::Unsupported`] and become a `trap` in the emitted code.
 
 pub mod decode;
 pub mod emit;

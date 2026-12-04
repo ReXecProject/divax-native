@@ -248,9 +248,15 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, text).unwrap();
         };
-        put("vita/ux0/user/00/savedata/app_psp2_r/MAIN000/data.bin", "save");
+        put(
+            "vita/ux0/user/00/savedata/app_psp2_r/MAIN000/data.bin",
+            "save",
+        );
         put("vita/ux0/user/00/savedata/.DS_Store", "");
-        put("backups/PCSB01007/100/app_psp2_r/MAIN000/data.bin", "old save");
+        put(
+            "backups/PCSB01007/100/app_psp2_r/MAIN000/data.bin",
+            "old save",
+        );
         put("library/PCSB01007/install.toml", "x");
         put("keys.txt", "k");
         put(
@@ -261,7 +267,10 @@ mod tests {
         assert!(migrate_from(&old, &new).unwrap());
         let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
         assert_eq!(read(new.saves.join("MAIN000/data.bin")), "save");
-        assert_eq!(read(new.backups.join("PCSB01007/100/MAIN000/data.bin")), "old save");
+        assert_eq!(
+            read(new.backups.join("PCSB01007/100/MAIN000/data.bin")),
+            "old save"
+        );
         assert_eq!(read(new.library.join("PCSB01007/install.toml")), "x");
         assert_eq!(read(new.keys.clone()), "k");
         assert!(read(new.config.clone()).contains(&new.keys.display().to_string()));

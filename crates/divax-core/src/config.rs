@@ -41,15 +41,11 @@ pub struct GraphicsSettings {
     pub scale: u32,
     /// Upper bound for the automatic scale.
     pub max_scale: u32,
-    /// Frame-pacing target. Project DIVA X runs its logic at 30 Hz; the display runs at 60.
+    /// Frame rate during songs: 60, 120 or 0 (unlimited). Menus and movies always run at 60.
     pub target_fps: u32,
     pub vsync: bool,
-    /// Compile shaders during recompilation instead of on first use.
+    /// Fill the shader cache while installing (install stage 7).
     pub shader_precompile: bool,
-    /// Backend name, fixed to Vulkan for now.
-    pub renderer: String,
-    /// `auto`, `kosmickrisp` or `system`.
-    pub driver: String,
     pub anisotropy: bool,
     pub fps_overlay: bool,
     /// Open the game window full screen (F11 / ⌘F toggles it while playing).
@@ -67,8 +63,6 @@ impl Default for GraphicsSettings {
             target_fps: 60,
             vsync: true,
             shader_precompile: true,
-            renderer: String::from("vulkan"),
-            driver: String::from("auto"),
             anisotropy: true,
             fps_overlay: false,
             fullscreen: false,

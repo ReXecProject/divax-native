@@ -1,13 +1,13 @@
-//! SceGxm, reimplemented on the host (PLAN §2.3, option B).
+//! SceGxm's state, kept on the host.
 //!
 //! This layer keeps the state the GXM API defines — initialisation, mapped memory, contexts, the
 //! shader patcher and its programs, render targets, the display queue — and answers queries about
-//! programs from the GXP binaries themselves. Drawing is recorded, not rendered: turning scenes
-//! into Vulkan work is M5/M6. Semantics and error codes follow Vita3K's `modules/SceGxm`.
+//! programs from the GXP binaries themselves. The engine's graphics device (`divax_native::gfx`)
+//! draws through the renderer's frontend, which this module installs. Semantics and error codes follow Vita3K's `modules/SceGxm`.
 
-use divax_native::guest::abi::{read_u32, write_u32};
 use crate::runtime::guest_call;
 pub use divax_native::gfx::Object;
+use divax_native::guest::abi::{read_u32, write_u32};
 
 fn rd(mem: &GuestMemory, addr: u32) -> u32 {
     mem.read_u32(addr).unwrap_or(0)
@@ -352,7 +352,11 @@ pub(crate) fn color_surface_init_with(mem: &mut GuestMemory, surface: u32, args:
     0
 }
 
-pub(crate) fn depth_stencil_surface_init_with(mem: &mut GuestMemory, surface: u32, args: [u32; 5]) -> u32 {
+pub(crate) fn depth_stencil_surface_init_with(
+    mem: &mut GuestMemory,
+    surface: u32,
+    args: [u32; 5],
+) -> u32 {
     let [format, kind, stride, depth, stencil] = args;
     if surface == 0 {
         return SCE_GXM_ERROR_INVALID_POINTER;
@@ -393,7 +397,12 @@ const PROGRAM_DEFAULT_UNIFORM_BUFFER_COUNT: u32 = 0x64;
 
 // ---- shader patcher -----------------------------------------------------------------------
 
-pub(crate) fn shader_patcher_create_with(cpu: &mut Cpu, mem: &mut GuestMemory, p: u32, out: u32) -> u32 {
+pub(crate) fn shader_patcher_create_with(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    p: u32,
+    out: u32,
+) -> u32 {
     if p == 0 || out == 0 {
         return SCE_GXM_ERROR_INVALID_POINTER;
     }
@@ -411,7 +420,11 @@ pub(crate) fn shader_patcher_create_with(cpu: &mut Cpu, mem: &mut GuestMemory, p
     0
 }
 
-pub(crate) fn shader_patcher_destroy_with(cpu: &mut Cpu, mem: &mut GuestMemory, handle: u32) -> u32 {
+pub(crate) fn shader_patcher_destroy_with(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+) -> u32 {
     let patcher = gxm().patchers.remove(&handle);
     match patcher {
         Some(patcher) => {
@@ -445,7 +458,12 @@ pub(crate) fn register_program(
     0
 }
 
-pub(crate) fn unregister_program_with(cpu: &mut Cpu, mem: &mut GuestMemory, handle: u32, id: u32) -> u32 {
+pub(crate) fn unregister_program_with(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+    id: u32,
+) -> u32 {
     let found = gxm().registered.remove(&id).is_some();
     if let (true, Some(patcher)) = (found, patcher_of(handle)) {
         patcher_free(cpu, mem, &patcher, id);
@@ -864,7 +882,12 @@ fn surfaces(
 
 /// The renderer frontend: a scene on a color surface (and depth/stencil), both as the game's
 /// `SceGxmColorSurface` / `SceGxmDepthStencilSurface` at these addresses.
-pub(crate) fn begin_scene_at(mem: &GuestMemory, handle: u32, color_ptr: u32, depth_ptr: u32) -> u32 {
+pub(crate) fn begin_scene_at(
+    mem: &GuestMemory,
+    handle: u32,
+    color_ptr: u32,
+    depth_ptr: u32,
+) -> u32 {
     let (color, depth) = surfaces(mem, color_ptr, depth_ptr);
     begin_scene_on(handle, color, depth)
 }

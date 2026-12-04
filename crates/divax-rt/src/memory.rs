@@ -5,9 +5,8 @@
 //! 32-bit pointer semantics are preserved exactly.
 //!
 //! The block is one allocation. On macOS/Linux a 4 GiB `alloc_zeroed` is backed by lazily faulted
-//! zero pages, so peak RSS follows what the guest actually touches (the M1 target of < 300 MB for
-//! a 2.5 GB package holds here too). Windows commits eagerly; M10 swaps this for a
-//! reserve/commit `VirtualAlloc` pair. Tests use small blocks.
+//! zero pages, so peak RSS follows what the guest actually touches . Windows commits eagerly; a port there
+//! needs a reserve/commit `VirtualAlloc` pair. Tests use small blocks.
 //!
 //! All accesses are little-endian (the Vita is LE) and may be unaligned: ARMv7 with SCTLR.A = 0
 //! allows unaligned word/halfword accesses, and the game relies on that.
@@ -30,7 +29,7 @@ pub struct GuestMemory {
     owned: bool,
 }
 
-// The block is plain memory shared by the host threads that run guest threads (M4); guest-side
+// The block is plain memory shared by the host threads that run guest threads; guest-side
 // synchronisation is the guest program's own business, as on real hardware.
 unsafe impl Send for GuestMemory {}
 unsafe impl Sync for GuestMemory {}

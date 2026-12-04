@@ -64,7 +64,7 @@ fn module(elf: &Elf32, shift: u32) -> Result<(Vec<Function>, Report), String> {
             patched.extend(reloc::variable_patches(refs, &placements));
         }
     }
-    let (lo, hi) = elf.text().ok_or("metin segmenti yok")?;
+    let (lo, hi) = elf.text().ok_or("no text segment")?;
     let stubs: Vec<u32> = info.import_stubs().map(|(_, _, s)| s & !1).collect();
     let code_end = stubs.iter().copied().min().unwrap_or(hi);
     let code = (lo.wrapping_add(shift), code_end.wrapping_add(shift));
@@ -147,7 +147,7 @@ pub fn recompile(eboot: &Path, modules: Option<&Path>, out: &Path) -> Result<usi
     }
     let written = write(&mut all, out).map_err(|e| format!("{}: {e}", out.display()))?;
     println!(
-        "{} fonksiyon, {:.1} MiB Rust → {} ({:.1} s)",
+        "{} functions, {:.1} MiB of Rust → {} ({:.1} s)",
         all.len(),
         written as f64 / 1048576.0,
         out.display(),
@@ -160,7 +160,7 @@ pub fn recompile(eboot: &Path, modules: Option<&Path>, out: &Path) -> Result<usi
 
 fn print(name: &str, r: &Report) {
     println!(
-        "{name}: {} fonksiyon, {} komut · indirgenemez {} · dolaylı dal {} · FPSCR yazımı {} · çağrı ötesi bayrak {}",
+        "{name}: {} functions, {} instructions · irreducible {} · indirect branches {} · FPSCR writes {} · flags across calls {}",
         r.functions,
         r.instructions,
         r.irreducible,
@@ -169,7 +169,11 @@ fn print(name: &str, r: &Report) {
         r.foreign_flags.len()
     );
     for (kind, at) in &r.traps {
-        println!("  çevrilmeyen {kind}: {} (ilki 0x{:08x})", at.len(), at[0]);
+        println!(
+            "  not translated {kind}: {} (first at 0x{:08x})",
+            at.len(),
+            at[0]
+        );
     }
     let slow: usize = r.simd_calls.values().sum();
     if slow != 0 {
@@ -204,9 +208,10 @@ fn write(all: &mut Vec<Function>, out: &Path) -> std::io::Result<usize> {
     let total: usize = all.iter().map(|f| f.size).sum();
     // The runtime the generated code links against: the app's copy in `DivaX/Toolchain`, or
     // the workspace this program was built from.
-    let root = divax_core::toolchain::runtime_source(&divax_core::Paths::resolve()).ok_or_else(
-        || std::io::Error::other("The DivaX runtime source is missing; run setup first."),
-    )?;
+    let root =
+        divax_core::toolchain::runtime_source(&divax_core::Paths::resolve()).ok_or_else(|| {
+            std::io::Error::other("The DivaX runtime source is missing; run setup first.")
+        })?;
     let root = root.canonicalize()?;
     let crates = root.join("crates");
     let mut members = Vec::new();

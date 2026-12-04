@@ -3,7 +3,8 @@
 //! - [`gxp`]: the GXP shader program format (header, parameters, varyings, USSE code).
 //! - [`stream`]: what one draw needs, captured from GXM state as plain data: render target,
 //!   programs, vertex and index data, uniforms, textures and fixed-function state. A frame's
-//!   draws form the stream a backend (the software reference, later Vulkan) executes.
+//!   draws form the stream a backend (the Metal renderer, or the software
+//!   reference used in tests) executes.
 
 pub mod gxp;
 pub mod msl;

@@ -76,7 +76,7 @@ pub fn alloc(mem: &mut GuestMemory, name: u32, kind: u32, size: u32, opt: u32) -
     if size == 0 {
         return ERROR_INVALID_ARGUMENT;
     }
-    if size % minimum != 0 {
+    if !size.is_multiple_of(minimum) {
         return size_error;
     }
     let mut align = minimum;

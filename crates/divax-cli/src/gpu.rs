@@ -14,7 +14,7 @@ pub fn translate(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(root) = options.out else {
-        eprintln!("--root gerekli");
+        eprintln!("--root is required");
         return ExitCode::from(2);
     };
     let gpu = match divax_metal::Renderer::new() {
@@ -25,7 +25,7 @@ pub fn translate(args: &[String]) -> ExitCode {
         }
     };
     let Ok(dir) = std::fs::read_dir(&root) else {
-        eprintln!("{} okunamadı", root.display());
+        eprintln!("cannot read {}", root.display());
         return ExitCode::FAILURE;
     };
     let mut files: Vec<_> = dir
@@ -63,7 +63,7 @@ pub fn translate(args: &[String]) -> ExitCode {
         }
     }
     println!(
-        "{} program · {good} çevrildi ve derlendi · {:.1} s ({})",
+        "{} programs · {good} translated and compiled · {:.1} s ({})",
         files.len(),
         started.elapsed().as_secs_f32(),
         gpu.device_name()
@@ -106,7 +106,7 @@ pub fn compare(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(path) = options.input else {
-        eprintln!("--file gerekli");
+        eprintln!("--file is required");
         return ExitCode::from(2);
     };
     let frame: divax_gfx::stream::Frame = match std::fs::read_to_string(&path)
@@ -147,7 +147,7 @@ pub fn compare(args: &[String]) -> ExitCode {
     gpu.finish();
     let warm = started.elapsed().as_secs_f32() * 1000.0;
     println!(
-        "kare {} · yazılım {}/{} çizim · GPU {}/{} · {cold:.0} ms ilk, {warm:.1} ms sonra",
+        "frame {} · software {}/{} draws · GPU {}/{} · {cold:.0} ms first, {warm:.1} ms after",
         frame.index,
         reference.draws,
         frame.draw_count(),
@@ -160,14 +160,14 @@ pub fn compare(args: &[String]) -> ExitCode {
     let mut worst = 0;
     for address in gpu.surfaces() {
         let Some(reference) = software.surfaces.get(&address) else {
-            println!("  {address:08x}: yazılımda yok");
+            println!("  {address:08x}: not in the software render");
             continue;
         };
         let (w, h, a) = reference.rgb8();
         let b = match gpu.read(address) {
             Ok((_gw, _gh, b)) if b.len() == a.len() => b,
             Ok((gw, gh, b)) => {
-                println!("  {address:08x}: GPU {gw}x{gh} ({scale}x), yazılım {w}x{h}");
+                println!("  {address:08x}: GPU {gw}x{gh} ({scale}x), software {w}x{h}");
                 if let Some(out) = &options.out {
                     let _ = std::fs::create_dir_all(out);
                     let file = out.join(format!("{}_{address:08x}_gpu.png", frame.index));
@@ -193,7 +193,7 @@ pub fn compare(args: &[String]) -> ExitCode {
         }
         worst = worst.max(far);
         println!(
-            "  {address:08x} {w}x{h}: en çok {max}, {far} piksel > 2 (%{:.2}), ortalama {:.3}",
+            "  {address:08x} {w}x{h}: max {max}, {far} pixels > 2 ({:.2} %), mean {:.3}",
             far as f32 * 100.0 / (w * h) as f32,
             sum as f32 / (w * h) as f32
         );
@@ -209,6 +209,6 @@ pub fn compare(args: &[String]) -> ExitCode {
             }
         }
     }
-    println!("  en kötü yüzey: {worst} piksel");
+    println!("  worst surface: {worst} pixels");
     ExitCode::SUCCESS
 }

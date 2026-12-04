@@ -52,7 +52,9 @@ fn main() -> Result<(), slint::PlatformError> {
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attributes| {
             use slint::winit_030::winit::window::Theme;
-            attributes.with_transparent(false).with_theme(Some(Theme::Dark))
+            attributes
+                .with_transparent(false)
+                .with_theme(Some(Theme::Dark))
         })
         .select()?;
     let paths = Paths::resolve();
@@ -76,7 +78,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_page(1);
     }
     // Components: checked off the UI thread, set up at once if anything is missing.
-    ui.set_setup_steps(setup_rows(&vec![(false, "checking…".to_string()); SETUP_STEPS.len()], None, None));
+    ui.set_setup_steps(setup_rows(
+        &vec![(false, "checking…".to_string()); SETUP_STEPS.len()],
+        None,
+        None,
+    ));
     check_components(&ui, &launcher, true);
     ui.on_start_setup({
         let weak = ui.as_weak();
@@ -115,8 +121,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file("Choose the Project DIVA X (EU) package", &["pkg"])
-            {
+            if let Some(path) = choose_file("Choose the Project DIVA X (EU) package", &["pkg"]) {
                 update_setting(&launcher, |s| {
                     s.library.last_pkg = path.display().to_string()
                 });
@@ -128,8 +133,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file("Choose the licence (work.bin)", &["bin", "rif"])
-            {
+            if let Some(path) = choose_file("Choose the licence (work.bin)", &["bin", "rif"]) {
                 update_setting(&launcher, |s| {
                     s.library.last_license = path.display().to_string();
                 });
@@ -141,8 +145,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file("Choose your key file (key = value lines)", &[])
-            {
+            if let Some(path) = choose_file("Choose your key file (key = value lines)", &[]) {
                 update_setting(&launcher, |s| {
                     s.library.keys_file = path.display().to_string()
                 });
@@ -474,12 +477,14 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
                 .map(|d| d.join("keys.txt"))
                 .filter(|k| !file.is_empty() && k.is_file())
         };
-        let found = Some(kept.clone())
-            .filter(|k| k.is_file())
-            .or_else(|| {
-                let from = beside(&current.last_pkg).or_else(|| beside(&current.last_license))?;
-                Some(if std::fs::copy(&from, &kept).is_ok() { kept.clone() } else { from })
-            });
+        let found = Some(kept.clone()).filter(|k| k.is_file()).or_else(|| {
+            let from = beside(&current.last_pkg).or_else(|| beside(&current.last_license))?;
+            Some(if std::fs::copy(&from, &kept).is_ok() {
+                kept.clone()
+            } else {
+                from
+            })
+        });
         update_setting(launcher, |s| {
             s.library.keys_file = found.map(|k| k.display().to_string()).unwrap_or_default();
         });
@@ -529,9 +534,10 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
     } else {
         match divax_container::rif::Licence::read(Path::new(&s.library.last_license)) {
             Ok(l) => match &content_id {
-                Some(c) if *c != l.content_id => {
-                    (2, format!("This licence is for other content: {}", l.content_id))
-                }
+                Some(c) if *c != l.content_id => (
+                    2,
+                    format!("This licence is for other content: {}", l.content_id),
+                ),
                 _ => (1, format!("Licence {}", l.content_id)),
             },
             Err(e) => (2, format!("Could not read the licence: {e}")),
@@ -561,7 +567,6 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
     };
     ui.set_keys_state(state);
     ui.set_keys_message(message.into());
-
 }
 
 /// The installer, next to this program or in the workspace it was built from.
@@ -580,7 +585,11 @@ fn divaxctl() -> Option<PathBuf> {
 
 // ── Components ───────────────────────────────────────────────────────────────────────────────────
 
-fn setup_rows(steps: &[(bool, String)], active: Option<usize>, failed: Option<usize>) -> ModelRc<StageRow> {
+fn setup_rows(
+    steps: &[(bool, String)],
+    active: Option<usize>,
+    failed: Option<usize>,
+) -> ModelRc<StageRow> {
     let rows: Vec<StageRow> = SETUP_STEPS
         .iter()
         .enumerate()
@@ -668,7 +677,11 @@ fn start_setup(ui: &MainWindow, launcher: &Arc<Launcher>) {
             }
             if let Some(rest) = line.strip_prefix("@progress ") {
                 let mut parts = rest.splitn(3, ' ');
-                step = parts.next().and_then(|v| v.parse().ok()).unwrap_or(step).min(steps.len() - 1);
+                step = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(step)
+                    .min(steps.len() - 1);
                 let fraction: f32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 steps[step] = (fraction >= 1.0, parts.next().unwrap_or("").to_string());
                 let rows = steps.clone();
@@ -849,7 +862,11 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, rebuild: bool) {
                 post(&weak, move |ui| {
                     ui.set_install_progress(game::overall_progress(i, fraction));
                     ui.set_install_message(
-                        format!("{} — {text}", game::INSTALL_STAGES[i.min(game::INSTALL_STAGES.len() - 1)].0).into(),
+                        format!(
+                            "{} — {text}",
+                            game::INSTALL_STAGES[i.min(game::INSTALL_STAGES.len() - 1)].0
+                        )
+                        .into(),
                     );
                     ui.set_stages(stage_rows(Some(i), None, &rows));
                 });
@@ -885,10 +902,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, rebuild: bool) {
                     ui.set_stages(stage_rows(Some(usize::MAX), None, &details));
                     ui.set_install_message("Installation complete.".into());
                     refresh_library(ui, &launcher2);
-                    toast(
-                        ui,
-                        "Installation complete. Press Play to start.".into(),
-                    );
+                    toast(ui, "Installation complete. Press Play to start.".into());
                     ui.set_page(0);
                 }
                 Some(e) => {

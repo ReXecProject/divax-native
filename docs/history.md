@@ -76,4 +76,4 @@ Along the way:
 - About 21,000 functions are translated; 75 are native replacements.
 - A full session (title, menus, opening movie, a song, saving) makes **0** import calls.
 - Median about 180 FPS at 2× with unlimited FPS on an A18 Pro, and a steady 60 in menus.
-- 235 tests pass.
+- 232 tests pass, and clippy is clean.

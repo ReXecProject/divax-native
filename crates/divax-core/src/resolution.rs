@@ -7,8 +7,8 @@
 //! `Auto` picks the largest integer scale whose frame still fits the window or display, so the
 //! game never renders more pixels than it can show (a 1080p window renders at 2×, allowing the
 //! 8-pixel shortfall of 1088 against 1080), capped at the user's ceiling. While playing, the
-//! window lowers it further when frames do not fit the frame-rate budget. A manual choice is clamped the same way, and the runtime lowers it further when
-//! frame time exceeds the budget (dynamic resolution, M5).
+//! window lowers it further when frames do not fit the frame-rate budget (dynamic resolution). A
+//! manual choice is clamped the same way.
 
 use crate::display::DisplayInfo;
 
