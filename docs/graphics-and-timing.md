@@ -1,0 +1,96 @@
+# Graphics, sound and timing
+
+## Rendering on Metal
+
+- **The GPU reads guest memory directly.** All 4 GiB of guest memory is one Metal buffer. Vertex
+  streams, index buffers and uniforms are read where the game wrote them, with no per-frame copy.
+- **Native graphics device.** The engine's GXM device (see [Runtime](runtime.md)) calls the
+  renderer's `Frontend` directly: set program, uniforms, vertex streams, textures and samplers,
+  render state, draws, scenes and presentation. No `sceGxm*` call is made per frame.
+- **Shaders.** The game's GXP programs (USSE bytecode) are parsed and translated to Metal Shading
+  Language by `divax-gfx`, then compiled into pipelines by `divax-metal`.
+- **Textures.** Vita texture formats are decoded and uploaded. To find changed textures, the renderer
+  samples their contents instead of write-protecting memory (protecting pages that the GPU has mapped
+  stalled it). Textures seen changing, such as movies and glyph atlases, are hashed every frame;
+  the rest every 60 frames.
+- **Partial surface copies.** The engine reads one part of a render surface while it draws another.
+  For each copy of a surface, the renderer tracks the rectangle drawn since the copy was taken and
+  refreshes only that rectangle. This cut the GPU time per frame from 7.0 to 4.7 ms.
+- **Frames in flight.** The engine's vertex ring has three parts, so the GPU may run up to two frames
+  behind the game.
+
+## Resolution
+
+The Vita renders at 960 × 544. DivaX renders at an **integer multiple** of that, from 1× to 6×
+(6× is 5760 × 3264), so the game's pixel-aligned lyrics, notes and HUD stay sharp.
+
+- **Auto:** the largest scale that fits the window or display, up to the user's ceiling.
+- **Dynamic resolution:** while playing, the scale steps down when the frame does not fit the
+  frame budget, and steps back up when there is room again. The decision uses the GPU time each frame adds,
+  and is not made while a movie plays.
+- **Low-end mode:** fewer render passes and a 1× ceiling, for weak GPUs.
+
+## Shader cache
+
+Compiling a Metal pipeline the first time it is needed causes a visible stutter. The cache avoids it:
+
+- **Recording.** The first time a pipeline is created, its inputs are added to
+  `Game/PCSB01007/shaders/variants.jsonl`, one JSON line per pipeline. The inputs are the vertex
+  program with its attribute and stream layout, the fragment program, the blend state, the surface
+  format and the depth buffer. Both programs' bytes are saved as `programs/<hash>.gxp`.
+- **At start-up.** Before the first frame, the window compiles every recorded variant plus the seed
+  list. The seed list is `crates/divax-cli/shaders/PCSB01007.jsonl`; it holds hashes and pipeline
+  state only, no game data.
+- **Install stage 7** (`divaxctl precache`). This stage boots the game without a window until the
+  game stops registering shader programs; it registers all 3,414 at start. Then it compiles every
+  variant whose programs are now on disk. So the first real session is already smooth.
+- Programs are collected at run time because the game's shader archive inside `data.psarc` is
+  encrypted with a key that DivaX does not carry.
+
+## Frame rate
+
+The player chooses **60 FPS, 120 FPS or Unlimited**. These rules decide which rate is used:
+
+| Situation | Rate used |
+| :--- | :--- |
+| A song is being played | The chosen rate |
+| Menus, loading, results | 60 |
+| A movie is playing | 60 |
+| The game's own 30 FPS mode | 30 |
+
+The rules come from how the engine keeps time:
+
+- **During a song** the engine's PV clock (`0x810f30e0`) steps the dance, stage and notes by the
+  music's time, so a higher frame rate is just smoother. The native refresh-rate query
+  (`g_81336dec`) can tell when the PV clock is the caller (return address `0x810f3124`). In that
+  case it calls `divax_rt::system::song_tick()`. `song_playing()` stays true for 0.5 s after the
+  last tick.
+- **In menus** much of the animation steps once per frame, so at 120 FPS it would run twice as
+  fast. Menus therefore stay at 60.
+- **Movies:** the movie player takes the next picture only when a frame starts at least 16.667 ms
+  after the previous one. At higher rates, movies stutter or stall. While a picture has been decoded
+  in the last 250 ms, the rate is 60.
+
+`divax-boot`'s `effective_fps` puts these rules together. The rate in force drives both the
+frame pacing (`wait_vblank`) and the refresh rate reported to the game (`refresh_rate_hz`, twice
+the rate, because the engine draws every second v-blank). When the rate changes, pacing restarts its
+tick count. No game code is patched for any of this.
+
+## Sound
+
+- The engine's sound system (voices, racks, output and the sound thread) is replaced by
+  `divax_native::sound`. It decodes 16-bit PCM and HEVAG ADPCM, and resamples everything to 48 kHz. It mixes
+  in `f32` and clamps once at the end.
+- Music streams through two buffers that the engine's Ogg decoder refills. The refill runs on the
+  sound thread under the voice's mutex and outside the mixer's lock, so no lock order can
+  deadlock.
+- `divax-audio` drives Core Audio's default output unit. Its real-time callback takes exactly
+  one hardware cycle of frames from a lock-free ring, and never locks or allocates. If the
+  stream runs short, the output fades out over about 1 ms instead of clicking.
+
+## Movies
+
+The engine's AVC calls go to VideoToolbox through `kernel::Platform::video`. Decoded pictures are
+reordered into display order (`avc_order`) and handed back to the engine's movie player, which
+uploads them as a texture like any other. The opening movie plays at its full 29.97 pictures a
+second.

@@ -130,7 +130,8 @@ your .pkg ──► decrypt ──► translate to Rust ──► compile ──
 4. **Compile:** Rust builds one native program, and the game's shaders are prepared ahead of
    time so play does not stutter.
 
-The full technical story is in [`docs/NATIVE.md`](docs/NATIVE.md).
+Want the details? The [documentation](docs/README.md) covers the architecture, the recompiler,
+the native runtime, graphics and timing, installing, and development.
 
 ## Building from source
 
