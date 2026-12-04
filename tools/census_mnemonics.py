@@ -320,7 +320,7 @@ def check(path: str, show: int) -> int:
         for line in f:
             parts = line.split()
             if len(parts) < 6:
-                sys.exit("dump çıktısında IR sütunu yok; divaxctl dump'ı yeniden çalıştırın")
+                sys.exit("the dump has no IR column; run divaxctl dump again")
             if parts[4] != "1":
                 continue
             addr, low, high = int(parts[0], 16), int(parts[1], 16), int(parts[2], 16)
@@ -371,9 +371,9 @@ def check(path: str, show: int) -> int:
                 wrong[key] += 1
                 examples.setdefault(key, f"{addr:08x}: {low:04x} {high:04x}  {insn.mnemonic} {insn.op_str}")
     bad = sum(wrong.values())
-    print(f"kontrol edilen {checked} çevrilmiş komut · Capstone ile çelişen {bad} · "
-          f"eşlemesi olmayan {sum(unmapped.values())}\n")
-    for title, table in (("ÇELİŞKİLER (capstone → IR)", wrong), ("EŞLEMESİ OLMAYAN", unmapped)):
+    print(f"checked {checked} translated instructions · disagree with Capstone {bad} · "
+          f"unmapped {sum(unmapped.values())}\n")
+    for title, table in (("DISAGREEMENTS (capstone → IR)", wrong), ("UNMAPPED", unmapped)):
         if not table:
             continue
         print(title)
@@ -385,9 +385,9 @@ def check(path: str, show: int) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("words", help="divaxctl dump çıktısı (TSV, 5 sütun)")
+    parser.add_argument("words", help="divaxctl dump output (TSV, 5 columns)")
     parser.add_argument("--top", type=int, default=60)
-    parser.add_argument("--check", action="store_true", help="çevrilmiş komutların IR biçimini Capstone ile karşılaştır")
+    parser.add_argument("--check", action="store_true", help="compare the IR form of translated instructions with Capstone")
     parser.add_argument("--show", type=int, default=20)
     args = parser.parse_args()
     if args.check:
@@ -402,7 +402,7 @@ def main() -> int:
         for line in f:
             parts = line.split()
             if len(parts) < 5:  # noqa: PLR2004
-                sys.exit("dump çıktısında 'ok' sütunu yok; divaxctl dump'ı yeniden çalıştırın")
+                sys.exit("the dump has no 'ok' column; run divaxctl dump again")
             total += 1
             if parts[4] == "1":
                 continue
@@ -420,9 +420,9 @@ def main() -> int:
             sizes[size] += 1
             examples.setdefault(key, f"{low:04x} {high:04x}  {insn.mnemonic} {insn.op_str}" if insn else f"{low:04x} {high:04x}")
 
-    print(f"toplam {total} · çevrilmeyen {missing} (%{missing * 100 / max(total, 1):.1f}) · "
+    print(f"{total} in all · not translated {missing} ({missing * 100 / max(total, 1):.1f} %) · "
           f"16-bit {sizes[2]} · 32-bit {sizes[4]}\n")
-    print(f"{'mnemonic':<14}{'adet':>9}{'pay':>8}  örnek")
+    print(f"{'mnemonic':<14}{'count':>9}{'share':>8}  example")
     for key, n in counts.most_common(args.top):
         print(f"{key:<14}{n:>9}{n * 100 / max(missing, 1):>7.1f}%  {examples[key]}")
     return 0

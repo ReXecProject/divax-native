@@ -36,8 +36,8 @@ def group_key(low: int, high: int) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("words", help="divaxctl dump çıktısı (TSV)")
-    parser.add_argument("--show", type=int, default=10, help="kaç uyuşmazlık grubu gösterilsin")
+    parser.add_argument("words", help="divaxctl dump output (TSV)")
+    parser.add_argument("--show", type=int, default=10, help="how many mismatch groups to show")
     args = parser.parse_args()
 
     md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
@@ -76,12 +76,12 @@ def main() -> int:
                                  decoded[0].mnemonic, decoded[0].op_str)
 
     total = rows or 1
-    print(f"toplam {rows} komut · uyumlu {agree} (%{agree * 100 / total:.1f}) "
-          f"· uyuşmazlık {rows - agree - unknown} · capstone tanımadı {unknown}")
+    print(f"{rows} instructions · agree {agree} ({agree * 100 / total:.1f} %) "
+          f"· mismatch {rows - agree - unknown} · unknown to Capstone {unknown}")
 
     if mismatch:
-        print("\nsize uyuşmazlıkları (kodlama grubuna göre):")
-        print(f"  {'grup':<8} {'adet':>9}  örnek")
+        print("\nsize mismatches (by encoding group):")
+        print(f"  {'group':<8} {'count':>9}  example")
         for key, count in mismatch.most_common(args.show):
             word, ours, theirs, mnemonic, operands = examples[key]
             print(f"  {key:<8} {count:>9}  {word} biz={ours} capstone={theirs} {mnemonic} {operands}")
