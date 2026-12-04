@@ -188,9 +188,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file("Choose your key file (key = value lines)", &[]) {
+            if let Some(path) = choose_file(
+                "Choose a key file. A file from a key folder or a Vita3K source folder brings the rest of that folder with it.",
+                &[],
+            ) {
+                // Added to the data folder's keys.txt, so keys from several sources add up.
+                let kept = launcher.paths.root.join("keys.txt");
+                let file = match divax_container::keys::add_to_file(&path, &kept) {
+                    Ok(_) => kept,
+                    Err(_) => path,
+                };
                 update_setting(&launcher, |s| {
-                    s.library.keys_file = path.display().to_string()
+                    s.library.keys_file = file.display().to_string()
                 });
                 refresh_files(&weak.unwrap(), &launcher);
             }
@@ -668,28 +677,6 @@ fn choose_file(prompt: &str, types: &[&str]) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-/// Which `pkg_revN` a key file supplies, and whether it has SELF keys.
-fn key_file_contents(path: &Path) -> Result<(Vec<u8>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut revisions = Vec::new();
-    let mut selfs = false;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let (k, v) = (k.trim(), v.trim().trim_matches('"'));
-        if let Some(rev) = k.strip_prefix("pkg_rev")
-            && let Ok(rev) = rev.parse()
-            && v.len() == 32
-        {
-            revisions.push(rev);
-        }
-        selfs |= k.starts_with("self.") && v.contains(':');
-    }
-    Ok((revisions, selfs))
-}
-
 fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
     // Keys are found, not asked for: the file picked before, `keys.txt` in the data folder, or a
     // `keys.txt` beside the package or the licence (copied into the data folder once).
@@ -704,11 +691,13 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
         };
         let found = Some(kept.clone()).filter(|k| k.is_file()).or_else(|| {
             let from = beside(&current.last_pkg).or_else(|| beside(&current.last_license))?;
-            Some(if std::fs::copy(&from, &kept).is_ok() {
-                kept.clone()
-            } else {
-                from
-            })
+            Some(
+                if divax_container::keys::add_to_file(&from, &kept).is_ok() {
+                    kept.clone()
+                } else {
+                    from
+                },
+            )
         });
         update_setting(launcher, |s| {
             s.library.keys_file = found.map(|k| k.display().to_string()).unwrap_or_default();
@@ -778,14 +767,26 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
                 .to_string(),
         )
     } else {
-        match key_file_contents(Path::new(&s.library.keys_file)) {
-            Ok((revisions, selfs)) => match key_revision {
-                Some(r) if !revisions.contains(&r) => (
+        match divax_container::keys::KeySet::from_path(Path::new(&s.library.keys_file)) {
+            Ok(keys) => match key_revision {
+                Some(r) if !keys.package_revisions().contains(&r) => (
                     2,
-                    format!("The key file has no pkg_rev{r} key, which this package needs."),
+                    format!(
+                        "No package key for revision {r}, which this package needs. Add a key file that has it."
+                    ),
                 ),
-                _ if !selfs => (2, "The key file has no SELF keys (self.…).".to_string()),
-                _ => (1, "Decryption keys found".to_string()),
+                _ if !keys.decrypts_programs() => (
+                    2,
+                    "The package can be opened, but the game's programs need SELF and NPDRM keys too (key folders like vitakeys have package keys only). Add a key file that has them."
+                        .to_string(),
+                ),
+                _ => (
+                    1,
+                    format!(
+                        "Decryption keys found · {} SELF keys",
+                        keys.self_key_count()
+                    ),
+                ),
             },
             Err(e) => (2, format!("Could not read the key file: {e}")),
         }

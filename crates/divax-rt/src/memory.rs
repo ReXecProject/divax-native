@@ -325,7 +325,10 @@ fn map(len: usize) -> io::Result<*mut u8> {
     // Safety: layout is valid; a null return is handled as an allocation failure.
     let p = unsafe { alloc_zeroed(layout) };
     if p.is_null() {
-        return Err(io::Error::new(io::ErrorKind::OutOfMemory, "guest memory allocation failed"));
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "guest memory allocation failed",
+        ));
     }
     Ok(p)
 }

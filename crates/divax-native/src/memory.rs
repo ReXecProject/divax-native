@@ -257,7 +257,10 @@ mod tests {
         };
         assert!(b.take(0x1000, 0x1000).is_empty());
         assert!(b.take(0x3000, 0x1000).is_empty());
-        assert_eq!(b.take(0x1800, 0x2000), vec![(0x1800, 0x2000), (0x3000, 0x3800)]);
+        assert_eq!(
+            b.take(0x1800, 0x2000),
+            vec![(0x1800, 0x2000), (0x3000, 0x3800)]
+        );
         assert_eq!(b.used, vec![(0x1000, 0x4000)]);
     }
 }

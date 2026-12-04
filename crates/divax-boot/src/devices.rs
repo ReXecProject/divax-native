@@ -659,7 +659,11 @@ pub(crate) fn wait_vblank(count: u32) {
     let count = u64::from(count.max(1));
     // Locked to the display when VSync is on and its rate fits; the game's own 30 fps keeps the
     // Vita's clock.
-    let lock = if fps == 30 { None } else { display_lock(now, fps) };
+    let lock = if fps == 30 {
+        None
+    } else {
+        display_lock(now, fps)
+    };
     static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
     static LOCKED: AtomicBool = AtomicBool::new(false);
     if LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {

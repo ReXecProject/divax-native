@@ -879,7 +879,7 @@ export component MainWindow inherits Window {
                         if root.keys-state != 1: HorizontalLayout {
                             alignment: start;
                             Action {
-                                text: "Choose key file…";
+                                text: root.keys-path == "" ? "Choose key file…" : "Add keys…";
                                 quiet: true;
                                 enabled: !root.installing;
                                 clicked => { root.pick-keys(); }

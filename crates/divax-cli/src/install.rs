@@ -95,9 +95,15 @@ pub fn install(request: &Request) -> Result<(), String> {
     }
     if keys::pkg_vita_key(info.key_type).is_none() {
         return Err(format!(
-            "No decryption key for pkg_rev{}. Put your keys.txt next to the package or in the data folder.",
+            "No package key for revision {}. Put your keys.txt next to the package or in the data folder, or add one with `divaxctl keys <file or folder> --save`.",
             info.key_type
         ));
+    }
+    if let Some(file) = std::env::var_os("DIVAX_KEYS_FILE")
+        && let Ok(found) = keys::KeySet::from_path(Path::new(&file))
+        && !found.decrypts_programs()
+    {
+        return Err("The keys open the package but not the game's programs: SELF and NPDRM keys are missing (key folders such as vitakeys have package keys only). Add them with `divaxctl keys <file or folder> --save`.".into());
     }
     let cargo = toolchain(&paths)?;
     if !toolchain::developer_tools() {

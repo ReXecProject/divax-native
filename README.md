@@ -53,7 +53,7 @@ ordinary Mac program.
 | :--- | :--- |
 | `.pkg` | *Project DIVA X*, European release, version 1.00 (`PCSB01007`) |
 | `work.bin` | The licence for that package |
-| `keys.txt` | Your decryption keys. Put it next to the `.pkg`. |
+| `keys.txt` | Your decryption keys. Put it next to the `.pkg`; Vita3K, pkg2zip and sceutils key files work as they are ([Keys](docs/installing.md#keys)). |
 
 ## Getting started
 

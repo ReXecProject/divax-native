@@ -104,6 +104,7 @@ window visible when you measure.
 | `divaxctl imports --file eboot.elf` | Which import stubs are linked, bound or missing |
 | `divaxctl gxp`, `msl`, `compare`, `render` | Shader parsing, translation and offline rendering |
 | `divaxctl doctor` | Data folder, display and resolution |
+| `divaxctl keys <file or folder> [--save]` | Which keys a source holds; `--save` adds them to the data folder |
 
 The Capstone checks need Python 3 with `capstone` (`pip install capstone`):
 

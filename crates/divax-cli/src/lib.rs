@@ -37,6 +37,7 @@ pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCo
             ExitCode::SUCCESS
         }
         Some("doctor") => doctor(),
+        Some("keys") => keys_command(&args[1..]),
         Some("stages") => stages(),
         Some("settings") => settings(),
         Some("peek") => peek(&args[1..]),
@@ -101,11 +102,13 @@ fn use_key_file(args: &mut Vec<String>) {
         };
         let found = beside("--pkg").or_else(|| beside("--license"))?;
         let kept = paths.root.join("keys.txt");
-        Some(if std::fs::copy(&found, &kept).is_ok() {
-            kept
-        } else {
-            found
-        })
+        Some(
+            if divax_container::keys::add_to_file(&found, &kept).is_ok() {
+                kept
+            } else {
+                found
+            },
+        )
     });
     if let Some(file) = chosen {
         // SAFETY: called first thing in `main`, before any other thread exists.
@@ -840,6 +843,40 @@ fn json_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// `divaxctl keys <file or folder> [--save]`: which keys a source holds, never their values.
+fn keys_command(args: &[String]) -> ExitCode {
+    use divax_container::keys::KeySet;
+    let save = args.iter().any(|a| a == "--save");
+    let Some(source) = args.iter().find(|a| !a.starts_with("--")) else {
+        eprintln!("usage: divaxctl keys <file or folder> [--save]");
+        return ExitCode::FAILURE;
+    };
+    let source = Path::new(source);
+    let keys = match KeySet::from_path(source) {
+        Ok(keys) => keys,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", source.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}", keys.describe());
+    if save {
+        let to = Paths::resolve().root.join("keys.txt");
+        match divax_container::keys::add_to_file(source, &to) {
+            Ok(all) => println!("saved to {}\n{}", to.display(), all.describe()),
+            Err(e) => {
+                eprintln!("cannot write {}: {e}", to.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if keys.is_complete() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn doctor() -> ExitCode {

@@ -47,12 +47,33 @@ changes.
 The install form asks only for the package and the licence. The key file is looked up in this
 order:
 
-1. `--keys <file>` or `DIVAX_KEYS_FILE`;
+1. `--keys <file or folder>` or `DIVAX_KEYS_FILE`;
 2. the file chosen before in the launcher;
 3. `keys.txt` in the data folder;
-4. a `keys.txt` beside the package or the licence. This one is then copied into the data folder.
+4. a `keys.txt` beside the package or the licence. Its keys are then copied into the data folder.
 
-The keys stay in the user's file. They are never part of the program or the repository.
+Keys are read in the layouts they are usually kept in, so a key file found elsewhere works as
+it is:
+
+| Layout | Example | Holds |
+| :--- | :--- | :--- |
+| DivaX `key = value` | `pkg_rev2 = …`, `npdrm_rev0 = …`, `self.0x8.0.0x0.0xffffffffffffffff = key:iv` | All |
+| C arrays | Vita3K's `pkg.h`, pkg2zip's `pkg2zip.c`: `pkg_vita_2[] = { 0x.., … }` | Package keys |
+| Vita3K key registrations | `sce_utils.cpp`: `register_keys(KeyType::METADATA, SceType::SELF, …)` (retail keys only) | SELF and NPDRM keys |
+| sceutils `keys.py` | `SCE_KEYS.register(KeyType.METADATA, SceType.SELF, …)`, named arguments too | SELF and NPDRM keys |
+| Key folder | wargio/vitakeys: one 16-byte file per key, `gpkg-key-2`… | Package keys only |
+
+A file that does not hold every key is completed from its own folder, and a Vita3K source file
+from the rest of its checkout. Keys from several sources add up: each file chosen in the launcher
+(**Add keys…**) or given to `divaxctl keys <file or folder> --save` is added to the data folder's
+`keys.txt`, which only its owner can read. `divaxctl keys <file or folder>` alone says which keys
+a source holds and what is missing, never the keys themselves.
+
+The install needs package keys for the package's revision, and SELF keys for applications with an
+NPDRM key for the game's programs. A key folder such as vitakeys has only package keys, so it
+needs a second source.
+
+The keys stay in the user's files. They are never part of the program or the repository.
 
 ## The data folder
 
