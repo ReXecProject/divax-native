@@ -98,13 +98,20 @@ component NavItem inherits Rectangle {
     HorizontalLayout {
         padding-left: 14px;
         spacing: 12px;
-        Text {
-            text: icon;
-            width: 16px;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-            color: active ? Theme.accent : Theme.faint;
-            font-size: 14px;
+        Rectangle {
+            width: 18px;
+            Path {
+                width: 18px;
+                height: 18px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                fill: transparent;
+                stroke: root.active ? Theme.accent : Theme.muted;
+                stroke-width: 1.8px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
         }
         Text {
             text: label;
@@ -232,6 +239,53 @@ component BindChip inherits Rectangle {
         enabled: !root.fixed;
         mouse-cursor: root.fixed ? default : pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+    height: 22px;
+    width: t.preferred-width + 18px;
+    border-radius: 11px;
+    background: #ffffff14;
+    border-width: 1px;
+    border-color: #ffffff1f;
+    t := Text {
+        text: root.text;
+        color: #dfe8ec;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A label, a path and a button that opens it.
+component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    callback open();
+    spacing: 16px;
+    height: 32px;
+    Text {
+        text: root.label;
+        color: Theme.muted;
+        width: 80px;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: 12px;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    Action {
+        text: "Open";
+        quiet: true;
+        height: 30px;
+        clicked => { root.open(); }
     }
 }
 
@@ -473,7 +527,13 @@ export component MainWindow inherits Window {
     callback reset-bindings();
 
     // About
-    in property <string> about-text;
+    in property <string> version;
+    in property <string> data-path;
+    in property <string> settings-path;
+    in property <string> backups-path;
+    in property <string> logs-path;
+    callback open-path(string);
+    callback open-website();
 
     callback nav(int);
     callback pick-pkg();
@@ -530,11 +590,11 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                NavItem { icon: "▶"; label: "Library"; active: root.page == 0; activate => { root.nav(0); } }
-                NavItem { icon: "↓"; label: "Install"; active: root.page == 1; activate => { root.nav(1); } }
-                NavItem { icon: "■"; label: "Graphics"; active: root.page == 2; activate => { root.nav(2); } }
-                NavItem { icon: "●"; label: "Controls"; active: root.page == 3; activate => { root.nav(3); } }
-                NavItem { icon: "i"; label: "About"; active: root.page == 4; activate => { root.nav(4); } }
+                NavItem { icon: "M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z M10 8.5v7l5.5-3.5z"; label: "Library"; active: root.page == 0; activate => { root.nav(0); } }
+                NavItem { icon: "M12 4v11 M7.5 10.5L12 15l4.5-4.5 M5 20h14"; label: "Install"; active: root.page == 1; activate => { root.nav(1); } }
+                NavItem { icon: "M4 5h16a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M9 20h6 M12 16v4"; label: "Graphics"; active: root.page == 2; activate => { root.nav(2); } }
+                NavItem { icon: "M7.5 7h9a4.5 4.5 0 0 1 4.5 4.5v2a3 3 0 0 1-5.4 1.8L14 13h-4l-1.6 2.3A3 3 0 0 1 3 13.5v-2A4.5 4.5 0 0 1 7.5 7z M8 9.5v3.5 M6.25 11.25h3.5 M15.5 10.5h.01 M17.5 12.5h.01"; label: "Controls"; active: root.page == 3; activate => { root.nav(3); } }
+                NavItem { icon: "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z M12 11v5.5 M12 7.75h.01"; label: "About"; active: root.page == 4; activate => { root.nav(4); } }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     padding-left: 8px;
@@ -569,7 +629,7 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 0 && !root.installed: Section {
                         title: "Project DIVA X is not installed yet";
-                        subtitle: "Choose your European game package (PCSB01007, v1.00) and its licence. DivaX decrypts the package, recompiles the game into a native program and prepares its shaders.";
+                        subtitle: "Choose your game package and licence. DivaX turns the game into a native Mac program.";
                         HorizontalLayout {
                             alignment: start;
                             Action {
@@ -705,7 +765,7 @@ export component MainWindow inherits Window {
                                 padding: 16px;
                                 spacing: 12px;
                                 Text {
-                                    text: "The game files, the native program and the shader cache will be deleted. This cannot be undone.";
+                                    text: "The game, its native program and its shader cache will be deleted. This cannot be undone.";
                                     color: Theme.text;
                                     wrap: word-wrap;
                                 }
@@ -730,11 +790,11 @@ export component MainWindow inherits Window {
                     // Install
                     if root.page == 1: PageTitle {
                         title: "Install";
-                        subtitle: "Only the European release is accepted (content ID EP…, PCSB01007, version 1.00). The package and licence are yours; DivaX ships no game files or keys.";
+                        subtitle: "European release only: PCSB01007, version 1.00.";
                     }
                     if root.page == 1: Section {
-                        title: "Components";
-                        subtitle: root.cargo-state == 1 ? "Everything needed to compile the game is ready." : root.setting-up ? "Downloading what compiling the game needs. macOS may ask for your password to install Apple's tools." : "The game is compiled on this Mac. Setup downloads what that needs.";
+                        title: "Build tools";
+                        subtitle: root.cargo-state == 1 ? "Ready." : root.setting-up ? "Downloading the build tools. macOS may ask for your password." : "The game is built on this Mac. These tools are needed once.";
                         if root.setting-up || root.cargo-state != 1: HorizontalLayout {
                             spacing: 14px;
                             Bar {
@@ -925,7 +985,7 @@ export component MainWindow inherits Window {
                         subtitle: root.display-description;
                         SwitchRow {
                             label: "Automatic";
-                            hint: "Follows the window and the screen; the picture always fits.";
+                            hint: "Matches the window and the screen.";
                             checked <=> root.auto-resolution;
                             toggled => { root.settings-changed(); }
                         }
@@ -979,7 +1039,7 @@ export component MainWindow inherits Window {
                             changed => { root.settings-changed(); }
                         }
                         Text {
-                            text: "Applies while a song is played; songs follow the music, so they keep their speed. Menus and movies always run at 60 FPS.";
+                            text: "Used during songs. Menus and movies always run at 60 FPS.";
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -987,13 +1047,13 @@ export component MainWindow inherits Window {
                         Divider { }
                         SwitchRow {
                             label: "VSync";
-                            hint: "Prevents tearing. Above 60 FPS it needs a 120 Hz display.";
+                            hint: "Prevents tearing. 120 FPS needs a 120 Hz display.";
                             checked <=> root.vsync;
                             toggled => { root.settings-changed(); }
                         }
                         SwitchRow {
                             label: "Low-end mode";
-                            hint: "1× resolution and fewer passes, for weaker GPUs.";
+                            hint: "Lower resolution for slower Macs.";
                             checked <=> root.low-end;
                             toggled => { root.settings-changed(); }
                         }
@@ -1021,8 +1081,8 @@ export component MainWindow inherits Window {
                                 }
                                 Text {
                                     text: root.pad-name != ""
-                                        ? "Read as a " + root.pad-family + " controller. Buttons below use its names."
-                                        : "Connect a controller over USB or Bluetooth; it is picked up at once.";
+                                        ? root.pad-family + " layout"
+                                        : "Connect one over USB or Bluetooth.";
                                     color: Theme.muted;
                                     font-size: 12px;
                                     wrap: word-wrap;
@@ -1070,11 +1130,11 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 3: Section {
                         title: "Buttons";
-                        subtitle: "Click a binding, then press the key or the controller button to use. Esc cancels. A key already in use swaps places.";
+                        subtitle: "Click a box, then press the new key or button. Esc cancels.";
                         HorizontalLayout {
                             spacing: 12px;
                             Text {
-                                text: "Vita";
+                                text: "Action";
                                 color: Theme.faint;
                                 font-size: 11px;
                                 horizontal-stretch: 1;
@@ -1136,29 +1196,82 @@ export component MainWindow inherits Window {
                         title: "Keyboard and mouse";
                         SwitchRow {
                             label: "Mouse as touch screen";
-                            hint: "Left click is one finger, right click two.";
+                            hint: "Left click taps; right click taps with two fingers.";
                             checked <=> root.mouse-touch;
                             toggled => { root.settings-changed(); }
                         }
                         Divider { }
                         Key { label: "Full screen"; keys: "F11  ·  ⌃⌘F"; }
-                        Key { label: "Star notes on a controller"; keys: "L3 / R3 or a flick of either stick"; }
+                        Key { label: "Star notes"; keys: "Flick a stick, or L3 / R3"; }
                     }
 
                     // About
-                    if root.page == 4: PageTitle {
-                        title: "About";
+                    if root.page == 4: Rectangle {
+                        border-radius: 16px;
+                        background: @linear-gradient(125deg, #143f3c 0%, #1b2a3f 55%, #2a1f3d 100%);
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        HorizontalLayout {
+                            padding: 28px;
+                            spacing: 24px;
+                            Rectangle {
+                                width: 96px;
+                                height: 96px;
+                                border-radius: 22px;
+                                background: #00000040;
+                                clip: true;
+                                Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: @image-url("logo.png");
+                                    image-fit: cover;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Text {
+                                    text: "DivaX Native";
+                                    color: white;
+                                    font-size: 28px;
+                                    font-weight: 750;
+                                }
+                                Text {
+                                    text: "Project DIVA X, recompiled to run natively on Apple Silicon.";
+                                    color: #c9d6dd;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    padding-top: 6px;
+                                    Badge { text: "Version " + root.version; }
+                                    Badge { text: "Metal"; }
+                                    Badge { text: "GPL-2.0"; }
+                                }
+                            }
+                        }
                     }
                     if root.page == 4: Section {
-                        title: "DivaX Native";
+                        title: "Folders";
+                        InfoRow { label: "Data"; value: root.data-path; open => { root.open-path(root.data-path); } }
+                        InfoRow { label: "Settings"; value: root.settings-path; open => { root.open-path(root.settings-path); } }
+                        InfoRow { label: "Saves"; value: root.save-path; open => { root.open-saves(); } }
+                        InfoRow { label: "Backups"; value: root.backups-path; open => { root.open-path(root.backups-path); } }
+                        InfoRow { label: "Logs"; value: root.logs-path; open => { root.open-logs(); } }
+                    }
+                    if root.page == 4: Section {
+                        title: "Legal";
                         Text {
-                            text: root.about-text;
+                            text: "DivaX ships no game files, firmware or keys; the game is installed only from files you own. It is an independent project, not affiliated with Sony Interactive Entertainment, SEGA or Crypton Future Media.";
                             color: Theme.muted;
+                            font-size: 12px;
                             wrap: word-wrap;
                         }
                         HorizontalLayout {
                             alignment: start;
-                            Action { text: "Open logs"; clicked => { root.open-logs(); } }
+                            Action { text: "View on GitHub"; clicked => { root.open-website(); } }
                         }
                     }
                 }

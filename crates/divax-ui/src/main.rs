@@ -79,7 +79,11 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_display(&ui, &launcher.settings.lock().unwrap());
     refresh_library(&ui, &launcher);
     refresh_files(&ui, &launcher);
-    ui.set_about_text(about(&launcher).into());
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_data_path(home_relative(&launcher.paths.root).into());
+    ui.set_settings_path(home_relative(&launcher.paths.config).into());
+    ui.set_backups_path(home_relative(&launcher.paths.backups).into());
+    ui.set_logs_path(home_relative(&launcher.paths.logs).into());
     ui.set_stages(stage_model(None, None));
     if !ui.get_installed() {
         ui.set_page(1);
@@ -253,6 +257,30 @@ fn main() -> Result<(), slint::PlatformError> {
                 toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
             }
         }
+    });
+    ui.on_open_path({
+        let weak = ui.as_weak();
+        move |path| {
+            let path = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+                _ => PathBuf::from(path.as_str()),
+            };
+            // The settings file opens in its folder, selected.
+            let status = if path.is_file() {
+                Command::new("open").arg("-R").arg(&path).status()
+            } else {
+                let _ = std::fs::create_dir_all(&path);
+                Command::new("open").arg(&path).status()
+            };
+            if let Err(e) = status {
+                toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
+            }
+        }
+    });
+    ui.on_open_website(|| {
+        let _ = Command::new("open")
+            .arg("https://github.com/ReXecProject/divax-native")
+            .status();
     });
     ui.on_open_logs({
         let launcher = launcher.clone();
@@ -545,7 +573,7 @@ fn refresh_display(ui: &MainWindow, s: &Settings) {
     let display = DisplayInfo::primary_or_fallback();
     ui.set_display_description(
         format!(
-            "Display {} × {}. The game renders at 960 × 544; DivaX draws it at a whole multiple and fits it to the window.",
+            "Display {} × {}. The game is drawn at a whole multiple of 960 × 544.",
             display.width_px, display.height_px
         )
         .into(),
@@ -556,7 +584,7 @@ fn refresh_display(ui: &MainWindow, s: &Settings) {
         let full = resolution::auto_scale(&display, s.graphics.max_scale);
         let (w, h) = resolution::render_size(full);
         format!(
-            "Full screen: {w} × {h} ({full}×). In a window, the smallest multiple that fills it (up to {}×).",
+            "Full screen: {w} × {h} ({full}×). Windows use the smallest scale that fills them, up to {}×.",
             s.graphics.max_scale
         )
     } else {
@@ -581,17 +609,15 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
         );
         ui.set_game_details(
             format!(
-                "{} · {} · v{} · {} native functions · installed {}",
+                "{} · v{} · installed {}",
                 i.title_id,
-                i.content_id,
                 i.version,
-                i.functions,
                 game::format_time(i.installed_at)
             )
             .into(),
         );
     }
-    ui.set_save_path(game::save_dir(&launcher.paths).display().to_string().into());
+    ui.set_save_path(home_relative(&game::save_dir(&launcher.paths)).into());
     let backups: Vec<SharedString> = game::list_backups(&launcher.paths)
         .iter()
         .map(|b| b.label().into())
@@ -599,17 +625,12 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
     ui.set_backups(ModelRc::new(VecModel::from(backups)));
 }
 
-fn about(launcher: &Launcher) -> String {
-    format!(
-        "A static recompiler and native runtime for Project DIVA X (PS Vita, European release). \
-         No game files, licences or keys come with this program; the game is installed only from \
-         files you provide.\n\nData folder: {}\nSettings: {}\nSaves: {}\nBackups: {}\nVersion {}",
-        launcher.paths.root.display(),
-        launcher.paths.config.display(),
-        game::save_dir(&launcher.paths).display(),
-        launcher.paths.backups.display(),
-        env!("CARGO_PKG_VERSION")
-    )
+/// `path` with the home folder written as `~`, for display.
+fn home_relative(path: &Path) -> String {
+    match std::env::var_os("HOME").and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn toast(ui: &MainWindow, text: String) {
@@ -1163,7 +1184,7 @@ fn play(ui: &MainWindow, launcher: &Arc<Launcher>) {
         }
     };
     ui.set_running(true);
-    ui.set_play_status("The game is running. Setting changes apply at the next start.".into());
+    ui.set_play_status("Running. Changes apply at the next start.".into());
     let weak = ui.as_weak();
     let launcher = launcher.clone();
     let started = Instant::now();
