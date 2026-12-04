@@ -57,7 +57,7 @@ ordinary Mac program.
 
 ## Getting started
 
-1. **Download** `DivaX-Native-v0.1.0-macOS.zip` from
+1. **Download** `DivaX-Native-v0.2.0-macOS.zip` from
    [Releases](https://github.com/ReXecProject/divax-native/releases/latest), unzip it and move
    **DivaX Native** to Applications.
 2. **Open it.** The app is not notarised by Apple yet, so macOS stops it the first time. Go to

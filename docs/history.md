@@ -70,10 +70,14 @@ Along the way:
 - The launcher sets up its own components (developer tools, Rust, runtime, crates), and all data
   lives in one `DivaX` folder.
 - **v0.1.0** was released on 4 December 2026.
+- After it: rebindable controls, an About page, guest memory mapped on demand (footprint
+  4.7 GB → under 1 GB), a Game Mode app bundle, display-locked VSync pacing, a real-time sound
+  thread with no underruns in songs, and key files read in the layouts found online.
+- **v0.2.0** was released on 4 December 2026.
 
 ## Where it stands
 
 - About 21,000 functions are translated; 75 are native replacements.
 - A full session (title, menus, opening movie, a song, saving) makes **0** import calls.
 - Median about 180 FPS at 2× with unlimited FPS on an A18 Pro, and a steady 60 in menus.
-- 240 tests pass, and clippy is clean.
+- 245 tests pass, and clippy is clean.
