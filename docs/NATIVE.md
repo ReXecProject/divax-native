@@ -891,3 +891,40 @@ Every draw went through about 20 of its methods, each making several `sceGxm*` i
 | threads, RTC, save data, ULT, sysmodule, AVC decoder, NP, … | < 1000 | ~60 | rare |
 
 Sound (NGS, audio out) is no longer in the list.
+
+## Components set up by the launcher, one DivaX folder (4 December 2026)
+
+- **Problem.** The installer took the runtime source from the folder `divaxctl` was built in, and
+  Rust had to be installed by hand. So the app could only build the game on the Mac that built
+  the app.
+- **Runtime in the app.**
+  - `scripts/bundle-macos.sh` puts the runtime's source into `Contents/Resources/runtime`
+    (2.7 MB): every crate except the launcher, a workspace manifest without it, a lock file pruned
+    to its 198 packages, and a `STAMP` with a content hash.
+  - `divax_core::toolchain::runtime_source` picks the copy in `DivaX/Toolchain/runtime`. Outside
+    the app it falls back to the workspace the programs were built from.
+- **`divaxctl setup`**, which the launcher runs when it opens and anything is missing:
+  1. Apple's Command Line Tools: `softwareupdate` behind `osascript … with administrator
+     privileges`, so macOS shows its own password prompt. If no package is offered,
+     `xcode-select --install` opens instead.
+  2. Rust 1.88 or later: the Mac's own if it has one. Otherwise `rustup-init` (SHA-256 checked)
+     installs into `DivaX/Toolchain`.
+  3. The runtime source is copied into `DivaX/Toolchain/runtime` when its stamp differs.
+  4. `cargo fetch --target <host>` gets the runtime's crates. The install then seeds the generated
+     workspace's lock file from the runtime's lock and builds `--offline`.
+- **One data folder.** `~/Library/Application Support/DivaX`:
+  - visible folders: `Saves/` (mounted as `savedata0:`), `Backups/`, `Game/`, `Toolchain/`,
+    `Logs/`;
+  - files: `settings.toml`, `keys.txt`;
+  - hidden folders: `.build/`, `.vita/ux0/`.
+  - `Paths::resolve` moves an old `DivaXNative/` folder in once, by renaming. The save folder and
+    each backup are flattened (`savedata/app_psp2_r/…` becomes `Saves/…`), and paths in the
+    settings are rewritten.
+- **Checked.**
+  - The real data folder moved, with its saves and 6 backups.
+  - The app's own `divaxctl setup` ran (Rust 1.99.1 from the Mac, runtime copied, crates
+    fetched), then `install --rebuild` built against `DivaX/Toolchain/runtime` offline.
+  - The rebuilt game reached *Satisfaction* at 120 FPS, at 2×.
+  - 235 tests pass.
+  - **Not exercised:** the Command Line Tools install and the rustup download. This Mac already
+    has both.

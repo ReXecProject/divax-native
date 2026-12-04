@@ -9,6 +9,7 @@ pub mod display;
 pub mod game;
 pub mod paths;
 pub mod progress;
+pub mod toolchain;
 pub mod resolution;
 
 pub use config::{

@@ -2,11 +2,14 @@
 //!
 //! Installs the game from the user's own PKG (European release only) by running
 //! `divaxctl install` and following its progress, then starts the recompiled program and manages
-//! its saves. Settings are written to `config.toml`, which the game reads when it starts.
+//! its saves. Settings are written to `settings.toml`, which the game reads when it starts.
+//! When it opens it checks what compiling the game needs and runs `divaxctl setup` for anything
+//! missing.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use divax_core::game::{self, Installed, Layout};
+use divax_core::toolchain::{self, SETUP_STEPS};
 use divax_core::{DisplayInfo, GamepadLayout, Paths, ResolutionMode, Settings, resolution};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::io::{BufRead, BufReader, Write};
@@ -63,6 +66,14 @@ fn main() -> Result<(), slint::PlatformError> {
     if !ui.get_installed() {
         ui.set_page(1);
     }
+    // Components: checked off the UI thread, set up at once if anything is missing.
+    ui.set_setup_steps(setup_rows(&vec![(false, "checking…".to_string()); SETUP_STEPS.len()], None, None));
+    check_components(&ui, &launcher, true);
+    ui.on_start_setup({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || start_setup(&weak.unwrap(), &launcher)
+    });
 
     ui.on_nav({
         let weak = ui.as_weak();
@@ -542,32 +553,6 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
     ui.set_keys_state(state);
     ui.set_keys_message(message.into());
 
-    let (state, message) = match (divaxctl(), cargo_path()) {
-        (None, _) => (
-            2,
-            "divaxctl was not found: build it with `cargo build --release -p divax-cli`.".to_string(),
-        ),
-        (_, None) => (
-            2,
-            "Rust (cargo) was not found; the game is compiled on this Mac. Get it from https://rustup.rs"
-                .to_string(),
-        ),
-        (Some(_), Some(c)) => (1, format!("Rust toolchain ready ({})", c.display())),
-    };
-    ui.set_cargo_state(state);
-    ui.set_cargo_message(message.into());
-}
-
-fn cargo_path() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".cargo/bin/cargo"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|p| p.join("cargo")));
-    }
-    candidates.push("/opt/homebrew/bin/cargo".into());
-    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// The installer, next to this program or in the workspace it was built from.
@@ -582,6 +567,132 @@ fn divaxctl() -> Option<PathBuf> {
     candidates.push(root.join("target/release/divaxctl"));
     candidates.push(root.join("target/debug/divaxctl"));
     candidates.into_iter().find(|p| p.is_file())
+}
+
+// ── Components ───────────────────────────────────────────────────────────────────────────────────
+
+fn setup_rows(steps: &[(bool, String)], active: Option<usize>, failed: Option<usize>) -> ModelRc<StageRow> {
+    let rows: Vec<StageRow> = SETUP_STEPS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (done, detail) = steps.get(i).cloned().unwrap_or_default();
+            StageRow {
+                name: (*name).into(),
+                state: if failed == Some(i) {
+                    3
+                } else if active == Some(i) {
+                    1
+                } else if done {
+                    2
+                } else {
+                    0
+                },
+                detail: detail.into(),
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+/// Check the components in the background; with `then_set_up`, run setup if any is missing.
+fn check_components(ui: &MainWindow, launcher: &Arc<Launcher>, then_set_up: bool) {
+    let weak = ui.as_weak();
+    let launcher = launcher.clone();
+    std::thread::spawn(move || {
+        let status = toolchain::Status::check(&launcher.paths);
+        let steps = status.steps();
+        let ready = status.ready() && divaxctl().is_some();
+        let done = steps.iter().filter(|s| s.0).count() as f32 / steps.len() as f32;
+        post(&weak, move |ui| {
+            ui.set_setup_steps(setup_rows(&steps, None, None));
+            ui.set_setup_progress(done);
+            ui.set_cargo_state(if ready { 1 } else { 2 });
+            if !ready && then_set_up && !ui.get_setting_up() {
+                start_setup(ui, &launcher);
+            }
+        });
+    });
+}
+
+fn start_setup(ui: &MainWindow, launcher: &Arc<Launcher>) {
+    let Some(ctl) = divaxctl() else {
+        ui.set_setup_error("divaxctl was not found next to the launcher.".into());
+        return;
+    };
+    let mut command = Command::new(ctl);
+    command
+        .arg("setup")
+        .env("PATH", toolchain::search_path(None))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            ui.set_setup_error(format!("Could not start setup: {e}").into());
+            return;
+        }
+    };
+    ui.set_setting_up(true);
+    ui.set_setup_error(SharedString::new());
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let log = Arc::new(Mutex::new(log_file(&launcher.paths, "setup")));
+    let err_thread = {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(f) = log.lock().unwrap().as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        })
+    };
+    let weak = ui.as_weak();
+    let launcher = launcher.clone();
+    std::thread::spawn(move || {
+        let mut steps = vec![(false, String::new()); SETUP_STEPS.len()];
+        let (mut step, mut error, mut done) = (0usize, None, false);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(f) = log.lock().unwrap().as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            if let Some(rest) = line.strip_prefix("@progress ") {
+                let mut parts = rest.splitn(3, ' ');
+                step = parts.next().and_then(|v| v.parse().ok()).unwrap_or(step).min(steps.len() - 1);
+                let fraction: f32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                steps[step] = (fraction >= 1.0, parts.next().unwrap_or("").to_string());
+                let rows = steps.clone();
+                let overall = (step as f32 + fraction) / steps.len() as f32;
+                let active = (fraction < 1.0).then_some(step);
+                post(&weak, move |ui| {
+                    ui.set_setup_steps(setup_rows(&rows, active, None));
+                    ui.set_setup_progress(overall);
+                });
+            } else if line == "@done" {
+                done = true;
+            } else if let Some(e) = line.strip_prefix("@error ") {
+                error = Some(e.to_string());
+            }
+        }
+        let _ = err_thread.join();
+        let ok = child.wait().is_ok_and(|s| s.success()) && done;
+        let rows = steps.clone();
+        post(&weak, move |ui| {
+            ui.set_setting_up(false);
+            if ok {
+                check_components(ui, &launcher, false);
+            } else {
+                ui.set_cargo_state(2);
+                ui.set_setup_steps(setup_rows(&rows, None, Some(step)));
+                ui.set_setup_error(
+                    error
+                        .unwrap_or_else(|| "Setup stopped. The log is in DivaX/Logs.".into())
+                        .into(),
+                );
+            }
+        });
+    });
 }
 
 // ── Install ──────────────────────────────────────────────────────────────────────────────────────
@@ -642,12 +753,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, rebuild: bool) {
         command.args(["--keys", &s.library.keys_file]);
     }
     // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
-    let path = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME").unwrap_or_default();
-    command.env(
-        "PATH",
-        format!("{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{path}"),
-    );
+    command.env("PATH", toolchain::search_path(None));
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);

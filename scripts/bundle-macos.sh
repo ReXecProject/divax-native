@@ -9,6 +9,25 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 cp target/release/divax "$app/Contents/MacOS/DivaX"
 cp target/release/divaxctl "$app/Contents/MacOS/divaxctl"
+
+# The runtime source the installer compiles the game against (everything but the launcher),
+# with a lock file of its own and a stamp that tells setup when its copy is out of date.
+stage="target/runtime-stage"
+rm -rf "$stage"
+mkdir -p "$stage/crates"
+for c in crates/*/; do
+  name=$(basename "$c")
+  [ "$name" = "divax-ui" ] && continue
+  rsync -a --exclude target --exclude tests --exclude .DS_Store "$c" "$stage/crates/$name/"
+done
+sed '/"crates\/divax-ui",/d' Cargo.toml > "$stage/Cargo.toml"
+cp Cargo.lock "$stage/Cargo.lock"
+cargo update --workspace --offline --quiet --manifest-path "$stage/Cargo.toml"
+hash=$(cd "$stage" && find . -type f ! -name STAMP | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-12)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+echo "DivaX runtime $version ($hash)" > "$stage/STAMP"
+mkdir -p "$app/Contents/Resources"
+cp -R "$stage" "$app/Contents/Resources/runtime"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

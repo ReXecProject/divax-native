@@ -16,6 +16,7 @@
 
 use divax_container::{keys, pfs, pkg, rif};
 use divax_core::Paths;
+use divax_core::toolchain::{self, Toolchain};
 use divax_core::game::{self, Installed, Layout};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -57,24 +58,11 @@ fn free_space(path: &Path) -> Option<u64> {
     Some(kib * 1024)
 }
 
-/// `cargo`, also when the launcher was started from Finder with a bare PATH.
-pub fn find_cargo() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(c) = std::env::var_os("CARGO") {
-        candidates.push(PathBuf::from(c));
-    }
-    if let Some(home) = std::env::var_os("CARGO_HOME") {
-        candidates.push(PathBuf::from(home).join("bin/cargo"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".cargo/bin/cargo"));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|p| p.join("cargo")));
-    }
-    candidates.push("/opt/homebrew/bin/cargo".into());
-    candidates.push("/usr/local/bin/cargo".into());
-    candidates.into_iter().find(|p| p.is_file())
+/// The Rust toolchain, or what to do about it.
+fn toolchain(paths: &Paths) -> Result<Toolchain, String> {
+    toolchain::find(paths).ok_or_else(|| {
+        "No Rust toolchain (1.88 or later) was found. Open the launcher to set it up, or run `divaxctl setup`.".into()
+    })
 }
 
 pub fn install(request: &Request) -> Result<(), String> {
@@ -110,9 +98,10 @@ pub fn install(request: &Request) -> Result<(), String> {
             info.key_type
         ));
     }
-    let cargo = find_cargo().ok_or(
-        "The Rust toolchain (cargo) was not found. Install it from https://rustup.rs and try again.",
-    )?;
+    let cargo = toolchain(&paths)?;
+    if !toolchain::developer_tools() {
+        return Err("Apple's developer tools are missing. Open the launcher to set them up, or run `divaxctl setup`.".into());
+    }
     {
         // The raw tree and the decrypted tree exist together for a while, then the build.
         let need = info.total_size * 2 + (6u64 << 30);
@@ -181,7 +170,7 @@ fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
     if !layout.eboot().exists() {
         return Err("No game code to rebuild; run a full install.".into());
     }
-    let cargo = find_cargo().ok_or("The Rust toolchain (cargo) was not found.")?;
+    let cargo = toolchain(&Paths::resolve())?;
     // Translated again: which engine functions the native layer replaces may have changed.
     stage(4);
     progress(4, 0.05, "analysing code");
@@ -371,8 +360,9 @@ fn decrypt_selfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> 
 }
 
 /// Packages cargo will compile for the generated program, for the progress bar.
-fn crate_count(cargo: &Path, manifest: &Path) -> usize {
-    let out = Command::new(cargo)
+fn crate_count(cargo: &Toolchain, manifest: &Path) -> usize {
+    let out = cargo
+        .cargo()
         .args([
             "tree",
             "--offline",
@@ -398,12 +388,20 @@ fn crate_count(cargo: &Path, manifest: &Path) -> usize {
     lines.len().max(50) + 4
 }
 
-fn build(cargo: &Path, layout: &Layout, jobs: u32) -> Result<(), String> {
+fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
     stage(5);
     let manifest = layout.workspace.join("Cargo.toml");
+    // The runtime's lock file pins the crates setup fetched, so the build runs offline.
+    let lock = layout.workspace.join("Cargo.lock");
+    if !lock.exists()
+        && let Some(runtime) = toolchain::runtime_source(&Paths::resolve())
+    {
+        let _ = std::fs::copy(runtime.join("Cargo.lock"), &lock);
+    }
     progress(5, 0.0, "counting dependencies");
     let total = crate_count(cargo, &manifest);
-    let mut child = Command::new(cargo)
+    let mut child = cargo
+        .cargo()
         .args(["build", "--release", "--offline", "--bin", "divax", "-j"])
         .arg(jobs.max(1).to_string())
         .arg("--manifest-path")

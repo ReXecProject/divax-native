@@ -10,6 +10,13 @@
   <img alt="licence" src="https://img.shields.io/badge/licence-GPL--2.0--or--later-green">
 </p>
 
+<p align="center">
+  <img src="docs/images/satisfaction.jpg" width="760"
+       alt="Project DIVA X running natively on an Apple Silicon Mac: the song Satisfaction, mid-play">
+  <br>
+  <sub>The native build on an Apple Silicon Mac: <em>Satisfaction</em>, mid-song, at 120 FPS.</sub>
+</p>
+
 ---
 
 > **Bring your own game.** This repository contains no game files, packages, firmware or
@@ -47,9 +54,10 @@ into a native macOS program:
 
 ## Requirements
 
-- A Mac with Apple Silicon (M1 or later), macOS 13 or later.
-- The Rust toolchain from [rustup.rs](https://rustup.rs). The game is compiled on your Mac during
-  installation.
+- A Mac with Apple Silicon (M1 or later), macOS 13 or later, and an internet connection for the
+  first setup.
+- Nothing else to install by hand. The game is compiled on your Mac, and the launcher sets up
+  what that needs the first time it opens (see [Components](#components)).
 - Free disk space of twice the package size plus 6 GB during installation (about 2.6 GB
   afterwards).
 - Your own files:
@@ -70,19 +78,37 @@ into a native macOS program:
 open "target/DivaX Native.app"
 ```
 
-1. **Install:** choose the package and the licence, then press **Install**. The steps are listed
+1. **Setup:** on first start the launcher downloads what compiling the game needs (see
+   [Components](#components)); macOS may ask for your password to install Apple's tools.
+2. **Install:** choose the package and the licence, then press **Install**. The steps are listed
    under "How installation works"; most of the time goes to the native build.
-2. **Library:** press **Play**. Saves are backed up after every session and can be restored from
+3. **Library:** press **Play**. Saves are backed up after every session and can be restored from
    this page.
-3. **Graphics and Controls:** set resolution, frame rate, VSync, gamepad layout and dead zone. The
+4. **Graphics and Controls:** set resolution, frame rate, VSync, gamepad layout and dead zone. The
    game reads them when it starts.
 
 The same installation can run without the launcher:
 
 ```sh
+./target/release/divaxctl setup                 # components, as the launcher does
 ./target/release/divaxctl install --pkg game.pkg --license work.bin
 ./target/release/divaxctl install --rebuild    # rebuild only, e.g. after updating DivaX
 ```
+
+## Components
+
+The game is translated to Rust and compiled on your Mac, so the launcher checks four things when
+it opens and runs `divaxctl setup` for whatever is missing:
+
+| Step | What | From |
+| :--- | :--- | :--- |
+| Apple developer tools | The linker and the macOS SDK (Command Line Tools) | Apple, through `softwareupdate`. macOS asks for your administrator password in its own window; DivaX never sees it. If no package is offered, Apple's installer opens instead. |
+| Rust toolchain | Rust 1.88 or later | A Rust already on the Mac is used. Otherwise `rustup-init` is downloaded from `static.rust-lang.org`, checked against its published SHA-256 and installed into `DivaX/Toolchain` (no administrator rights, nothing outside that folder). |
+| DivaX runtime | The source the generated code links against | Inside the app (`Contents/Resources/runtime`), copied to `DivaX/Toolchain/runtime`. |
+| Rust packages | The runtime's crates | crates.io, once (`cargo fetch`). Installs then build offline. |
+
+The Install page shows each step with its progress, and **Install** is enabled once all four are
+ready.
 
 ## How installation works
 
@@ -97,15 +123,22 @@ The same installation can run without the launcher:
 | 6 | Finish | The program is put in place and the build tree is removed. |
 | 7 | Shader cache | The game boots once without a window to collect its shader programs, and every known shader variant is compiled. |
 
-Everything goes to `~/Library/Application Support/DivaXNative/`:
+Everything lives in one folder, `~/Library/Application Support/DivaX/`:
 
-| Path | Contents |
-| :--- | :--- |
-| `library/PCSB01007/` | The decrypted game, the native program and the shader cache |
-| `vita/ux0/user/00/savedata/` | Save data |
-| `backups/` | Save backups |
-| `config.toml` | Settings |
-| `logs/` | One log per install and per game session |
+```
+DivaX/
+├── Saves/          your save data (the game's savedata0:)
+├── Backups/        save backups, one folder per backup
+├── Game/           the decrypted game, the native program, the shader cache
+├── Toolchain/      the Rust toolchain and runtime setup put there
+├── Logs/           one log per setup, install and game session
+├── settings.toml   launcher and game settings
+└── keys.txt        your decryption keys
+```
+
+Two hidden folders hold the build workspace kept for rebuilds (`.build/`) and the rest of the
+Vita's memory card (`.vita/ux0/`). A data folder from an earlier version (`DivaXNative/`) is moved
+into this layout the first time DivaX starts, saves and backups included.
 
 ## Architecture
 
@@ -169,10 +202,26 @@ Everything goes to `~/Library/Application Support/DivaXNative/`:
 More detail: [`docs/NATIVE.md`](docs/NATIVE.md) (the native layer, step by step, with
 measurements) and [`docs/PLAN.md`](docs/PLAN.md) (the recompiler).
 
+## Platforms
+
+| Platform | Status |
+| :--- | :--- |
+| macOS (Apple Silicon) | **Available.** Metal, VideoToolbox, Core Audio. |
+| Windows | Planned. |
+| Linux | Planned. |
+| Android | Planned. |
+| iOS | Planned. |
+
+Most of DivaX is not tied to macOS: the recompiler, the runtime, the native engine layer and the
+installer are plain Rust. A new platform needs its own graphics back end (the USSE → shader
+translator already sits behind `divax-gfx`), movie decoding, sound output, window and input. On
+iOS and Android the game cannot be compiled on the device, so their builds will be produced on a
+computer and installed from there.
+
 ## Running from the command line
 
 ```sh
-P="$HOME/Library/Application Support/DivaXNative/library/PCSB01007"
+P="$HOME/Library/Application Support/DivaX/Game/PCSB01007"
 cd "$P" && ./bin/divax run --file exec/eboot.elf --app app0 --modules exec/modules --window
 ```
 
@@ -192,6 +241,7 @@ Diagnostics:
 | :--- | :--- |
 | `DIVAX_LOG_FPS=1` | Log the frame rate once a second |
 | `DIVAX_SHADER_CACHE=0` | Do not use the shader cache |
+| `DIVAX_DATA_DIR=<folder>` | Use another data folder |
 | `DIVAX_TRACE_VIDEO=1` | Log movie decoding and pacing |
 | `DIVAX_TRACE_SOUND=1` | Log the sound system's voices |
 

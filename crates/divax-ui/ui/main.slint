@@ -391,7 +391,11 @@ export component MainWindow inherits Window {
     in property <string> keys-message;
     in property <int> keys-state;
     in property <string> cargo-message;
-    in property <int> cargo-state;
+    in property <int> cargo-state; // 1 once every component is ready
+    in property <bool> setting-up;
+    in property <[StageRow]> setup-steps;
+    in property <float> setup-progress;
+    in property <string> setup-error;
     in property <bool> installing;
     in property <float> install-progress;
     in property <[StageRow]> stages;
@@ -423,6 +427,7 @@ export component MainWindow inherits Window {
     callback pick-license();
     callback pick-keys();
     callback start-install();
+    callback start-setup();
     callback cancel-install();
     callback rebuild();
     callback play();
@@ -683,6 +688,68 @@ export component MainWindow inherits Window {
                         subtitle: "Only the European release is accepted (content ID EP…, PCSB01007, version 1.00). The package and licence are yours; DivaX ships no game files or keys.";
                     }
                     if root.page == 1: Section {
+                        title: "Components";
+                        subtitle: root.cargo-state == 1 ? "Everything needed to compile the game is ready." : root.setting-up ? "Downloading what compiling the game needs. macOS may ask for your password to install Apple's tools." : "The game is compiled on this Mac. Setup downloads what that needs.";
+                        if root.setting-up || root.cargo-state != 1: HorizontalLayout {
+                            spacing: 14px;
+                            Bar {
+                                y: 6px;
+                                horizontal-stretch: 1;
+                                progress: root.setup-progress;
+                            }
+                            Text {
+                                text: round(root.setup-progress * 100) + "%";
+                                color: Theme.text;
+                                font-weight: 650;
+                                width: 44px;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            for s in root.setup-steps: HorizontalLayout {
+                                spacing: 12px;
+                                height: 24px;
+                                Text {
+                                    width: 16px;
+                                    text: s.state == 2 ? "✓" : s.state == 1 ? "●" : s.state == 3 ? "✕" : "○";
+                                    color: s.state == 2 ? Theme.ok : s.state == 1 ? Theme.accent : s.state == 3 ? Theme.bad : Theme.faint;
+                                    font-size: s.state == 1 ? 9px : 12px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: s.name;
+                                    width: 190px;
+                                    color: s.state == 0 ? Theme.faint : Theme.text;
+                                    font-weight: s.state == 1 ? 600 : 400;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: s.detail;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        if root.setup-error != "": Text {
+                            text: root.setup-error;
+                            color: Theme.bad;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if !root.setting-up && root.cargo-state != 1: HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                text: "Set up again";
+                                clicked => { root.start-setup(); }
+                            }
+                        }
+                    }
+                    if root.page == 1: Section {
                         title: "Game files";
                         FileRow {
                             label: "Game package";
@@ -713,7 +780,6 @@ export component MainWindow inherits Window {
                                 clicked => { root.pick-keys(); }
                             }
                         }
-                        Check { state: root.cargo-state; text: root.cargo-message; }
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -722,7 +788,7 @@ export component MainWindow inherits Window {
                                 text: root.installed ? "Reinstall" : "Install";
                                 primary: true;
                                 min-width: 120px;
-                                enabled: !root.installing && !root.running && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1 && root.cargo-state == 1;
+                                enabled: !root.installing && !root.setting-up && !root.running && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1 && root.cargo-state == 1;
                                 clicked => { root.start-install(); }
                             }
                             if root.installing: Action {

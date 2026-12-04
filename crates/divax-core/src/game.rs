@@ -74,7 +74,7 @@ pub fn check_identity(
 /// Where an installation lives. Nothing here belongs to the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
-    /// `library/PCSB01007`.
+    /// `Game/PCSB01007`.
     pub root: PathBuf,
     /// The package as extracted, still PFS-encrypted; removed once decrypted.
     pub raw: PathBuf,
@@ -188,9 +188,9 @@ pub fn format_time(secs: u64) -> String {
     )
 }
 
-/// The game's save data: `ux0:user/00/savedata`.
+/// The game's save data (`savedata0:`): `DivaX/Saves`.
 pub fn save_dir(paths: &Paths) -> PathBuf {
-    paths.display_root().join("vita/ux0/user/00/savedata")
+    paths.saves.clone()
 }
 
 /// A save backup on disk.
@@ -246,10 +246,10 @@ pub fn tree_size(path: &Path) -> u64 {
         .sum()
 }
 
-/// Back the save data up into `backups/PCSB01007/<unix time>`, then keep only the newest `keep`.
+/// Back the save data up into `Backups/PCSB01007/<unix time>`, then keep only the newest `keep`.
 pub fn backup_saves(paths: &Paths, keep: u32) -> io::Result<Backup> {
     let from = save_dir(paths);
-    if !from.exists() {
+    if tree_size(&from) == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no save data yet; start the game and save once",

@@ -52,8 +52,10 @@ pub struct Config {
     pub app0: Option<PathBuf>,
     /// A folder with the decrypted ELFs of the modules in `app0:sce_module` (`libfios2.elf`, ...).
     pub modules: Option<PathBuf>,
-    /// The writable memory card, mounted as `ux0:` (saves live under it as `savedata0:`).
+    /// The writable memory card, mounted as `ux0:`.
     pub ux0: Option<PathBuf>,
+    /// The game's save data, mounted as `savedata0:`; without it, `ux0:user/00/savedata/<app>`.
+    pub saves: Option<PathBuf>,
 }
 
 impl Config {
@@ -63,6 +65,7 @@ impl Config {
             app0: std::env::var_os("DIVAX_APP0").map(PathBuf::from),
             modules: std::env::var_os("DIVAX_MODULES").map(PathBuf::from),
             ux0: std::env::var_os("DIVAX_UX0").map(PathBuf::from),
+            saves: std::env::var_os("DIVAX_SAVES").map(PathBuf::from),
         }
     }
 }
@@ -299,10 +302,13 @@ pub fn boot_with(
     }
     if let Some(ux0) = &config.ux0 {
         io::mount_writable("ux0:", ux0);
-        io::mount_writable(
-            "savedata0:",
-            &ux0.join("user/00/savedata").join(&module.name),
-        );
+    }
+    let saves = config.saves.clone().or_else(|| {
+        let ux0 = config.ux0.as_ref()?;
+        Some(ux0.join("user/00/savedata").join(&module.name))
+    });
+    if let Some(saves) = &saves {
+        io::mount_writable("savedata0:", saves);
     }
 
     // Imports go to a loaded module's export when there is one; the rest are bound natively.

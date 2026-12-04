@@ -1,0 +1,259 @@
+//! `setup`: get what compiling the game needs (see [`divax_core::toolchain`]), the launcher runs
+//! it when it opens and something is missing.
+//!
+//! 0. Apple's developer tools: installed with `softwareupdate`, behind macOS's own administrator
+//!    prompt (the password goes to macOS, never to DivaX). If no package is offered, Apple's
+//!    installer window is opened instead.
+//! 1. Rust: `rustup-init` from static.rust-lang.org, checked against its published SHA-256, into
+//!    `DivaX/Toolchain` (no administrator rights). Skipped if the Mac already has Rust ≥ 1.88.
+//! 2. Runtime: the app's runtime source copied to `DivaX/Toolchain/runtime`.
+//! 3. Crates: `cargo fetch` for the runtime, so installs build offline.
+//!
+//! Progress goes to stdout as `@progress <step> <0..1> <text>`, then `@done` or `@error <text>`.
+
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+
+use divax_core::Paths;
+use divax_core::toolchain::{self, Toolchain};
+
+fn progress(step: usize, fraction: f64, text: &str) {
+    println!("@progress {step} {:.3} {text}", fraction.clamp(0.0, 1.0));
+}
+
+pub fn command(_args: &[String]) -> ExitCode {
+    match run() {
+        Ok(()) => {
+            println!("@done");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            println!("@error {}", e.replace('\n', " "));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let paths = Paths::resolve();
+    paths.ensure().map_err(|e| e.to_string())?;
+    developer_tools()?;
+    let rust = rust(&paths)?;
+    let runtime = runtime(&paths)?;
+    crates(&paths, &rust, &runtime)
+}
+
+/// 0. The linker and the SDK.
+fn developer_tools() -> Result<(), String> {
+    if toolchain::developer_tools() {
+        progress(0, 1.0, "installed");
+        return Ok(());
+    }
+    progress(0, 0.1, "waiting for your password (macOS asks)");
+    const FLAG: &str = "/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress";
+    // `softwareupdate` lists the Command Line Tools only while this flag exists.
+    let script = format!(
+        "touch {FLAG}; \
+         L=$(/usr/sbin/softwareupdate -l 2>/dev/null | /usr/bin/sed -n 's/^.*Label: \\(Command Line Tools.*\\)$/\\1/p' | /usr/bin/sort -V | /usr/bin/tail -n 1); \
+         if [ -z \"$L\" ]; then rm -f {FLAG}; exit 3; fi; \
+         /usr/sbin/softwareupdate -i \"$L\"; S=$?; rm -f {FLAG}; exit $S"
+    );
+    let apple_script = format!(
+        "do shell script \"{}\" with prompt \"DivaX Native needs Apple's Command Line Tools to compile the game. macOS will download and install them.\" with administrator privileges",
+        script.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    progress(0, 0.2, "downloading Apple's Command Line Tools (several minutes)");
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", &apple_script])
+        .output()
+        .map_err(|e| format!("Could not ask macOS for permission: {e}"))?;
+    if toolchain::developer_tools() {
+        progress(0, 1.0, "installed");
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    if said.contains("-128") {
+        return Err("The developer tools are needed to compile the game; setup was cancelled at the password prompt.".into());
+    }
+    // No package offered (or it failed): Apple's own installer window.
+    let _ = Command::new("/usr/bin/xcode-select").arg("--install").status();
+    Err("Apple's installer for the Command Line Tools is open. Finish it, then press Set up again.".into())
+}
+
+/// 1. A Rust toolchain.
+fn rust(paths: &Paths) -> Result<Toolchain, String> {
+    if let Some(tc) = toolchain::find(paths) {
+        let place = if tc.is_own() { "DivaX" } else { "this Mac" };
+        progress(1, 1.0, &format!("Rust {} ({place})", tc.version));
+        return Ok(tc);
+    }
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "aarch64-apple-darwin",
+        "x86_64" => "x86_64-apple-darwin",
+        other => return Err(format!("No Rust download for this processor ({other}).")),
+    };
+    let url = format!("https://static.rust-lang.org/rustup/dist/{arch}/rustup-init");
+    let dir = &paths.components;
+    let init = dir.join("rustup-init");
+    progress(1, 0.02, "downloading rustup");
+    download(&url, &init)?;
+    let published = download_text(&format!("{url}.sha256"))?;
+    let expected = published.split_whitespace().next().unwrap_or_default().to_lowercase();
+    let bytes = std::fs::read(&init).map_err(|e| e.to_string())?;
+    let actual: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    if expected.len() != 64 || actual != expected {
+        let _ = std::fs::remove_file(&init);
+        return Err("The downloaded rustup did not match its published checksum.".into());
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    let (rustup_home, cargo_home) = toolchain::own_homes(paths);
+    progress(1, 0.1, "installing Rust");
+    let mut child = Command::new(&init)
+        .args([
+            "-y",
+            "--no-modify-path",
+            "--profile",
+            "minimal",
+            "--default-toolchain",
+            "stable",
+        ])
+        .env("RUSTUP_HOME", &rustup_home)
+        .env("CARGO_HOME", &cargo_home)
+        .env("PATH", toolchain::search_path(None))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start rustup: {e}"))?;
+    let mut tail = Vec::new();
+    let mut fraction: f64 = 0.1;
+    if let Some(err) = child.stderr.take() {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            if let Some(what) = line.strip_prefix("info: downloading component '") {
+                fraction = (fraction + 0.2).min(0.8);
+                progress(1, fraction, &format!("downloading {}", what.trim_end_matches('\'')));
+            } else if let Some(what) = line.strip_prefix("info: installing component '") {
+                progress(1, fraction, &format!("installing {}", what.trim_end_matches('\'')));
+            }
+            tail.push(line);
+            if tail.len() > 8 {
+                tail.remove(0);
+            }
+        }
+    }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    let _ = std::fs::remove_file(&init);
+    if !ok {
+        return Err(format!("Installing Rust failed: {}", tail.join(" ")));
+    }
+    let tc = toolchain::find(paths).ok_or("Rust was installed but does not run.")?;
+    progress(1, 1.0, &format!("Rust {} (DivaX)", tc.version));
+    Ok(tc)
+}
+
+/// 2. The runtime source the generated code builds against.
+fn runtime(paths: &Paths) -> Result<std::path::PathBuf, String> {
+    if let Some(bundled) = toolchain::bundled_runtime()
+        && !toolchain::runtime_current(paths)
+    {
+        progress(2, 0.2, "copying");
+        let to = paths.components.join("runtime");
+        if to.exists() {
+            std::fs::remove_dir_all(&to).map_err(|e| e.to_string())?;
+        }
+        divax_core::game::copy_tree(&bundled, &to).map_err(|e| e.to_string())?;
+    }
+    let runtime = toolchain::runtime_source(paths).ok_or("The DivaX runtime source is missing.")?;
+    progress(
+        2,
+        1.0,
+        &toolchain::stamp(&runtime).unwrap_or_else(|| "ready".into()),
+    );
+    Ok(runtime)
+}
+
+/// 3. The runtime's crates, so the build runs offline.
+fn crates(paths: &Paths, rust: &Toolchain, runtime: &Path) -> Result<(), String> {
+    if toolchain::fetched(paths, runtime) {
+        progress(3, 1.0, "downloaded");
+        return Ok(());
+    }
+    progress(3, 0.05, "downloading from crates.io");
+    let mut child = rust
+        .cargo()
+        .args(["fetch", "--target", host_target(), "--manifest-path"])
+        .arg(runtime.join("Cargo.toml"))
+        .env("CARGO_TERM_COLOR", "never")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start cargo: {e}"))?;
+    let mut count = 0usize;
+    let mut tail = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            let line = line.trim().to_string();
+            if let Some(what) = line.strip_prefix("Downloaded ") {
+                count += 1;
+                progress(3, (0.05 + count as f64 / 300.0).min(0.95), what);
+            }
+            tail.push(line);
+            if tail.len() > 8 {
+                tail.remove(0);
+            }
+        }
+    }
+    if !child.wait().is_ok_and(|s| s.success()) {
+        return Err(format!(
+            "Downloading Rust packages failed (is the Mac online?): {}",
+            tail.join(" ")
+        ));
+    }
+    toolchain::mark_fetched(paths, runtime).map_err(|e| e.to_string())?;
+    progress(3, 1.0, "downloaded");
+    Ok(())
+}
+
+/// `curl`, which every Mac has, to a file.
+fn download(url: &str, to: &Path) -> Result<(), String> {
+    let status = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--retry", "3", "-o"])
+        .arg(to)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("Could not start curl: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not download {url} (is the Mac online?)."))
+    }
+}
+
+fn download_text(url: &str) -> Result<String, String> {
+    let out = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--retry", "3", url])
+        .output()
+        .map_err(|e| format!("Could not start curl: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!("Could not download {url} (is the Mac online?)."))
+    }
+}
+
+/// This Mac's target triple: only its crates are fetched.
+fn host_target() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64-apple-darwin",
+        _ => "aarch64-apple-darwin",
+    }
+}

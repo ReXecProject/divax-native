@@ -9,7 +9,7 @@ use divax_codegen::recomp::{self, Function, Module, Report};
 use divax_loader::reloc::{self, Image, Patchable};
 use divax_loader::{Elf32, ModuleInfo, NidMap};
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Generated crates: enough that they build in parallel and none needs much memory.
 const CRATES: usize = 48;
@@ -202,7 +202,11 @@ fn write(all: &mut Vec<Function>, out: &Path) -> std::io::Result<usize> {
     all.retain(|f| !replaced.contains(&f.address));
     all.sort_by_key(|f| f.address);
     let total: usize = all.iter().map(|f| f.size).sum();
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The runtime the generated code links against: the app's copy in `DivaX/Toolchain`, or
+    // the workspace this program was built from.
+    let root = divax_core::toolchain::runtime_source(&divax_core::Paths::resolve()).ok_or_else(
+        || std::io::Error::other("The DivaX runtime source is missing; run setup first."),
+    )?;
     let root = root.canonicalize()?;
     let crates = root.join("crates");
     let mut members = Vec::new();

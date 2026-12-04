@@ -9,6 +9,7 @@ mod gamepad;
 mod gpu;
 pub mod install;
 mod recompile;
+pub mod setup;
 mod window;
 
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCo
         Some("codegen") => codegen_file(&args[1..]),
         Some("recompile") => recompile_game(&args[1..]),
         Some("install") => install::command(&args[1..]),
+        Some("setup") => setup::command(&args[1..]),
         Some("census") => census(&args[1..]),
         Some("reloc") => reloc(&args[1..]),
         Some("run") => run_guest(&args[1..]),
@@ -1863,13 +1865,7 @@ fn run_guest(args: &[String]) -> ExitCode {
     let mut config = divax_boot::Config::from_env();
     config.app0 = options.app.or(config.app0);
     config.modules = options.modules.or(config.modules);
-    if config.ux0.is_none() {
-        config.ux0 = Some(
-            divax_core::paths::Paths::resolve()
-                .display_root()
-                .join("vita/ux0"),
-        );
-    }
+    use_data_folder(&mut config);
     let gamepad_layout = options
         .gamepad_layout
         .or_else(|| {
@@ -1931,9 +1927,7 @@ fn precache(args: &[String]) -> ExitCode {
     let mut config = divax_boot::Config::from_env();
     config.app0 = options.app.or(config.app0);
     config.modules = options.modules.or(config.modules);
-    if config.ux0.is_none() {
-        config.ux0 = Some(Paths::resolve().display_root().join("vita/ux0"));
-    }
+    use_data_folder(&mut config);
     std::thread::spawn(move || boot_guest(path, config));
     // Registration is over once the count has not moved for a while.
     let started = std::time::Instant::now();
@@ -2264,4 +2258,11 @@ fn dump_words(args: &[String]) -> ExitCode {
     }
     println!("{lines} satır → {}", out_path.display());
     ExitCode::SUCCESS
+}
+
+/// The memory card and the saves in the data folder, unless the environment named others.
+fn use_data_folder(config: &mut divax_boot::Config) {
+    let paths = Paths::resolve();
+    config.ux0.get_or_insert(paths.ux0);
+    config.saves.get_or_insert(paths.saves);
 }
