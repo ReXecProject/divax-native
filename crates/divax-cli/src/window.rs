@@ -573,6 +573,9 @@ fn render_gpu(
         }
     };
     layer.set_vsync(options.vsync);
+    // With VSync, the game's frames start in step with the display's vertical blanks.
+    divax_boot::devices::set_vsync(options.vsync);
+    divax_metal::on_presented(divax_boot::devices::note_presented);
     let every = std::env::var("DIVAX_WINDOW_EVERY")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

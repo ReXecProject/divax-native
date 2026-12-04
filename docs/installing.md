@@ -66,7 +66,7 @@ DivaX/
 ├── Game/PCSB01007/
 │   ├── app0/         the decrypted game files
 │   ├── exec/         eboot.elf and the decrypted modules
-│   ├── bin/divax     the native game program
+│   ├── bin/DivaX.app the native game, as a macOS app (Game Mode)
 │   ├── shaders/      the shader cache
 │   └── install.toml  what was installed, and when
 ├── Toolchain/        Rust (if DivaX installed it) and the runtime source

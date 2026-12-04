@@ -210,26 +210,25 @@ fn with_file<T>(fd: u32, f: impl FnOnce(&mut File) -> Result<T, u32>) -> Result<
 }
 
 fn read_into(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u64>) -> u32 {
-    let mut bytes = vec![0u8; size as usize];
+    // Straight into guest memory: no buffer, no copy.
+    let Some(bytes) = mem.slice_mut(buf, size) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
     let result = with_file(fd, |file| {
         if let Some(offset) = at {
             // pread leaves the file position alone.
             let saved = file.stream_position().map_err(|e| error_code(&e))?;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| error_code(&e))?;
-            let n = read_full(file, &mut bytes);
+            let n = read_full(file, bytes);
             file.seek(SeekFrom::Start(saved))
                 .map_err(|e| error_code(&e))?;
             n
         } else {
-            read_full(file, &mut bytes)
+            read_full(file, bytes)
         }
     });
-    match result {
-        Ok(n) if n == 0 || mem.write_bytes(buf, &bytes[..n]).is_some() => n as u32,
-        Ok(_) => SCE_ERROR_ERRNO_EINVAL,
-        Err(code) => code,
-    }
+    result.map_or_else(|code| code, |n| n as u32)
 }
 
 fn read_full(file: &mut File, bytes: &mut [u8]) -> Result<usize, u32> {
@@ -255,7 +254,9 @@ pub(crate) fn read_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32) -> 
 /// position alone: the count read, or an error code.
 pub(crate) fn pread_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, offset: u64) -> u32 {
     use std::os::unix::fs::FileExt;
-    let mut bytes = vec![0u8; size as usize];
+    let Some(bytes) = mem.slice_mut(buf, size) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
     let result = with_file(fd, |file| {
         let mut done = 0;
         while done < bytes.len() {
@@ -268,11 +269,7 @@ pub(crate) fn pread_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, of
         }
         Ok(done)
     });
-    match result {
-        Ok(n) if n == 0 || mem.write_bytes(buf, &bytes[..n]).is_some() => n as u32,
-        Ok(_) => SCE_ERROR_ERRNO_EINVAL,
-        Err(code) => code,
-    }
+    result.map_or_else(|code| code, |n| n as u32)
 }
 
 fn write_from(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u64>) -> u32 {

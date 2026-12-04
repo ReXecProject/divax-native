@@ -76,6 +76,29 @@ frame pacing (`wait_vblank`) and the refresh rate reported to the game (`refresh
 the rate, because the engine draws every second v-blank). When the rate changes, pacing restarts its
 tick count. No game code is patched for any of this.
 
+### VSync
+
+With VSync on, frames are shown only at the display's vertical blanks. A game that kept its own
+60.000 FPS clock would slowly drift against a display that refreshes at, say, 59.94 Hz, and show
+a repeated or skipped frame every time the two slipped one refresh apart. So pacing follows the
+display instead:
+
+- Each presented drawable reports when it reached the screen (`addPresentedHandler`). That time
+  is a vertical blank. `devices::note_presented` turns it into boot time and keeps the display's
+  refresh period, the low quartile of the last 32 gaps between shown frames.
+- `wait_vblank` puts frame starts on that grid, just after a vertical blank, when the display's
+  rate is a whole multiple of the frame rate (within 1.5 %): 60 FPS on 60, 59.94 or 120 Hz, and
+  120 FPS on 120 Hz. Rounding each target to the grid absorbs the error of the measured period.
+- Otherwise (VSync off, a rate that does not fit, no frame shown for 250 ms, movies, the game's own
+  30 FPS) it keeps the free-running clock.
+
+## Game Mode
+
+The installed game is an app, `Game/PCSB01007/bin/DivaX.app`, whose `Info.plist` puts it in the
+games category (`LSApplicationCategoryType = public.app-category-games`). macOS turns Game Mode
+on when such an app is full screen: the game gets the CPU and GPU first, and Bluetooth controllers
+and AirPods are polled faster.
+
 ## Sound
 
 - The engine's sound system (voices, racks, output and the sound thread) is replaced by

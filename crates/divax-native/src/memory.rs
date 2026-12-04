@@ -38,6 +38,35 @@ struct Blocks {
     space: Heap,
     blocks: HashMap<u32, Block>,
     next_uid: u32,
+    /// Ranges that were ever handed out (sorted, merged). Memory outside them was never touched
+    /// and is still the host's zero pages, so a new block there needs no clearing.
+    used: Vec<(u32, u32)>,
+}
+
+impl Blocks {
+    /// Mark `[base, base + size)` handed out; returns the parts of it that were used before.
+    fn take(&mut self, base: u32, size: u32) -> Vec<(u32, u32)> {
+        let end = base + size;
+        let before: Vec<(u32, u32)> = self
+            .used
+            .iter()
+            .filter(|&&(s, e)| s < end && e > base)
+            .map(|&(s, e)| (s.max(base), e.min(end)))
+            .collect();
+        let (mut s, mut e) = (base, end);
+        self.used.retain(|&(us, ue)| {
+            if us <= e && ue >= s {
+                s = s.min(us);
+                e = e.max(ue);
+                false
+            } else {
+                true
+            }
+        });
+        let at = self.used.partition_point(|&(us, _)| us < s);
+        self.used.insert(at, (s, e));
+        before
+    }
 }
 
 fn blocks() -> MutexGuard<'static, Blocks> {
@@ -48,6 +77,7 @@ fn blocks() -> MutexGuard<'static, Blocks> {
                 space: Heap::new(START, SIZE),
                 blocks: HashMap::new(),
                 next_uid: 0x0001_0001,
+                used: Vec::new(),
             })
         })
         .lock()
@@ -92,7 +122,7 @@ pub fn alloc(mem: &mut GuestMemory, name: u32, kind: u32, size: u32, opt: u32) -
         }
     }
     let name = name_at(mem, name);
-    let (uid, base) = {
+    let (uid, reused) = {
         let mut b = blocks();
         let Some(base) = b.space.alloc(size, align) else {
             return ERROR_NO_MEMORY;
@@ -100,10 +130,14 @@ pub fn alloc(mem: &mut GuestMemory, name: u32, kind: u32, size: u32, opt: u32) -
         let uid = b.next_uid;
         b.next_uid += 2;
         b.blocks.insert(uid, (base, size, name));
-        (uid, base)
+        (uid, b.take(base, size))
     };
-    // Fresh blocks read as zero; reuse of a freed range must too.
-    let _ = mem.write_bytes(base, &vec![0; size as usize]);
+    // Blocks read as zero. Never-used memory already does (and stays unbacked until the game
+    // touches it); only ranges a freed block left behind are cleared.
+    for (start, end) in reused {
+        mem.reuse(start, end - start);
+        let _ = mem.fill_zero(start, end - start);
+    }
     uid
 }
 
@@ -112,12 +146,13 @@ pub fn base(uid: u32) -> Option<u32> {
     blocks().blocks.get(&uid).map(|b| b.0)
 }
 
-/// `int sceKernelFreeMemBlock(uid)`.
-pub fn free(uid: u32) -> u32 {
+/// `int sceKernelFreeMemBlock(uid)`. The block's pages go back to the system.
+pub fn free(mem: &GuestMemory, uid: u32) -> u32 {
     let mut b = blocks();
     match b.blocks.remove(&uid) {
-        Some((base, _, _)) => {
+        Some((base, size, _)) => {
             b.space.free(base);
+            mem.release(base, size);
             0
         }
         None => ERROR_INVALID_UID,
@@ -162,8 +197,8 @@ pub fn find_link(c: &mut Cpu, _: &mut GuestMemory) {
 }
 
 /// The engine's link to `sceKernelFreeMemBlock`.
-pub fn free_link(c: &mut Cpu, _: &mut GuestMemory) {
-    c.r[0] = free(c.r[0]);
+pub fn free_link(c: &mut Cpu, m: &mut GuestMemory) {
+    c.r[0] = free(m, c.r[0]);
 }
 
 pub static ENGINE: &[(u32, GuestFn)] = &[
@@ -200,8 +235,29 @@ mod tests {
         assert_eq!(base % 0x1_0000, 0);
         assert_eq!(r32(&mem, base + 0x1ffc), 0);
         assert_eq!(find(base + 0x1fff), uid);
-        assert_eq!(free(uid), 0);
-        assert_eq!(free(uid), ERROR_INVALID_UID);
+        w32(&mut mem, base + 0x1ffc, 0xdead_beef);
+        assert_eq!(free(&mem, uid), 0);
+        assert_eq!(free(&mem, uid), ERROR_INVALID_UID);
         assert_eq!(super::base(uid), None);
+
+        // A block over the freed range reads as zero again.
+        let again = alloc(&mut mem, name, 0x0c20_d060, 0x2000, opt);
+        let base2 = super::base(again).expect("a block");
+        assert_eq!(base2, base, "the freed range is reused");
+        assert_eq!(r32(&mem, base2 + 0x1ffc), 0);
+    }
+
+    #[test]
+    fn used_ranges_merge() {
+        let mut b = Blocks {
+            space: Heap::new(START, SIZE),
+            blocks: HashMap::new(),
+            next_uid: 1,
+            used: Vec::new(),
+        };
+        assert!(b.take(0x1000, 0x1000).is_empty());
+        assert!(b.take(0x3000, 0x1000).is_empty());
+        assert_eq!(b.take(0x1800, 0x2000), vec![(0x1800, 0x2000), (0x3000, 0x3800)]);
+        assert_eq!(b.used, vec![(0x1000, 0x4000)]);
     }
 }

@@ -46,7 +46,7 @@ When you run from the workspace, the installer builds against the workspace itse
 
 ```sh
 cd ~/Library/Application\ Support/DivaX/Game/PCSB01007
-./bin/divax run --file exec/eboot.elf --app app0 --modules exec/modules --window
+./bin/DivaX.app/Contents/MacOS/divax run --file exec/eboot.elf --app app0 --modules exec/modules --window
 ```
 
 Options: `--fps <60|120|0>` (0 = unlimited), `--scale <auto|1..6>`, `--no-vsync`, `--low-end`,
@@ -61,7 +61,7 @@ a change still reaches a song:
 DIVAX_RUN_SECONDS=320 \
 DIVAX_PRESS="40:start,52.5:cross,60:cross+up" \
 DIVAX_LOG_FPS=1 \
-./bin/divax run --file exec/eboot.elf --app app0 --modules exec/modules --window
+./bin/DivaX.app/Contents/MacOS/divax run --file exec/eboot.elf --app app0 --modules exec/modules --window
 ```
 
 `DIVAX_PRESS` holds each listed button for a quarter second at the given number of seconds after

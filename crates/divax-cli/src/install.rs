@@ -242,16 +242,83 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
+/// The game's `Info.plist`. The games category is what lets macOS turn Game Mode on (full
+/// screen only): the CPU and GPU go to the game first, and Bluetooth controllers and AirPods get
+/// a faster polling rate.
+const GAME_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>DivaX</string>
+  <key>CFBundleDisplayName</key><string>Project DIVA X</string>
+  <key>CFBundleIdentifier</key><string>org.divax.game</string>
+  <key>CFBundleExecutable</key><string>divax</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>VERSION</string>
+  <key>CFBundleVersion</key><string>VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category-games</string>
+  <key>LSSupportsGameMode</key><true/>
+  <key>GCSupportsGameMode</key><true/>
+  <key>GCSupportsControllerUserInteraction</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><false/>
+</dict></plist>
+"#;
+
+/// Put the built program into `bin/DivaX.app` and sign the app (ad hoc).
+fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
+    let app = layout.app();
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
+    let program = macos.join("divax");
+    // Copied beside it and renamed over: a new file, not new bytes in the old one. macOS keeps the
+    // code signature of a file it has run, and kills a program whose bytes changed under it.
+    let staged = program.with_extension("new");
+    std::fs::copy(built, &staged).map_err(|e| format!("{}: {e}", built.display()))?;
+    std::fs::rename(&staged, &program).map_err(|e| e.to_string())?;
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        GAME_PLIST.replace("VERSION", env!("CARGO_PKG_VERSION")),
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(icon) = app_icon() {
+        let resources = app.join("Contents/Resources");
+        let _ = std::fs::create_dir_all(&resources);
+        let _ = std::fs::copy(icon, resources.join("AppIcon.icns"));
+    }
+    // The ad-hoc signature covers the Info.plist too; without one macOS may not read the app's
+    // category.
+    let _ = Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app)
+        .stderr(Stdio::null())
+        .status();
+    // Registered with Launch Services at once, so macOS knows its category before its first run.
+    let _ = Command::new(
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+    )
+    .arg("-f")
+    .arg(&app)
+    .stderr(Stdio::null())
+    .status();
+    // The bare program of an older install.
+    let _ = std::fs::remove_file(layout.bin.join("divax"));
+    Ok(())
+}
+
+/// The launcher's icon, when this runs from inside `DivaX Native.app`.
+fn app_icon() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let icon = exe.parent()?.parent()?.join("Resources/AppIcon.icns");
+    icon.exists().then_some(icon)
+}
+
 /// 6. Put the program in place, write the manifest, remove the build tree.
 fn finish(layout: &Layout, mut installed: Installed, started: Instant) -> Result<(), String> {
     stage(6);
-    std::fs::create_dir_all(&layout.bin).map_err(|e| e.to_string())?;
     let built = layout.workspace.join("target/release/divax");
-    // Copied beside it and renamed over: a new file, not new bytes in the old one. macOS keeps the
-    // code signature of a file it has run, and kills a program whose bytes changed under it.
-    let staged = layout.program().with_extension("new");
-    std::fs::copy(&built, &staged).map_err(|e| format!("{}: {e}", built.display()))?;
-    std::fs::rename(&staged, layout.program()).map_err(|e| e.to_string())?;
+    place_app(layout, &built)?;
     progress(6, 0.5, "program in place");
     let eboot = std::fs::read(layout.eboot()).map_err(|e| e.to_string())?;
     installed.eboot_sha256 = hex(&sha256(&eboot));

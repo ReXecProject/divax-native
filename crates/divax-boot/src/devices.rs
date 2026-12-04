@@ -5,7 +5,7 @@
 use divax_native::guest::abi::write_u32;
 use divax_rt::{Cpu, GuestMemory};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) fn boot_time() -> Instant {
@@ -389,6 +389,124 @@ fn next_vblank_tick(prev: u64, current_tick: u64, count: u64) -> u64 {
     }
 }
 
+// ---- display clock -------------------------------------------------------------------------
+
+/// Whether the window waits for the display's vertical blank (VSync).
+static VSYNC: AtomicBool = AtomicBool::new(false);
+/// The last vertical blank a frame was shown at (ns since boot), and the display's refresh period
+/// (ns), measured from presented frames; 0 until known.
+static DISPLAY_VBLANK: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_PERIOD: AtomicU64 = AtomicU64::new(0);
+
+/// Tell frame pacing whether VSync is on.
+pub fn set_vsync(on: bool) {
+    VSYNC.store(on, Ordering::Relaxed);
+}
+
+/// A frame reached the screen at `media_seconds` (`CACurrentMediaTime`, the mach clock): a
+/// vertical blank of the display. Pacing follows these, so with VSync on the game's frames start
+/// in step with the display instead of drifting against it (which shows a repeated or skipped
+/// frame every time the two clocks slip a refresh apart).
+pub fn note_presented(media_seconds: f64) {
+    let boot_now = boot_time().elapsed().as_nanos() as u64;
+    let media_now = mach_now_ns();
+    let shown = (media_seconds * 1e9) as u64;
+    let at = boot_now.saturating_sub(media_now.saturating_sub(shown));
+    let previous = DISPLAY_VBLANK.swap(at, Ordering::Relaxed);
+    // The refresh period: the shortest gap between shown frames, tracked slowly. Gaps are whole
+    // refreshes (frames show only at vertical blanks), so the shortest is one refresh, or the
+    // frame period when the game runs below the display's rate (which paces the same).
+    static GAPS: std::sync::Mutex<[u64; 32]> = std::sync::Mutex::new([0; 32]);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let gap = at.saturating_sub(previous);
+    if previous == 0 || !(2_000_000..=50_000_000).contains(&gap) {
+        return;
+    }
+    let mut gaps = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+    gaps[(NEXT.fetch_add(1, Ordering::Relaxed) % 32) as usize] = gap;
+    let mut known: Vec<u64> = gaps.iter().copied().filter(|&g| g != 0).collect();
+    if known.len() < 8 {
+        return;
+    }
+    known.sort_unstable();
+    // The low quartile: robust to a late frame or two, and to a frame dropped now and then.
+    DISPLAY_PERIOD.store(known[known.len() / 4], Ordering::Relaxed);
+}
+
+/// The mach clock (`mach_absolute_time`) in ns: what `CACurrentMediaTime` counts.
+fn mach_now_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct Timebase {
+            numer: u32,
+            denom: u32,
+        }
+        unsafe extern "C" {
+            fn mach_absolute_time() -> u64;
+            fn mach_timebase_info(info: *mut Timebase) -> i32;
+        }
+        static TIMEBASE: OnceLock<(u128, u128)> = OnceLock::new();
+        let &(numer, denom) = TIMEBASE.get_or_init(|| {
+            let mut tb = Timebase { numer: 1, denom: 1 };
+            // SAFETY: writes the struct it is given.
+            unsafe { mach_timebase_info(&mut tb) };
+            (u128::from(tb.numer.max(1)), u128::from(tb.denom.max(1)))
+        });
+        // SAFETY: a plain clock read.
+        (u128::from(unsafe { mach_absolute_time() }) * numer / denom) as u64
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        boot_time().elapsed().as_nanos() as u64
+    }
+}
+
+/// With VSync on and the display's clock known: the period of one wait (half a frame at `fps`)
+/// in whole display refreshes, and a point on the grid of frame starts (just after a vertical
+/// blank). `None` when the
+/// display's rate is no whole multiple of the frame rate (within 1.5 %), or not known yet, or
+/// stale (no frame shown for a quarter second).
+fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
+    if !VSYNC.load(Ordering::Relaxed) || fps == 0 {
+        return None;
+    }
+    let (vblank, refresh) = (
+        DISPLAY_VBLANK.load(Ordering::Relaxed),
+        DISPLAY_PERIOD.load(Ordering::Relaxed),
+    );
+    if refresh == 0 || vblank == 0 || now.saturating_sub(vblank) > 250_000_000 {
+        return None;
+    }
+    let frame = 1_000_000_000 / u64::from(fps);
+    let refreshes = ((frame + refresh / 2) / refresh).max(1);
+    let locked = refreshes * refresh;
+    if locked.abs_diff(frame) * 1000 > frame * 15 {
+        return None;
+    }
+    // Frames start just after a vertical blank: the whole refresh to get ready for the next.
+    const AFTER_VBLANK: u64 = 500_000;
+    Some((locked / 2, vblank + AFTER_VBLANK))
+}
+
+/// The first point of the grid `anchor + k * period` at or after `t`.
+fn grid_after(t: u64, anchor: u64, period: u64) -> u64 {
+    if t <= anchor {
+        anchor - (anchor - t) / period * period
+    } else {
+        anchor + (t - anchor).div_ceil(period) * period
+    }
+}
+
+/// The point of the grid `anchor + k * period` nearest `t`.
+fn grid_nearest(t: u64, anchor: u64, period: u64) -> u64 {
+    if t <= anchor {
+        anchor - (anchor - t + period / 2) / period * period
+    } else {
+        anchor + (t - anchor + period / 2) / period * period
+    }
+}
+
 /// Puts the thread that paces frames in the user-interactive class. At the default class macOS
 /// lets its sleeps run up to ~7 ms long (timer leeway), so frames came 10–24 ms apart at 60 fps.
 fn frame_thread_priority() {
@@ -539,6 +657,20 @@ pub(crate) fn wait_vblank(count: u32) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
     }
     let count = u64::from(count.max(1));
+    // Locked to the display when VSync is on and its rate fits; the game's own 30 fps keeps the
+    // Vita's clock.
+    let lock = if fps == 30 { None } else { display_lock(now, fps) };
+    static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    if LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {
+        match lock {
+            Some(_) => eprintln!(
+                "[display] {fps} fps locked to the display's vertical blanks ({:.2} Hz)",
+                1e9 / DISPLAY_PERIOD.load(Ordering::Relaxed).max(1) as f64
+            ),
+            None => eprintln!("[display] {fps} fps on the game's own clock"),
+        }
+    }
     let period = if fps == 30 {
         VBLANK.as_nanos() as u64
     } else {
@@ -547,8 +679,24 @@ pub(crate) fn wait_vblank(count: u32) {
     // While a movie plays the frames are paced where they are queued: see `align_movie_frame`.
     let target = if fps != 30 && crate::video::movie_playing(now) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        LOCKED_TARGET.store(0, Ordering::Relaxed);
         now
+    } else if let Some((period, anchor)) = lock {
+        // On the display's grid of vertical blanks: the next grid point `count` waits on from
+        // the last target, or from now after a hitch. Rounding to the grid absorbs the small
+        // error of the measured period, so the frames never slip a refresh.
+        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        let prev = LOCKED_TARGET.load(Ordering::Relaxed);
+        let wanted = prev + count * period;
+        let target = if prev == 0 || now > wanted + period {
+            grid_after(now, anchor, period)
+        } else {
+            grid_nearest(wanted, anchor, period).max(prev + period / 2)
+        };
+        LOCKED_TARGET.store(target, Ordering::Relaxed);
+        target
     } else {
+        LOCKED_TARGET.store(0, Ordering::Relaxed);
         let current_tick = now / period;
         let prev = LAST_VBLANK_TICK.load(Ordering::Relaxed);
         let target_tick = next_vblank_tick(prev, current_tick, count);
@@ -812,6 +960,41 @@ mod press_tests {
         // If a stall crosses >= 2 ticks, return immediately at current_tick without extra sleep.
         assert_eq!(next_vblank_tick(12, 14, 2), 14);
         assert_eq!(next_vblank_tick(12, 18, 2), 18);
+    }
+
+    #[test]
+    fn display_grid() {
+        // A grid every 10 from 105.
+        assert_eq!(grid_after(105, 105, 10), 105);
+        assert_eq!(grid_after(106, 105, 10), 115);
+        assert_eq!(grid_after(100, 105, 10), 105);
+        assert_eq!(grid_after(94, 105, 10), 95);
+        assert_eq!(grid_nearest(119, 105, 10), 115);
+        assert_eq!(grid_nearest(121, 105, 10), 125);
+        assert_eq!(grid_nearest(91, 105, 10), 95);
+    }
+
+    #[test]
+    fn display_lock_needs_vsync_and_a_fitting_rate() {
+        let now = boot_time().elapsed().as_nanos() as u64 + 1_000_000;
+        DISPLAY_VBLANK.store(now - 1_000_000, Ordering::Relaxed);
+        DISPLAY_PERIOD.store(16_683_333, Ordering::Relaxed); // 59.94 Hz
+        set_vsync(false);
+        assert_eq!(display_lock(now, 60), None);
+        set_vsync(true);
+        // 60 fps on 59.94 Hz: one refresh a frame, waits of half of it.
+        let (period, anchor) = display_lock(now, 60).expect("locked");
+        assert_eq!(period, 16_683_333 / 2);
+        assert_eq!(anchor, now - 1_000_000 + 500_000);
+        // 120 fps on a 60 Hz display cannot follow it.
+        assert_eq!(display_lock(now, 120), None);
+        // 60 fps on 120 Hz: two refreshes a frame.
+        DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
+        assert_eq!(display_lock(now, 60).map(|l| l.0), Some(8_333_333));
+        // A stale clock does not lock.
+        assert_eq!(display_lock(now + 300_000_000, 60), None);
+        set_vsync(false);
+        DISPLAY_PERIOD.store(0, Ordering::Relaxed);
     }
 }
 

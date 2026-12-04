@@ -4,14 +4,15 @@
 //! writes through a single `*mut u8` base ([`GuestMemory::base`]) with no translation table —
 //! 32-bit pointer semantics are preserved exactly.
 //!
-//! The block is one allocation. On macOS/Linux a 4 GiB `alloc_zeroed` is backed by lazily faulted
-//! zero pages, so peak RSS follows what the guest actually touches . Windows commits eagerly; a port there
-//! needs a reserve/commit `VirtualAlloc` pair. Tests use small blocks.
+//! The block is one anonymous `mmap`: the kernel hands out zero pages lazily, so the memory the
+//! process is charged for follows what the guest actually touches, not the 4 GiB it can address.
+//! (An aligned `alloc_zeroed` would not do: above malloc's own alignment it writes the zeros
+//! itself, which dirties every page.) Ranges the guest frees go back to the system with
+//! [`GuestMemory::release`]. Tests use small blocks.
 //!
 //! All accesses are little-endian (the Vita is LE) and may be unaligned: ARMv7 with SCTLR.A = 0
 //! allows unaligned word/halfword accesses, and the game relies on that.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::io;
 
 /// Page granularity used for sizing and aligning the block.
@@ -40,20 +41,44 @@ impl GuestMemory {
         let size = size.max(PAGE).next_multiple_of(PAGE);
         // One page more than asked for: an access at the very end of a full guest space then stays
         // inside the allocation without a check.
-        let layout = Layout::from_size_align(size + BASE_ALIGN, BASE_ALIGN).expect("size overflow");
-        // Safety: layout is valid; a null return is handled as an allocation failure.
-        let base = unsafe { alloc_zeroed(layout) };
-        if base.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "guest memory allocation failed",
-            ));
-        }
+        let base = map(size + BASE_ALIGN)?;
         Ok(Self {
             base,
             size,
             owned: true,
         })
+    }
+
+    /// Give the whole host pages inside `[addr, addr + len)` back to the system: they stop
+    /// counting against the process, and their contents are undefined until written again. Call
+    /// [`GuestMemory::reuse`] before using the range again.
+    pub fn release(&self, addr: u32, len: u32) {
+        if let Some((p, n)) = self.inner_pages(addr, len) {
+            // SAFETY: a page-aligned range inside the block.
+            unsafe { advise(p, n, false) };
+        }
+    }
+
+    /// Take back a range given up with [`GuestMemory::release`] (its contents are undefined).
+    pub fn reuse(&self, addr: u32, len: u32) {
+        if let Some((p, n)) = self.inner_pages(addr, len) {
+            // SAFETY: a page-aligned range inside the block.
+            unsafe { advise(p, n, true) };
+        }
+    }
+
+    /// Set `[addr, addr + len)` to zero (bounds-checked).
+    pub fn fill_zero(&mut self, addr: u32, len: u32) -> Option<()> {
+        self.check(addr, len)
+            .map(|p| unsafe { std::ptr::write_bytes(p, 0, len as usize) })
+    }
+
+    /// The whole host pages inside `[addr, addr + len)`.
+    fn inner_pages(&self, addr: u32, len: u32) -> Option<(*mut u8, usize)> {
+        let start = (addr as usize).next_multiple_of(BASE_ALIGN);
+        let end = (addr as usize + len as usize).min(self.size) & !(BASE_ALIGN - 1);
+        // SAFETY: start < end <= size, inside the block.
+        (end > start).then(|| (unsafe { self.base.add(start) }, end - start))
     }
 
     /// Another handle on the same block, for a second guest thread. It never frees the block;
@@ -195,6 +220,12 @@ impl GuestMemory {
             .map(|p| unsafe { std::slice::from_raw_parts(p, len as usize) })
     }
 
+    /// Borrow `len` guest bytes at `addr` for writing, without copying (bounds-checked).
+    pub fn slice_mut(&mut self, addr: u32, len: u32) -> Option<&mut [u8]> {
+        self.check(addr, len)
+            .map(|p| unsafe { std::slice::from_raw_parts_mut(p, len as usize) })
+    }
+
     /// Copy `len` guest bytes at `addr` out into a Vec (bounds-checked).
     pub fn read_bytes(&self, addr: u32, len: u32) -> Option<Vec<u8>> {
         self.check(addr, len)
@@ -236,12 +267,79 @@ impl Drop for GuestMemory {
         if !self.owned {
             return;
         }
-        let layout =
-            Layout::from_size_align(self.size + BASE_ALIGN, BASE_ALIGN).expect("size overflow");
-        // Safety: base came from alloc_zeroed with this layout and is freed exactly once.
-        unsafe { dealloc(self.base, layout) };
+        // Safety: base came from `map` with this length and is unmapped exactly once.
+        unsafe { unmap(self.base, self.size + BASE_ALIGN) };
     }
 }
+
+#[cfg(unix)]
+fn map(len: usize) -> io::Result<*mut u8> {
+    // SAFETY: an anonymous private mapping with no address hint; checked for failure below.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    // mmap returns host-page-aligned memory: 16 KiB on Apple Silicon, at least 4 KiB elsewhere.
+    debug_assert!((p as usize).is_multiple_of(PAGE));
+    Ok(p.cast())
+}
+
+#[cfg(unix)]
+unsafe fn unmap(p: *mut u8, len: usize) {
+    // SAFETY: the caller passes a mapping from `map` of this length.
+    unsafe { libc::munmap(p.cast(), len) };
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
+    let advice = if reuse {
+        libc::MADV_FREE_REUSE
+    } else {
+        libc::MADV_FREE_REUSABLE
+    };
+    // SAFETY: the caller passes a page-aligned range inside a mapping from `map`.
+    unsafe { libc::madvise(p.cast(), len, advice) };
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
+    if !reuse {
+        // SAFETY: the caller passes a page-aligned range inside a mapping from `map`.
+        unsafe { libc::madvise(p.cast(), len, libc::MADV_DONTNEED) };
+    }
+}
+
+#[cfg(not(unix))]
+fn map(len: usize) -> io::Result<*mut u8> {
+    use std::alloc::{Layout, alloc_zeroed};
+    let layout = Layout::from_size_align(len, BASE_ALIGN).expect("size overflow");
+    // Safety: layout is valid; a null return is handled as an allocation failure.
+    let p = unsafe { alloc_zeroed(layout) };
+    if p.is_null() {
+        return Err(io::Error::new(io::ErrorKind::OutOfMemory, "guest memory allocation failed"));
+    }
+    Ok(p)
+}
+
+#[cfg(not(unix))]
+unsafe fn unmap(p: *mut u8, len: usize) {
+    use std::alloc::{Layout, dealloc};
+    let layout = Layout::from_size_align(len, BASE_ALIGN).expect("size overflow");
+    // Safety: `p` came from `map` with this layout.
+    unsafe { dealloc(p, layout) };
+}
+
+#[cfg(not(unix))]
+unsafe fn advise(_: *mut u8, _: usize, _: bool) {}
 
 #[cfg(test)]
 mod tests {

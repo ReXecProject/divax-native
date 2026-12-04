@@ -115,8 +115,22 @@ impl Layout {
         self.exec.join("modules")
     }
 
+    /// The game as a macOS app (`bin/DivaX.app`): marked as a game, so macOS turns Game Mode on
+    /// when it goes full screen.
+    pub fn app(&self) -> PathBuf {
+        self.bin.join("DivaX.app")
+    }
+
+    /// The game program: inside [`Layout::app`], or the bare `bin/divax` of an install made
+    /// before the app existed.
     pub fn program(&self) -> PathBuf {
-        self.bin.join("divax")
+        let program = self.app().join("Contents/MacOS/divax");
+        let legacy = self.bin.join("divax");
+        if !program.exists() && legacy.exists() {
+            legacy
+        } else {
+            program
+        }
     }
 }
 

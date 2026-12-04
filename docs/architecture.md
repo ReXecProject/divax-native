@@ -23,7 +23,7 @@
  └──────────┬───────────┘
             ▼
  ┌──────────────────────┐   rustc links the generated crates with the runtime crates
- │ cargo build          │   into one program: Game/PCSB01007/bin/divax
+ │ cargo build          │   into one program: Game/PCSB01007/bin/DivaX.app
  └──────────────────────┘
 ```
 

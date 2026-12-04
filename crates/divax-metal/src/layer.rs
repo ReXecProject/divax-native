@@ -11,6 +11,33 @@ use std::ptr::NonNull;
 
 pub struct WindowLayer(Retained<CAMetalLayer>);
 
+/// Told when a frame reaches the screen, with the time it did (`CACurrentMediaTime` seconds: a
+/// vertical blank of the display).
+static PRESENTED: std::sync::OnceLock<fn(f64)> = std::sync::OnceLock::new();
+
+/// Call `f` with the time each presented frame reached the screen.
+pub fn on_presented(f: fn(f64)) {
+    let _ = PRESENTED.set(f);
+}
+
+/// Report when `drawable` reaches the screen to the [`on_presented`] hook. Call before presenting.
+pub(crate) fn watch_presented(drawable: &ProtocolObject<dyn CAMetalDrawable>) {
+    use objc2_metal::MTLDrawable;
+    let Some(&hook) = PRESENTED.get() else {
+        return;
+    };
+    let block = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+        // SAFETY: Metal passes the drawable it presented.
+        let time = unsafe { shown.as_ref() }.presentedTime();
+        // 0: the frame was dropped, never shown.
+        if time > 0.0 {
+            hook(time);
+        }
+    });
+    // SAFETY: the drawable keeps the block until it runs.
+    unsafe { drawable.addPresentedHandler(block2::RcBlock::as_ptr(&block)) };
+}
+
 // SAFETY: a CAMetalLayer may be asked for drawables and resized from any one thread; only the
 // thread that owns this does so.
 unsafe impl Send for WindowLayer {}

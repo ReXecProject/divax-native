@@ -1793,6 +1793,7 @@ impl Renderer {
             e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
         e.endEncoding();
+        crate::layer::watch_presented(&drawable);
         commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
         Ok(())
     }

@@ -123,7 +123,8 @@ fn run(layout: GamepadLayout, deadzone: f32, mapping: &Mapping) {
             None => {}
         }
         had = !pads.is_empty();
-        std::thread::sleep(std::time::Duration::from_millis(if had { 1 } else { 100 }));
+        // 500 Hz: under half a frame even at 120 FPS, at half the wake-ups of 1 kHz.
+        std::thread::sleep(std::time::Duration::from_millis(if had { 2 } else { 100 }));
     }
 }
 

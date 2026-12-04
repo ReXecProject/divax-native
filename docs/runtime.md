@@ -29,7 +29,7 @@ Either way, the native code is linked in directly. Nothing is looked up at run t
 | Input and display | `device` | Buttons, sticks and touch from keyboard and gamepads, and the display's v-blank and refresh rate. Keys and controller buttons follow the player's bindings (`divax_core::bindings`; controllers are read by `divax-input`). |
 | Movies | `device` | The engine's `sceAvcdec` calls go to the platform's VideoToolbox decoder, which returns pictures in display order. |
 | Save data | `savedata` | The save and load dialogs and `SceAppUtil` work on `DivaX/Saves`. |
-| Memory | `memory`, `heap` | `sceKernelAllocMemBlock` and friends from a host-side table over the guest's memory-block range, and a guest-address allocator for `malloc` whose bookkeeping lives on the host. |
+| Memory | `memory`, `heap` | `sceKernelAllocMemBlock` and friends from a host-side table over the guest's memory-block range, and a guest-address allocator for `malloc` whose bookkeeping lives on the host. The guest's 4 GiB space is one anonymous `mmap`, so only the pages the game touches count as memory. A new block is cleared only where an earlier, freed block was, and a freed block's pages go back to the system (`madvise`). |
 | Time and dates | `rtc` | RTC calls from the host clock. |
 | Everything else | `syslib`, `system`, `jpeg` | Start-up parameters, trophies, NP, power, camera and motion start-up, screenshots, JPEG decoding. Dead stubs go to `unreachable`, and absent libraries go to `unsupported`. |
 
