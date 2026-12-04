@@ -26,7 +26,7 @@ Either way, the native code is linked in directly. Nothing is looked up at run t
 | Kernel | `kernel` | TLS (`__tls_get_addr`), clock and timers, sleep, thread id, the refresh-rate query, thread create, start, join and delete, and sysmodule load and unload. |
 | User-level threads | `ult` | libult's user-level thread pools, queues and their waits. |
 | Files | `files`, `system` | libfios2's file I/O and the engine's direct `sceIo*` calls go to the platform's file functions. |
-| Input and display | `device` | Buttons, sticks and touch from keyboard and gamepads, and the display's v-blank and refresh rate. |
+| Input and display | `device` | Buttons, sticks and touch from keyboard and gamepads, and the display's v-blank and refresh rate. Keys and controller buttons follow the player's bindings (`divax_core::bindings`; controllers are read by `divax-input`). |
 | Movies | `device` | The engine's `sceAvcdec` calls go to the platform's VideoToolbox decoder, which returns pictures in display order. |
 | Save data | `savedata` | The save and load dialogs and `SceAppUtil` work on `DivaX/Saves`. |
 | Memory | `memory`, `heap` | `sceKernelAllocMemBlock` and friends from a host-side table over the guest's memory-block range, and a guest-address allocator for `malloc` whose bookkeeping lives on the host. |

@@ -5,6 +5,7 @@
 //! display (`resolution`), the install stages and save backups (`game`), and what compiling the
 //! game needs on this Mac (`toolchain`).
 
+pub mod bindings;
 pub mod config;
 pub mod display;
 pub mod game;

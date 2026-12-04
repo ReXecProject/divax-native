@@ -1888,6 +1888,7 @@ fn run_guest(args: &[String]) -> ExitCode {
                 fullscreen: options.fullscreen || saved.graphics.fullscreen,
                 mouse_touch: saved.input.touch_enabled,
             },
+            &saved.input,
             move || boot_guest(path, config),
         );
     }

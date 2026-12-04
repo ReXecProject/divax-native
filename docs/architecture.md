@@ -45,6 +45,7 @@
 | `divax-gfx` | GXP shader parser and USSE → Metal Shading Language translator |
 | `divax-metal` | The Metal renderer and the shader cache |
 | `divax-audio` | Core Audio output |
+| `divax-input` | Gamepads (GameController framework), shared by the game and the launcher |
 | `divax-cli` | `divaxctl`: install, setup, run, and developer commands; also the game program's `main` |
 | `divax-ui` | The Slint launcher (`DivaX Native.app`) |
 

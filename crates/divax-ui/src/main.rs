@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use divax_core::bindings::{self, ACTIONS, PadFamily};
 use divax_core::game::{self, Installed, Layout};
 use divax_core::toolchain::{self, SETUP_STEPS};
 use divax_core::{DisplayInfo, GamepadLayout, Paths, ResolutionMode, Settings, resolution};
@@ -33,6 +34,10 @@ struct Launcher {
     layout: Layout,
     settings: Mutex<Settings>,
     shared: Mutex<Shared>,
+    /// The binding waiting for a press: action id, and 1 keyboard or 2 gamepad (0: none).
+    capture: Mutex<(String, i32)>,
+    /// The first connected controller: its name and family.
+    pad: Mutex<Option<(String, PadFamily)>>,
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -65,6 +70,8 @@ fn main() -> Result<(), slint::PlatformError> {
         paths,
         settings: Mutex::new(settings),
         shared: Mutex::new(Shared::default()),
+        capture: Mutex::new((String::new(), 0)),
+        pad: Mutex::new(None),
     });
     let ui = MainWindow::new()?;
 
@@ -90,6 +97,35 @@ fn main() -> Result<(), slint::PlatformError> {
         move || start_setup(&weak.unwrap(), &launcher)
     });
 
+    // ── Controls ─────────────────────────────────────────────────────────────────────────────────
+    refresh_bindings(&ui, &launcher);
+    ui.on_start_capture({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move |id, device| set_capture(&weak.unwrap(), &launcher, id.as_str(), device)
+    });
+    ui.on_cancel_capture({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || set_capture(&weak.unwrap(), &launcher, "", 0)
+    });
+    ui.on_reset_bindings({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            update_setting(&launcher, |s| {
+                s.input.keyboard.clear();
+                s.input.gamepad.clear();
+            });
+            let ui = weak.unwrap();
+            set_capture(&ui, &launcher, "", 0);
+            refresh_bindings(&ui, &launcher);
+            toast(&ui, "Controls are back to the defaults.".into());
+        }
+    });
+    capture_keys(&ui, &launcher);
+    watch_controllers(ui.as_weak(), launcher.clone());
+
     ui.on_nav({
         let weak = ui.as_weak();
         let launcher = launcher.clone();
@@ -110,6 +146,9 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut settings = launcher.settings.lock().unwrap();
             store_settings_from(&ui, &mut settings);
             refresh_display(&ui, &settings);
+            drop(settings);
+            refresh_bindings(&ui, &launcher);
+            let settings = launcher.settings.lock().unwrap();
             if let Err(e) = settings.save(&launcher.paths.config) {
                 toast(&ui, format!("Could not save the settings: {e}"));
             }
@@ -277,6 +316,171 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────────────────────────────
+
+// ── Controls ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The family whose button names to show: the connected controller's, else the layout setting's.
+fn pad_family(launcher: &Launcher) -> PadFamily {
+    if let Some((_, family)) = &*launcher.pad.lock().unwrap() {
+        return *family;
+    }
+    match launcher.settings.lock().unwrap().input.gamepad_layout {
+        GamepadLayout::Xbox => PadFamily::Xbox,
+        GamepadLayout::Switch => PadFamily::Switch,
+        GamepadLayout::Auto | GamepadLayout::PlayStation => PadFamily::PlayStation,
+    }
+}
+
+/// The Controls page's rows, from the settings.
+fn refresh_bindings(ui: &MainWindow, launcher: &Launcher) {
+    let family = pad_family(launcher);
+    let input = launcher.settings.lock().unwrap().input.clone();
+    let rows: Vec<BindingRow> = ACTIONS
+        .iter()
+        .map(|a| BindingRow {
+            id: a.id.into(),
+            label: a.label.into(),
+            key: bindings::key_label(bindings::keyboard_binding(&input.keyboard, a)).into(),
+            pad: if a.gamepad_default.is_none() {
+                "Left stick".into()
+            } else {
+                bindings::gamepad_label(bindings::gamepad_binding(&input.gamepad, a), family).into()
+            },
+            pad_fixed: a.gamepad_default.is_none(),
+        })
+        .collect();
+    ui.set_bindings(ModelRc::new(VecModel::from(rows)));
+    match &*launcher.pad.lock().unwrap() {
+        Some((name, family)) => {
+            ui.set_pad_name(name.as_str().into());
+            ui.set_pad_family(family.name().into());
+        }
+        None => {
+            ui.set_pad_name(SharedString::new());
+            ui.set_pad_family(SharedString::new());
+        }
+    }
+}
+
+/// Wait for a press for `id` (`device` 1 keyboard, 2 gamepad), or stop waiting (`device` 0).
+fn set_capture(ui: &MainWindow, launcher: &Launcher, id: &str, device: i32) {
+    *launcher.capture.lock().unwrap() = (id.to_string(), device);
+    ui.set_capture_id(id.into());
+    ui.set_capture_device(device);
+}
+
+/// Bind `input` to the action waiting for a press, save, and stop waiting.
+fn bind(ui: &MainWindow, launcher: &Launcher, gamepad: bool, input: &str) {
+    let (id, device) = launcher.capture.lock().unwrap().clone();
+    if device != if gamepad { 2 } else { 1 } {
+        return;
+    }
+    {
+        let mut settings = launcher.settings.lock().unwrap();
+        let map = if gamepad {
+            &mut settings.input.gamepad
+        } else {
+            &mut settings.input.keyboard
+        };
+        bindings::rebind(map, gamepad, &id, input);
+        if let Err(e) = settings.save(&launcher.paths.config) {
+            toast(ui, format!("Could not save the settings: {e}"));
+        }
+    }
+    set_capture(ui, launcher, "", 0);
+    refresh_bindings(ui, launcher);
+}
+
+/// Keys pressed while a keyboard binding waits are taken by their physical key (winit's
+/// `KeyCode`), the same name the game matches, so any keyboard layout binds the right key.
+fn capture_keys(ui: &MainWindow, launcher: &Arc<Launcher>) {
+    use slint::winit_030::winit::event::WindowEvent;
+    use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    let weak = ui.as_weak();
+    let launcher = launcher.clone();
+    ui.window().on_winit_window_event(move |_, event| {
+        let WindowEvent::KeyboardInput { event, .. } = event else {
+            return EventResult::Propagate;
+        };
+        let device = launcher.capture.lock().unwrap().1;
+        if device == 0 {
+            return EventResult::Propagate;
+        }
+        if !event.state.is_pressed() || event.repeat {
+            return EventResult::PreventDefault;
+        }
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return EventResult::PreventDefault;
+        };
+        let name = format!("{code:?}");
+        let weak = weak.clone();
+        let launcher = launcher.clone();
+        // Change the window after this event is handled, not inside it.
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if code == KeyCode::Escape {
+                set_capture(&ui, &launcher, "", 0);
+            } else if device == 1 {
+                if bindings::key_reserved(&name) {
+                    toast(
+                        &ui,
+                        format!("{} is kept for the game.", bindings::key_label(&name)),
+                    );
+                } else {
+                    bind(&ui, &launcher, false, &name);
+                }
+            }
+        });
+        EventResult::PreventDefault
+    });
+}
+
+/// Follow connected controllers: show the first one on the Controls page, and take a newly
+/// pressed button while a gamepad binding waits.
+fn watch_controllers(weak: Weak<MainWindow>, launcher: Arc<Launcher>) {
+    let _ = std::thread::Builder::new()
+        .name("controllers".into())
+        .spawn(move || {
+            divax_input::monitor_background();
+            let mut shown: Option<(String, PadFamily)> = None;
+            let mut before: Vec<&'static str> = Vec::new();
+            loop {
+                let layout = launcher.settings.lock().unwrap().input.gamepad_layout;
+                let pads = divax_input::controllers(layout);
+                let now = pads.first().map(|p| (p.name.clone(), p.kind.family()));
+                if now != shown {
+                    shown = now.clone();
+                    *launcher.pad.lock().unwrap() = now;
+                    let launcher = launcher.clone();
+                    let weak = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            refresh_bindings(&ui, &launcher);
+                        }
+                    });
+                }
+                let held: Vec<&'static str> = pads
+                    .iter()
+                    .flat_map(|p| divax_input::pressed_inputs(&p.raw, p.kind))
+                    .collect();
+                if launcher.capture.lock().unwrap().1 == 2
+                    && let Some(&input) = held.iter().find(|i| !before.contains(i))
+                {
+                    let launcher = launcher.clone();
+                    let weak = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            bind(&ui, &launcher, true, input);
+                        }
+                    });
+                }
+                before = held;
+                let wait = if pads.is_empty() { 250 } else { 16 };
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+        });
+}
 
 fn update_setting(launcher: &Launcher, change: impl FnOnce(&mut Settings)) {
     let mut settings = launcher.settings.lock().unwrap();

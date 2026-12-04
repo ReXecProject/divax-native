@@ -9,7 +9,7 @@
 use divax_boot::capture::LiveFrame;
 use divax_boot::devices;
 use softbuffer::{Context, Surface};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -71,23 +71,18 @@ enum Target {
     Size(u32, u32),
 }
 
-/// The controller button a key is.
-fn button(key: KeyCode) -> &'static str {
-    match key {
-        KeyCode::ArrowUp => "up",
-        KeyCode::ArrowDown => "down",
-        KeyCode::ArrowLeft => "left",
-        KeyCode::ArrowRight => "right",
-        KeyCode::KeyZ => "cross",
-        KeyCode::KeyX => "circle",
-        KeyCode::KeyA => "square",
-        KeyCode::KeyS => "triangle",
-        KeyCode::KeyQ => "l",
-        KeyCode::KeyW => "r",
-        KeyCode::Enter => "start",
-        KeyCode::Backspace => "select",
-        _ => "",
-    }
+/// The player's keyboard bindings: key (winit's `KeyCode` name) → action id.
+fn key_map(changed: &BTreeMap<String, String>) -> HashMap<String, &'static str> {
+    divax_core::bindings::ACTIONS
+        .iter()
+        .map(|a| {
+            (
+                divax_core::bindings::keyboard_binding(changed, a).to_string(),
+                a.id,
+            )
+        })
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
 }
 
 /// Where a `width`×`height` picture goes in a window, keeping its shape: x, y, width, height.
@@ -179,6 +174,7 @@ struct App {
     mouse_left: bool,
     mouse_right: bool,
     key_stick_dirs: u8,
+    keys: HashMap<String, &'static str>,
     fullscreen: bool,
     mouse_touch: bool,
     modifiers: winit::keyboard::ModifiersState,
@@ -269,7 +265,7 @@ impl ApplicationHandler<Event> for App {
             })
             .unwrap_or((960.0, 544.0));
         let mut attributes = Window::default_attributes()
-            .with_title("DivaX — waiting for the first frame")
+            .with_title("DivaX")
             .with_inner_size(winit::dpi::LogicalSize::new(width, height))
             .with_min_inner_size(winit::dpi::LogicalSize::new(480, 272));
         if self.fullscreen {
@@ -310,15 +306,9 @@ impl ApplicationHandler<Event> for App {
                         .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
                     {
                         self.last_title = Some(now);
-                        let (rw, rh) = divax_core::resolution::render_size(shown.scale);
                         window.set_title(&format!(
-                            "DivaX — frame {} · {:.1} fps · {}x ({}×{}) · render {:.1} ms",
-                            shown.frame,
-                            fps,
-                            shown.scale,
-                            rw,
-                            rh,
-                            shown.seconds * 1000.0
+                            "DivaX · {fps:.0} FPS · {:.1} ms",
+                            self.pace * 1000.0
                         ));
                     }
                     if self.log_fps
@@ -410,16 +400,15 @@ impl ApplicationHandler<Event> for App {
                         }
                         return;
                     }
-                    match key {
-                        KeyCode::Space => devices::set_star_input(false, down),
-                        KeyCode::ShiftLeft | KeyCode::ShiftRight => {
-                            devices::set_star_input(true, down);
-                        }
-                        KeyCode::KeyI => self.update_key_stick(1, down),
-                        KeyCode::KeyK => self.update_key_stick(2, down),
-                        KeyCode::KeyJ => self.update_key_stick(4, down),
-                        KeyCode::KeyL => self.update_key_stick(8, down),
-                        _ => devices::press_button(button(key), down),
+                    match self.keys.get(&format!("{key:?}")).copied() {
+                        Some("star") => devices::set_star_input(false, down),
+                        Some("star-double") => devices::set_star_input(true, down),
+                        Some("stick-up") => self.update_key_stick(1, down),
+                        Some("stick-down") => self.update_key_stick(2, down),
+                        Some("stick-left") => self.update_key_stick(4, down),
+                        Some("stick-right") => self.update_key_stick(8, down),
+                        Some(button) => devices::press_button(button, down),
+                        None => {}
                     }
                 }
             }
@@ -717,7 +706,11 @@ fn render_gpu(
 
 /// Run `guest` on its own thread behind a window. Ends the process: guest threads cannot be
 /// stopped from outside.
-pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) -> ! {
+pub fn run(
+    options: WindowOptions,
+    input: &divax_core::InputSettings,
+    guest: impl FnOnce() -> u8 + Send + 'static,
+) -> ! {
     let fail = |what: &dyn std::fmt::Display| -> ! {
         eprintln!("cannot open the window: {what}");
         std::process::exit(1)
@@ -729,7 +722,11 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
     #[cfg(target_os = "macos")]
     divax_metal::stay_awake();
     divax_native::sound::set_audible(true);
-    crate::gamepad::spawn(options.gamepad_layout, options.deadzone);
+    crate::gamepad::spawn(
+        options.gamepad_layout,
+        options.deadzone,
+        crate::gamepad::Mapping::new(&input.gamepad),
+    );
     let frames = divax_boot::capture::enable_live();
     let shown = events.create_proxy();
     let ended = events.create_proxy();
@@ -778,6 +775,7 @@ pub fn run(options: WindowOptions, guest: impl FnOnce() -> u8 + Send + 'static) 
         mouse_left: false,
         mouse_right: false,
         key_stick_dirs: 0,
+        keys: key_map(&input.keyboard),
         fullscreen,
         mouse_touch,
         modifiers: Default::default(),
@@ -815,15 +813,18 @@ mod tests {
     }
 
     #[test]
-    fn every_mapped_key_is_a_button() {
-        for key in [
-            KeyCode::ArrowUp,
-            KeyCode::KeyZ,
-            KeyCode::Enter,
-            KeyCode::KeyW,
-        ] {
-            assert_ne!(devices::button(button(key)), 0);
+    fn keys_follow_the_bindings() {
+        let keys = key_map(&BTreeMap::new());
+        assert_eq!(keys[&format!("{:?}", KeyCode::KeyZ)], "cross");
+        assert_eq!(keys[&format!("{:?}", KeyCode::Enter)], "start");
+        assert_eq!(keys[&format!("{:?}", KeyCode::Space)], "star");
+        assert!(!keys.contains_key(&format!("{:?}", KeyCode::F1)));
+        for action in keys.values() {
+            let special = action.starts_with("st") && *action != "start";
+            assert!(special || devices::button(action) != 0, "{action}");
         }
-        assert_eq!(devices::button(button(KeyCode::F1)), 0);
+        let mut changed = BTreeMap::new();
+        divax_core::bindings::rebind(&mut changed, false, "cross", "KeyM");
+        assert_eq!(key_map(&changed)["KeyM"], "cross");
     }
 }

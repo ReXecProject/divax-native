@@ -12,6 +12,16 @@ export struct StageRow {
     detail: string,
 }
 
+// One Vita control and what plays it.
+export struct BindingRow {
+    id: string,
+    label: string,
+    key: string,
+    pad: string,
+    // The gamepad has a fixed way to do this (the left stick).
+    pad-fixed: bool,
+}
+
 global Theme {
     out property <color> bg: #0e0f13;
     out property <color> sidebar: #121318;
@@ -189,6 +199,39 @@ component Key inherits HorizontalLayout {
             vertical-alignment: center;
             horizontal-alignment: center;
         }
+    }
+}
+
+// A binding: shows what is bound, or asks for the next press while it waits.
+component BindChip inherits Rectangle {
+    in property <string> text;
+    in property <string> waiting-text;
+    in property <bool> waiting;
+    in property <bool> fixed;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: waiting ? waiting-text : text;
+    accessible-action-default => { if (!fixed) { root.clicked(); } }
+    width: 168px;
+    height: 30px;
+    border-radius: 7px;
+    background: waiting ? Theme.accent.with-alpha(0.14)
+        : touch.has-hover && !fixed ? Theme.hover : Theme.raised;
+    border-width: 1px;
+    border-color: waiting ? Theme.accent : Theme.line;
+    Text {
+        text: root.waiting ? root.waiting-text : root.text;
+        color: root.waiting ? Theme.accent : root.fixed ? Theme.faint : Theme.text;
+        font-size: 12px;
+        font-weight: root.waiting ? 650 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: !root.fixed;
+        mouse-cursor: root.fixed ? default : pointer;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -419,6 +462,15 @@ export component MainWindow inherits Window {
     in-out property <int> layout-choice: 0;
     in-out property <float> deadzone: 0.15;
     in-out property <bool> mouse-touch: true;
+    in property <[BindingRow]> bindings;
+    in property <string> pad-name;
+    in property <string> pad-family;
+    // The binding waiting for a press: its id, and 1 keyboard or 2 gamepad.
+    in-out property <string> capture-id;
+    in-out property <int> capture-device;
+    callback start-capture(string, int);
+    callback cancel-capture();
+    callback reset-bindings();
 
     // About
     in property <string> about-text;
@@ -952,8 +1004,37 @@ export component MainWindow inherits Window {
                         title: "Controls";
                     }
                     if root.page == 3: Section {
-                        title: "Gamepad";
-                        subtitle: "Buttons map by position: the bottom face button is always Cross (A on Xbox, B on Switch).";
+                        title: "Controller";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            StatusDot {
+                                y: (parent.height - self.height) / 2;
+                                state: root.pad-name != "" ? 1 : 0;
+                            }
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: root.pad-name != "" ? "Connected · " + root.pad-name : "No controller connected";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.pad-name != ""
+                                        ? "Read as a " + root.pad-family + " controller. Buttons below use its names."
+                                        : "Connect a controller over USB or Bluetooth; it is picked up at once.";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        Divider { }
+                        Text {
+                            text: "Face buttons";
+                            color: Theme.muted;
+                            font-size: 12px;
+                        }
                         Segmented {
                             options: ["Auto", "PlayStation", "Xbox", "Switch"];
                             selected <=> root.layout-choice;
@@ -988,6 +1069,70 @@ export component MainWindow inherits Window {
                         }
                     }
                     if root.page == 3: Section {
+                        title: "Buttons";
+                        subtitle: "Click a binding, then press the key or the controller button to use. Esc cancels. A key already in use swaps places.";
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: "Vita";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: "Keyboard";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                width: 168px;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Controller";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                width: 168px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        for row in root.bindings: HorizontalLayout {
+                            spacing: 12px;
+                            height: 30px;
+                            Text {
+                                text: row.label;
+                                color: Theme.text;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            BindChip {
+                                text: row.key;
+                                waiting-text: "Press a key…";
+                                waiting: root.capture-device == 1 && root.capture-id == row.id;
+                                clicked => { root.start-capture(row.id, 1); }
+                            }
+                            BindChip {
+                                text: row.pad;
+                                waiting-text: "Press a button…";
+                                fixed: row.pad-fixed;
+                                waiting: root.capture-device == 2 && root.capture-id == row.id;
+                                clicked => { root.start-capture(row.id, 2); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            if root.capture-device != 0: Action {
+                                text: "Cancel";
+                                quiet: true;
+                                clicked => { root.cancel-capture(); }
+                            }
+                            Action {
+                                text: "Reset to defaults";
+                                clicked => { root.reset-bindings(); }
+                            }
+                        }
+                    }
+                    if root.page == 3: Section {
                         title: "Keyboard and mouse";
                         SwitchRow {
                             label: "Mouse as touch screen";
@@ -996,13 +1141,8 @@ export component MainWindow inherits Window {
                             toggled => { root.settings-changed(); }
                         }
                         Divider { }
-                        Key { label: "D-pad"; keys: "Arrow keys"; }
-                        Key { label: "Cross · Circle · Square · Triangle"; keys: "Z  X  A  S"; }
-                        Key { label: "L · R"; keys: "Q  W"; }
-                        Key { label: "Start · Select"; keys: "Return  Delete"; }
-                        Key { label: "Left stick"; keys: "I  J  K  L"; }
-                        Key { label: "Star (scratch)"; keys: "Space / Shift"; }
                         Key { label: "Full screen"; keys: "F11  ·  ⌃⌘F"; }
+                        Key { label: "Star notes on a controller"; keys: "L3 / R3 or a flick of either stick"; }
                     }
 
                     // About

@@ -89,6 +89,10 @@ Your settings (resolution, frame rate, controller layout) are under **Graphics**
 PlayStation, Xbox and Switch controllers work too. Buttons are matched by position, and the
 sticks, L3 / R3 or the touchpad play the Star notes.
 
+Every button can be changed under **Controls**: click a binding and press the key or the
+controller button you want. The launcher shows when a controller is connected and names its
+buttons the way that controller does.
+
 ## Your files
 
 Everything is in one folder: `~/Library/Application Support/DivaX/`

@@ -136,6 +136,10 @@ pub struct InputSettings {
     pub rumble: bool,
     /// Gamepad button remapping profile.
     pub gamepad_layout: GamepadLayout,
+    /// Keys the player rebound: action id → key (see [`crate::bindings`]).
+    pub keyboard: std::collections::BTreeMap<String, String>,
+    /// Gamepad inputs the player rebound: action id → input.
+    pub gamepad: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for InputSettings {
@@ -146,6 +150,8 @@ impl Default for InputSettings {
             touch_enabled: true,
             rumble: true,
             gamepad_layout: GamepadLayout::Auto,
+            keyboard: Default::default(),
+            gamepad: Default::default(),
         }
     }
 }

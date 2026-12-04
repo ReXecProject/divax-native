@@ -1153,6 +1153,7 @@ dependencies = [
  "divax-container",
  "divax-core",
  "divax-gfx",
+ "divax-input",
  "divax-loader",
  "divax-metal",
  "divax-native",
@@ -1204,6 +1205,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "divax-input"
+version = "0.1.0"
+dependencies = [
+ "divax-core",
+ "objc2 0.6.5",
+]
+
+[[package]]
 name = "divax-loader"
 version = "0.1.0"
 dependencies = [
@@ -1250,6 +1259,7 @@ version = "0.1.0"
 dependencies = [
  "divax-container",
  "divax-core",
+ "divax-input",
  "slint",
  "slint-build",
 ]
