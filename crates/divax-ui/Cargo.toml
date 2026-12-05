@@ -18,3 +18,7 @@ slint = { workspace = true, features = ["unstable-winit-030"] }
 
 [build-dependencies]
 slint-build.workspace = true
+
+# Fontconfig opened at run time (every Linux desktop has it): no development package to build.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.8", default-features = false, features = ["fontconfig-dlopen"] }

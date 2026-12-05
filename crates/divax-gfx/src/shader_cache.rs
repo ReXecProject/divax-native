@@ -7,8 +7,8 @@
 //! (the game's GXP bytes, captured as the game registers them) are in `programs/<hash>.gxp`. A
 //! seed list of variants can be added; the ones whose programs are not there yet are skipped.
 
-use divax_gfx::raster::Store;
-use divax_gfx::stream::{Blend, VertexProgram};
+use crate::raster::Store;
+use crate::stream::{Blend, VertexProgram};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
@@ -72,24 +72,33 @@ impl ShaderCache {
         ProgramFiles(self.dir.join("programs"))
     }
 
-    /// Keep a variant the renderer has just compiled, with its programs.
+    /// Keep a variant the renderer has just compiled, with its programs. The files are written
+    /// by the background writer ([`write_later`]): on an SD card or a hard disk a write can take
+    /// longer than a frame.
     pub fn record(&mut self, variant: &Variant, store: &dyn Store) {
         let Some(line) = variant.line() else { return };
         if !self.known.insert(line.clone()) {
             return;
         }
-        let programs = self.dir.join("programs");
-        for hash in [variant.vertex.hash, variant.fragment] {
-            save_program(&programs, hash, || store.program(hash));
-        }
-        let _ = std::fs::create_dir_all(&self.dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join(VARIANTS))
-        {
-            let _ = writeln!(f, "{line}");
-        }
+        let programs: Vec<(u64, Option<Arc<Vec<u8>>>)> = [variant.vertex.hash, variant.fragment]
+            .into_iter()
+            .map(|hash| (hash, store.program(hash)))
+            .collect();
+        let dir = self.dir.clone();
+        write_later(move || {
+            let program_dir = dir.join("programs");
+            for (hash, bytes) in programs {
+                save_program(&program_dir, hash, || bytes);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(VARIANTS))
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        });
     }
 }
 
@@ -103,6 +112,47 @@ pub fn save_program(dir: &Path, hash: u64, bytes: impl FnOnce() -> Option<Arc<Ve
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(file, bytes.as_slice());
     }
+}
+
+// ---- the background writer ----------------------------------------------------------------
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn writer() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Job>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> =
+        std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new()
+            .name("divax-writer".into())
+            .spawn(move || {
+                for job in receive {
+                    job();
+                }
+            });
+        std::sync::Mutex::new(send)
+    })
+}
+
+/// Run `job` (file writes) on the background writer thread, in the order given, so the thread
+/// drawing frames never waits for the disk.
+pub fn write_later(job: impl FnOnce() + Send + 'static) {
+    let sent = writer()
+        .lock()
+        .map(|w| w.send(Box::new(job)).map_err(|e| e.0));
+    // No writer thread: write here.
+    if let Ok(Err(job)) = sent {
+        job();
+    }
+}
+
+/// Wait until everything given to [`write_later`] so far is written (before the program ends).
+pub fn flush_writes() {
+    let (done, wait) = std::sync::mpsc::channel();
+    write_later(move || {
+        let _ = done.send(());
+    });
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
 }
 
 /// Programs read from a directory of `<hash>.gxp` files.
@@ -122,7 +172,7 @@ impl Store for ProgramFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use divax_gfx::stream::{Attribute, StreamLayout};
+    use crate::stream::{Attribute, StreamLayout};
 
     struct One(u64, Arc<Vec<u8>>);
     impl Store for One {
@@ -165,6 +215,8 @@ mod tests {
         cache.record(&variant(0x8100_0000, true), &store);
         // The same variant from another run (another guest address) is not added again.
         cache.record(&variant(0x8200_0000, true), &store);
+        // Recording writes on a background thread.
+        flush_writes();
         let seed = variant(0, false).line().unwrap();
         let again = ShaderCache::open(&dir);
         let all = again.variants(&seed);

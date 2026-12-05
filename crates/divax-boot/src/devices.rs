@@ -408,58 +408,62 @@ pub fn set_vsync(on: bool) {
 /// in step with the display instead of drifting against it (which shows a repeated or skipped
 /// frame every time the two clocks slip a refresh apart).
 pub fn note_presented(media_seconds: f64) {
+    // `media_seconds` is on the clock the platform reports presentation on
+    // (`platform::present_clock_ns`).
     let boot_now = boot_time().elapsed().as_nanos() as u64;
-    let media_now = mach_now_ns();
+    let media_now = crate::platform::present_clock_ns();
     let shown = (media_seconds * 1e9) as u64;
     let at = boot_now.saturating_sub(media_now.saturating_sub(shown));
     let previous = DISPLAY_VBLANK.swap(at, Ordering::Relaxed);
-    // The refresh period: the shortest gap between shown frames, tracked slowly. Gaps are whole
-    // refreshes (frames show only at vertical blanks), so the shortest is one refresh, or the
-    // frame period when the game runs below the display's rate (which paces the same).
-    static GAPS: std::sync::Mutex<[u64; 32]> = std::sync::Mutex::new([0; 32]);
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // The refresh period. Gaps between shown frames are whole refreshes (frames show only at
+    // vertical blanks); a single gap is jittery (when the report arrives, not when the blank
+    // was), so: a coarse period from the low quartile of recent gaps, then the precise one as
+    // the time across the last [`SPAN`] shown frames over the whole refreshes in it. A period
+    // off by 0.5 % starts one frame too many every 3 s, which the display then drops.
+    const SPAN: usize = 128;
+    struct History {
+        shown: std::collections::VecDeque<u64>,
+    }
+    static HISTORY: std::sync::Mutex<History> = std::sync::Mutex::new(History {
+        shown: std::collections::VecDeque::new(),
+    });
     let gap = at.saturating_sub(previous);
-    if previous == 0 || !(2_000_000..=50_000_000).contains(&gap) {
+    if previous == 0 || gap > 100_000_000 {
+        // The first frame, or after a pause: start over.
+        if let Ok(mut h) = HISTORY.lock() {
+            h.shown.clear();
+            h.shown.push_back(at);
+        }
         return;
     }
-    let mut gaps = GAPS.lock().unwrap_or_else(|e| e.into_inner());
-    gaps[(NEXT.fetch_add(1, Ordering::Relaxed) % 32) as usize] = gap;
-    let mut known: Vec<u64> = gaps.iter().copied().filter(|&g| g != 0).collect();
-    if known.len() < 8 {
+    let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    h.shown.push_back(at);
+    if h.shown.len() > SPAN {
+        h.shown.pop_front();
+    }
+    let gaps: Vec<u64> = h
+        .shown
+        .iter()
+        .zip(h.shown.iter().skip(1))
+        .map(|(a, b)| b.saturating_sub(*a))
+        .collect();
+    let mut usable: Vec<u64> = gaps
+        .iter()
+        .copied()
+        .filter(|g| (2_000_000..=50_000_000).contains(g))
+        .collect();
+    if usable.len() < 8 {
         return;
     }
-    known.sort_unstable();
-    // The low quartile: robust to a late frame or two, and to a frame dropped now and then.
-    DISPLAY_PERIOD.store(known[known.len() / 4], Ordering::Relaxed);
-}
-
-/// The mach clock (`mach_absolute_time`) in ns: what `CACurrentMediaTime` counts.
-fn mach_now_ns() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        #[repr(C)]
-        struct Timebase {
-            numer: u32,
-            denom: u32,
-        }
-        unsafe extern "C" {
-            fn mach_absolute_time() -> u64;
-            fn mach_timebase_info(info: *mut Timebase) -> i32;
-        }
-        static TIMEBASE: OnceLock<(u128, u128)> = OnceLock::new();
-        let &(numer, denom) = TIMEBASE.get_or_init(|| {
-            let mut tb = Timebase { numer: 1, denom: 1 };
-            // SAFETY: writes the struct it is given.
-            unsafe { mach_timebase_info(&mut tb) };
-            (u128::from(tb.numer.max(1)), u128::from(tb.denom.max(1)))
-        });
-        // SAFETY: a plain clock read.
-        (u128::from(unsafe { mach_absolute_time() }) * numer / denom) as u64
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        boot_time().elapsed().as_nanos() as u64
-    }
+    usable.sort_unstable();
+    let coarse = usable[usable.len() / 4];
+    // Whole refreshes in the span (a frame replaced in the queue shows up as a gap near 0).
+    let refreshes: u64 = gaps.iter().map(|&g| (g + coarse / 2) / coarse).sum();
+    let span = h.shown.back().copied().unwrap_or(0) - h.shown.front().copied().unwrap_or(0);
+    let period = if refreshes >= 16 { span / refreshes } else { coarse };
+    // Only a period near the coarse one (a long pause inside the span would skew it).
+    let period = if period.abs_diff(coarse) * 50 < coarse { period } else { coarse };
+    DISPLAY_PERIOD.store(period, Ordering::Relaxed);
 }
 
 /// With VSync on and the display's clock known: the period of one wait (half a frame at `fps`)
@@ -514,15 +518,7 @@ fn frame_thread_priority() {
     if SET.with(|s| s.replace(true)) {
         return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
-        }
-        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-        // SAFETY: plain libSystem call on the current thread.
-        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
-    }
+    crate::platform::frame_thread_priority();
 }
 
 /// Sleep from `now` to `target` (ns since boot) on time. The wait runs under the real-time
@@ -530,47 +526,8 @@ fn frame_thread_priority() {
 /// the standard policy for the frame's work; the last 0.2 ms are spun.
 fn sleep_until(now: u64, target: u64) {
     const SPIN: u64 = 200_000;
-    #[cfg(target_os = "macos")]
     if target > now + SPIN {
-        #[repr(C)]
-        struct Timebase {
-            numer: u32,
-            denom: u32,
-        }
-        unsafe extern "C" {
-            fn mach_absolute_time() -> u64;
-            fn mach_timebase_info(info: *mut Timebase) -> i32;
-            fn mach_wait_until(deadline: u64) -> i32;
-            fn pthread_self() -> usize;
-            fn pthread_mach_thread_np(thread: usize) -> u32;
-            fn thread_policy_set(thread: u32, flavor: u32, info: *const u32, count: u32) -> i32;
-        }
-        const THREAD_STANDARD_POLICY: u32 = 1;
-        const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
-        static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
-        let &(numer, denom) = TIMEBASE.get_or_init(|| {
-            let mut tb = Timebase { numer: 1, denom: 1 };
-            // SAFETY: writes the struct it is given.
-            unsafe { mach_timebase_info(&mut tb) };
-            (u64::from(tb.numer.max(1)), u64::from(tb.denom.max(1)))
-        });
-        let ticks = |ns: u64| ns * denom / numer;
-        // SAFETY: libSystem calls on the current thread with valid arguments.
-        unsafe {
-            let thread = pthread_mach_thread_np(pthread_self());
-            // period, computation, constraint, preemptible
-            let rt = [0, ticks(1_000_000) as u32, ticks(2_000_000) as u32, 1];
-            let realtime =
-                thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY, rt.as_ptr(), 4) == 0;
-            mach_wait_until(mach_absolute_time() + ticks(target - now - SPIN));
-            if realtime {
-                thread_policy_set(thread, THREAD_STANDARD_POLICY, std::ptr::null(), 0);
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    if target > now + SPIN {
-        std::thread::sleep(Duration::from_nanos(target - now - SPIN));
+        crate::platform::sleep_precise(Duration::from_nanos(target - now - SPIN));
     }
     while (boot_time().elapsed().as_nanos() as u64) < target {
         std::hint::spin_loop();

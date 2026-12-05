@@ -1,13 +1,16 @@
 //! `setup`: get what compiling the game needs (see [`divax_core::toolchain`]), the launcher runs
 //! it when it opens and something is missing.
 //!
-//! 0. Apple's developer tools: installed with `softwareupdate`, behind macOS's own administrator
-//!    prompt (the password goes to macOS, never to DivaX). If no package is offered, Apple's
-//!    installer window is opened instead.
-//! 1. Rust: `rustup-init` from static.rust-lang.org, checked against its published SHA-256, into
-//!    `DivaX/Toolchain` (no administrator rights). Skipped if the Mac already has Rust ≥ 1.88.
+//! 0. The linker. macOS: Apple's developer tools, installed with `softwareupdate`, behind macOS's
+//!    own administrator prompt (the password goes to macOS, never to DivaX); if no package is
+//!    offered, Apple's installer window is opened instead. Linux: the system's `cc` if there is
+//!    one, else `DivaX/Toolchain/link` for `rust-lld` ([`toolchain::prepare_linker`]).
+//! 1. Rust: on Linux the AppImage's own toolchain, copied to `DivaX/Toolchain/rust`. Otherwise
+//!    `rustup-init` from static.rust-lang.org, checked against its published SHA-256, into
+//!    `DivaX/Toolchain` (no administrator rights), unless the computer already has Rust ≥ 1.88.
 //! 2. Runtime: the app's runtime source copied to `DivaX/Toolchain/runtime`.
-//! 3. Crates: `cargo fetch` for the runtime, so installs build offline.
+//! 3. Crates: carried in the runtime's `vendor` folder (AppImage), else `cargo fetch` for the
+//!    runtime, so installs build offline.
 //!
 //! Progress goes to stdout as `@progress <step> <0..1> <text>`, then `@done` or `@error <text>`.
 
@@ -46,6 +49,9 @@ fn run() -> Result<(), String> {
 
 /// 0. The linker and the SDK.
 fn developer_tools() -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return linker();
+    }
     if toolchain::developer_tools() {
         progress(0, 1.0, "installed");
         return Ok(());
@@ -90,21 +96,59 @@ fn developer_tools() -> Result<(), String> {
     )
 }
 
+/// 0 on Linux: the system's C compiler links, or `rust-lld` with DivaX's linker folder.
+fn linker() -> Result<(), String> {
+    if let Some(cc) = toolchain::system_cc() {
+        progress(0, 1.0, &format!("system ({})", cc.display()));
+        return Ok(());
+    }
+    progress(0, 0.3, "preparing rust-lld");
+    toolchain::prepare_linker(&Paths::resolve())?;
+    progress(0, 1.0, "rust-lld (DivaX)");
+    Ok(())
+}
+
+/// 1 on Linux: the AppImage's Rust, copied out of it (the AppImage's folder changes every run).
+fn copy_bundled_rust(paths: &Paths) -> Result<(), String> {
+    let Some(bundled) = toolchain::bundled_rust() else {
+        return Ok(());
+    };
+    if toolchain::rust_current(paths) {
+        return Ok(());
+    }
+    progress(1, 0.1, "copying Rust out of the AppImage");
+    let to = paths.components.join("rust");
+    if to.exists() {
+        std::fs::remove_dir_all(&to).map_err(|e| e.to_string())?;
+    }
+    let staged = paths.components.join("rust.partial");
+    let _ = std::fs::remove_dir_all(&staged);
+    divax_core::game::copy_tree(&bundled, &staged).map_err(|e| e.to_string())?;
+    std::fs::rename(&staged, &to).map_err(|e| e.to_string())
+}
+
 /// 1. A Rust toolchain.
 fn rust(paths: &Paths) -> Result<Toolchain, String> {
+    copy_bundled_rust(paths)?;
     if let Some(tc) = toolchain::find(paths) {
-        let place = if tc.is_own() { "DivaX" } else { "this Mac" };
+        let place = if tc.is_own() {
+            "DivaX"
+        } else if cfg!(target_os = "macos") {
+            "this Mac"
+        } else {
+            "this computer"
+        };
         progress(1, 1.0, &format!("Rust {} ({place})", tc.version));
         return Ok(tc);
     }
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "aarch64-apple-darwin",
-        "x86_64" => "x86_64-apple-darwin",
-        other => return Err(format!("No Rust download for this processor ({other}).")),
+    let arch = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64" | "x86_64") | ("linux" | "windows", "x86_64") => host_target(),
+        (_, other) => return Err(format!("No Rust download for this processor ({other}).")),
     };
-    let url = format!("https://static.rust-lang.org/rustup/dist/{arch}/rustup-init");
+    let exe = if cfg!(windows) { "rustup-init.exe" } else { "rustup-init" };
+    let url = format!("https://static.rust-lang.org/rustup/dist/{arch}/{exe}");
     let dir = &paths.components;
-    let init = dir.join("rustup-init");
+    let init = dir.join(exe);
     progress(1, 0.02, "downloading rustup");
     download(&url, &init)?;
     let published = download_text(&format!("{url}.sha256"))?;
@@ -125,6 +169,7 @@ fn rust(paths: &Paths) -> Result<Toolchain, String> {
         let _ = std::fs::remove_file(&init);
         return Err("The downloaded rustup did not match its published checksum.".into());
     }
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o755))
@@ -194,6 +239,12 @@ fn runtime(paths: &Paths) -> Result<std::path::PathBuf, String> {
             std::fs::remove_dir_all(&to).map_err(|e| e.to_string())?;
         }
         divax_core::game::copy_tree(&bundled, &to).map_err(|e| e.to_string())?;
+        // The libraries the AppImage carries, which every installed game gets a copy of.
+        if let Some(libraries) = toolchain::bundled_libraries() {
+            let to = paths.components.join("lib");
+            let _ = std::fs::remove_dir_all(&to);
+            divax_core::game::copy_tree(&libraries, &to).map_err(|e| e.to_string())?;
+        }
     }
     let runtime = toolchain::runtime_source(paths).ok_or("The DivaX runtime source is missing.")?;
     progress(
@@ -208,6 +259,12 @@ fn runtime(paths: &Paths) -> Result<std::path::PathBuf, String> {
 fn crates(paths: &Paths, rust: &Toolchain, runtime: &Path) -> Result<(), String> {
     if toolchain::fetched(paths, runtime) {
         progress(3, 1.0, "downloaded");
+        return Ok(());
+    }
+    if runtime.join("vendor").is_dir() {
+        // Carried with the runtime: nothing to download.
+        toolchain::mark_fetched(paths, runtime).map_err(|e| e.to_string())?;
+        progress(3, 1.0, "included");
         return Ok(());
     }
     progress(3, 0.05, "downloading from crates.io");
@@ -238,7 +295,7 @@ fn crates(paths: &Paths, rust: &Toolchain, runtime: &Path) -> Result<(), String>
     }
     if !child.wait().is_ok_and(|s| s.success()) {
         return Err(format!(
-            "Downloading Rust packages failed (is the Mac online?): {}",
+            "Downloading Rust packages failed (is the computer online?): {}",
             tail.join(" ")
         ));
     }
@@ -247,9 +304,20 @@ fn crates(paths: &Paths, rust: &Toolchain, runtime: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// `curl`, which every Mac has, to a file.
+/// `curl`: every Mac has it at `/usr/bin/curl`; on Linux, wherever the PATH has it.
+fn curl() -> Command {
+    if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/curl")
+    } else {
+        let mut command = Command::new("curl");
+        command.env("PATH", toolchain::search_path(None));
+        command
+    }
+}
+
+/// `curl` to a file.
 fn download(url: &str, to: &Path) -> Result<(), String> {
-    let status = Command::new("/usr/bin/curl")
+    let status = curl()
         .args(["-fsSL", "--retry", "3", "-o"])
         .arg(to)
         .arg(url)
@@ -258,26 +326,28 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!("Could not download {url} (is the Mac online?)."))
+        Err(format!("Could not download {url} (is the computer online?)."))
     }
 }
 
 fn download_text(url: &str) -> Result<String, String> {
-    let out = Command::new("/usr/bin/curl")
+    let out = curl()
         .args(["-fsSL", "--retry", "3", url])
         .output()
         .map_err(|e| format!("Could not start curl: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(format!("Could not download {url} (is the Mac online?)."))
+        Err(format!("Could not download {url} (is the computer online?)."))
     }
 }
 
-/// This Mac's target triple: only its crates are fetched.
+/// This computer's target triple: only its crates are fetched.
 fn host_target() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "x86_64-apple-darwin",
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", _) => "x86_64-unknown-linux-gnu",
+        ("windows", _) => "x86_64-pc-windows-msvc",
+        (_, "x86_64") => "x86_64-apple-darwin",
         _ => "aarch64-apple-darwin",
     }
 }

@@ -19,6 +19,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Opening folders and web pages, and the file dialog: the system's own, per platform.
+#[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
+#[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    path = "desktop/windows.rs"
+)]
+mod desktop;
+
 slint::include_modules!();
 
 /// State shared with the install and game threads.
@@ -80,6 +89,13 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_library(&ui, &launcher);
     refresh_files(&ui, &launcher);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    let (platform, api) = match std::env::consts::OS {
+        "macos" => ("macOS", "Metal"),
+        "linux" => ("Linux", "Vulkan"),
+        _ => ("Windows", "Software"),
+    };
+    ui.set_platform(platform.into());
+    ui.set_graphics_api(api.into());
     ui.set_data_path(home_relative(&launcher.paths.root).into());
     ui.set_settings_path(home_relative(&launcher.paths.config).into());
     ui.set_backups_path(home_relative(&launcher.paths.backups).into());
@@ -164,7 +180,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file("Choose the Project DIVA X (EU) package", &["pkg"]) {
+            if let Some(path) = desktop::choose_file("Choose the Project DIVA X (EU) package", &["pkg"]) {
                 update_setting(&launcher, |s| {
                     s.library.last_pkg = path.display().to_string()
                 });
@@ -176,7 +192,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file("Choose the licence (work.bin)", &["bin", "rif"]) {
+            if let Some(path) = desktop::choose_file("Choose the licence (work.bin)", &["bin", "rif"]) {
                 update_setting(&launcher, |s| {
                     s.library.last_license = path.display().to_string();
                 });
@@ -188,12 +204,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
-            if let Some(path) = choose_file(
-                "Choose a key file. A file from a key folder or a Vita3K source folder brings the rest of that folder with it.",
-                &[],
+            if let Some(path) = desktop::choose_file(
+                "Choose your keys.txt",
+                &["txt"],
             ) {
-                // Added to the data folder's keys.txt, so keys from several sources add up.
-                let kept = launcher.paths.root.join("keys.txt");
+                // Kept in the data folder's keys.txt, readable by its owner only.
+                let kept = launcher.paths.root.join(divax_container::keys::FILE_NAME);
                 let file = match divax_container::keys::add_to_file(&path, &kept) {
                     Ok(_) => kept,
                     Err(_) => path,
@@ -262,7 +278,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let dir = game::save_dir(&launcher.paths);
             let _ = std::fs::create_dir_all(&dir);
-            if let Err(e) = Command::new("open").arg(&dir).status() {
+            if let Err(e) = desktop::open(&dir) {
                 toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
             }
         }
@@ -276,10 +292,10 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             // The settings file opens in its folder, selected.
             let status = if path.is_file() {
-                Command::new("open").arg("-R").arg(&path).status()
+                desktop::reveal(&path)
             } else {
                 let _ = std::fs::create_dir_all(&path);
-                Command::new("open").arg(&path).status()
+                desktop::open(&path)
             };
             if let Err(e) = status {
                 toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
@@ -287,14 +303,12 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     ui.on_open_website(|| {
-        let _ = Command::new("open")
-            .arg("https://github.com/ReXecProject/divax-native")
-            .status();
+        let _ = desktop::open(Path::new("https://github.com/ReXecProject/divax-native"));
     });
     ui.on_open_logs({
         let launcher = launcher.clone();
         move || {
-            let _ = Command::new("open").arg(&launcher.paths.logs).status();
+            let _ = desktop::open(&launcher.paths.logs);
         }
     });
     ui.on_backup({
@@ -654,39 +668,16 @@ fn toast(ui: &MainWindow, text: String) {
 
 // ── Files ────────────────────────────────────────────────────────────────────────────────────────
 
-/// The macOS file dialog, through AppleScript: no extra dependency, and the panel is the system's.
-fn choose_file(prompt: &str, types: &[&str]) -> Option<PathBuf> {
-    let of_type = if types.is_empty() {
-        String::new()
-    } else {
-        let list: Vec<String> = types.iter().map(|t| format!("\"{t}\"")).collect();
-        format!(" of type {{{}}}", list.join(", "))
-    };
-    let script = format!(
-        "POSIX path of (choose file with prompt \"{}\"{of_type})",
-        prompt.replace('"', "'")
-    );
-    let out = Command::new("osascript")
-        .args(["-e", &script])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
 fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
     // Keys are found, not asked for: the file picked before, `keys.txt` in the data folder, or a
     // `keys.txt` beside the package or the licence (copied into the data folder once).
-    let kept = launcher.paths.root.join("keys.txt");
+    let kept = launcher.paths.root.join(divax_container::keys::FILE_NAME);
     let current = launcher.settings.lock().unwrap().library.clone();
     if !Path::new(&current.keys_file).is_file() {
         let beside = |file: &str| {
             Path::new(file)
                 .parent()
-                .map(|d| d.join("keys.txt"))
+                .map(|d| d.join(divax_container::keys::FILE_NAME))
                 .filter(|k| !file.is_empty() && k.is_file())
         };
         let found = Some(kept.clone()).filter(|k| k.is_file()).or_else(|| {
@@ -772,12 +763,12 @@ fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
                 Some(r) if !keys.package_revisions().contains(&r) => (
                     2,
                     format!(
-                        "No package key for revision {r}, which this package needs. Add a key file that has it."
+                        "No package key for revision {r}, which this package needs. Add it to your keys.txt."
                     ),
                 ),
                 _ if !keys.decrypts_programs() => (
                     2,
-                    "The package can be opened, but the game's programs need SELF and NPDRM keys too (key folders like vitakeys have package keys only). Add a key file that has them."
+                    "The package can be opened, but the game's programs need SELF and NPDRM keys too. Add them to your keys.txt."
                         .to_string(),
                 ),
                 _ => (

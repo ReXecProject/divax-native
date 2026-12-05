@@ -1,0 +1,20 @@
+[package]
+name = "divax-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Draws captured GXM frames on the GPU with Vulkan (Linux)"
+
+[dependencies]
+divax-gfx.workspace = true
+
+# Everything is loaded at run time (libvulkan.so.1) or pure Rust (naga), so building the game
+# on the player's machine needs no Vulkan SDK or system headers.
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+ash-window = "0.13"
+raw-window-handle = "0.6"
+naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
+libc = "0.2"

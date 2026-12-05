@@ -27,6 +27,13 @@ pub mod runtime;
 pub use divax_native::jpeg;
 pub mod kernel;
 pub mod modules;
+mod prefetch;
+/// What the frame pacer needs from the operating system: `platform/macos.rs`,
+/// `platform/linux.rs` and `platform/windows.rs`.
+#[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
+#[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), path = "platform/windows.rs")]
+mod platform;
 pub use divax_native::rtc;
 pub use divax_native::ult;
 pub mod video;

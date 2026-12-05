@@ -1,14 +1,18 @@
-//! What compiling the game needs on this Mac, and where it is.
+//! What compiling the game needs on this computer, and where it is.
 //!
 //! The installer translates the game to Rust and compiles it here, so it needs:
 //!
-//! 1. Apple's developer tools (the linker and the macOS SDK): the Command Line Tools or Xcode.
-//! 2. A Rust toolchain, at least [`MIN_RUST`]: one already on the Mac, or one `divaxctl setup`
-//!    puts in `DivaX/Toolchain` (no administrator rights needed for that one).
-//! 3. The DivaX runtime's source, which the generated code links against. The app carries it in
-//!    `Contents/Resources/runtime`; setup copies it to `DivaX/Toolchain/runtime`.
-//! 4. The runtime's crates from crates.io, fetched once by setup, so the build itself runs
-//!    offline.
+//! 1. A linker. On macOS, Apple's developer tools (the linker and the macOS SDK). On Linux, the
+//!    system's `cc` if there is one, else the Rust toolchain's own `rust-lld` with the few C
+//!    start-up objects the AppImage carries ([`prepare_linker`]): nothing to install.
+//! 2. A Rust toolchain, at least [`MIN_RUST`]: the one the AppImage carries (Linux), one already
+//!    on the computer, or one `divaxctl setup` puts in `DivaX/Toolchain` (no administrator
+//!    rights needed for that one).
+//! 3. The DivaX runtime's source, which the generated code links against. The app carries it
+//!    (`Contents/Resources/runtime` on macOS, `usr/share/divax/runtime` in the AppImage); setup
+//!    copies it to `DivaX/Toolchain/runtime`.
+//! 4. The runtime's crates: carried in the runtime's `vendor` folder (AppImage), or fetched once
+//!    from crates.io by setup, so the build itself runs offline.
 //!
 //! The launcher checks [`Status`] when it opens and runs `divaxctl setup` if anything is missing.
 
@@ -19,7 +23,11 @@ use crate::paths::Paths;
 
 /// `divaxctl setup`'s steps, which it reports as `@progress <step> …`.
 pub const SETUP_STEPS: &[&str] = &[
-    "Apple developer tools",
+    if cfg!(target_os = "macos") {
+        "Apple developer tools"
+    } else {
+        "Linker"
+    },
     "Rust toolchain",
     "DivaX runtime",
     "Rust packages",
@@ -53,6 +61,35 @@ impl Toolchain {
     /// Whether this toolchain is the one in `DivaX/Toolchain`.
     pub fn is_own(&self) -> bool {
         !self.env.is_empty()
+    }
+
+    /// `rustc` of this toolchain, with its environment.
+    pub fn rustc(&self) -> Command {
+        let rustc = self
+            .env
+            .iter()
+            .find(|(k, _)| *k == "RUSTC")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| self.cargo.with_file_name("rustc"));
+        let mut command = Command::new(rustc);
+        for (key, value) in &self.env {
+            command.env(key, value);
+        }
+        command.env("PATH", search_path(self.cargo.parent()));
+        command
+    }
+
+    /// The `rust-lld` that comes with this toolchain.
+    pub fn rust_lld(&self) -> Option<PathBuf> {
+        let out = self.rustc().args(["--print", "sysroot"]).output().ok()?;
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let host = if cfg!(target_arch = "x86_64") {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-unknown-linux-gnu"
+        };
+        let lld = sysroot.join(format!("lib/rustlib/{host}/bin/rust-lld"));
+        lld.is_file().then_some(lld)
     }
 }
 
@@ -88,10 +125,21 @@ pub fn search_path(first: Option<&Path>) -> String {
 pub fn find(paths: &Paths) -> Option<Toolchain> {
     let (rustup_home, cargo_home) = own_homes(paths);
     let own = cargo_home.join("bin/cargo");
-    let mut candidates = vec![(
-        own,
-        vec![("RUSTUP_HOME", rustup_home), ("CARGO_HOME", cargo_home)],
-    )];
+    let rust = paths.components.join("rust");
+    let mut candidates = vec![
+        // The toolchain the AppImage carries, copied by setup.
+        (
+            rust.join("bin/cargo"),
+            vec![
+                ("RUSTC", rust.join("bin/rustc")),
+                ("CARGO_HOME", cargo_home.clone()),
+            ],
+        ),
+        (
+            own,
+            vec![("RUSTUP_HOME", rustup_home), ("CARGO_HOME", cargo_home)],
+        ),
+    ];
     let mut system = Vec::new();
     if let Some(c) = std::env::var_os("CARGO") {
         system.push(PathBuf::from(c));
@@ -133,9 +181,13 @@ pub fn new_enough(version: &str) -> bool {
     }
 }
 
-/// Whether Apple's developer tools (linker, SDK) are installed. Asks `xcrun` only once a
+/// Whether the game can be linked: Apple's developer tools (linker, SDK) on macOS; on Linux the
+/// system's `cc`, or the linker files [`prepare_linker`] sets up. Asks `xcrun` only once a
 /// developer folder is selected, so this never opens Apple's install prompt.
 pub fn developer_tools() -> bool {
+    if cfg!(target_os = "linux") {
+        return system_cc().is_some() || own_linker_ready(&Paths::resolve());
+    }
     if !cfg!(target_os = "macos") {
         return true;
     }
@@ -160,11 +212,336 @@ pub fn developer_tools() -> bool {
     tool("clang") && tool("ld")
 }
 
-/// The runtime source carried by the app (`Contents/Resources/runtime`), if this is the app.
+/// The runtime source carried by the app (`Contents/Resources/runtime` on macOS,
+/// `usr/share/divax/runtime` in the AppImage), if this is the app.
 pub fn bundled_runtime() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?.join("Resources/runtime");
+    let dir = if cfg!(target_os = "macos") {
+        let exe = std::env::current_exe().ok()?;
+        exe.parent()?.parent()?.join("Resources/runtime")
+    } else {
+        bundle_share()?.join("runtime")
+    };
     dir.join("Cargo.toml").is_file().then_some(dir)
+}
+
+/// The AppImage's `usr/share/divax`: from `APPDIR`, which the AppImage sets, or found above the
+/// program (`usr/bin/<level>/divaxctl`).
+pub fn bundle_share() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("APPDIR") {
+        candidates.push(PathBuf::from(dir).join("usr/share/divax"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(exe.ancestors().skip(1).take(4).map(|a| a.join("share/divax")));
+    }
+    candidates.into_iter().find(|d| d.join("STAMP").is_file())
+}
+
+/// The Rust toolchain the AppImage carries (`usr/share/divax/rust`).
+pub fn bundled_rust() -> Option<PathBuf> {
+    let dir = bundle_share()?.join("rust");
+    dir.join("bin/cargo").is_file().then_some(dir)
+}
+
+/// The shared libraries the AppImage carries (`usr/lib`).
+pub fn bundled_libraries() -> Option<PathBuf> {
+    let dir = bundle_share()?.parent()?.parent()?.join("lib");
+    dir.is_dir().then_some(dir)
+}
+
+/// Whether `DivaX/Toolchain/rust` is the AppImage's toolchain (true when there is none to copy).
+pub fn rust_current(paths: &Paths) -> bool {
+    match bundled_rust() {
+        Some(bundled) => {
+            let copied = paths.components.join("rust");
+            copied.join("bin/cargo").is_file() && stamp(&copied) == stamp(&bundled)
+        }
+        None => true,
+    }
+}
+
+/// The system's C compiler driver, which links as Rust expects by default. `DIVAX_LINKER=rust-lld`
+/// ignores it, to link as a system without one would.
+pub fn system_cc() -> Option<PathBuf> {
+    if std::env::var_os("DIVAX_LINKER").is_some_and(|v| v == "rust-lld") {
+        return None;
+    }
+    std::env::split_paths(&search_path(None))
+        .map(|d| d.join("cc"))
+        .find(|p| p.is_file())
+}
+
+/// The C start-up objects linking a program needs, which glibc's development package has and the
+/// AppImage carries for systems without it.
+pub const START_FILES: [&str; 4] = ["Scrt1.o", "crti.o", "crtn.o", "libc_nonshared.a"];
+
+/// glibc's libraries, by the name `rustc` asks the linker for and the file every glibc system has.
+const SYSTEM_LIBRARIES: [(&str, &str); 7] = [
+    ("libc.so", "libc.so.6"),
+    ("libm.so", "libm.so.6"),
+    ("libgcc_s.so", "libgcc_s.so.1"),
+    ("libpthread.so", "libpthread.so.0"),
+    ("libdl.so", "libdl.so.2"),
+    ("librt.so", "librt.so.1"),
+    ("libutil.so", "libutil.so.1"),
+];
+
+/// Where Linux distributions keep x86-64 libraries.
+const LIBRARY_DIRS: [&str; 6] = [
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib64",
+    "/usr/lib64",
+    "/usr/lib",
+    "/lib",
+];
+
+/// `DivaX/Toolchain/link`: the start-up objects and links to the system's libraries.
+pub fn linker_dir(paths: &Paths) -> PathBuf {
+    paths.components.join("link")
+}
+
+fn own_linker_ready(paths: &Paths) -> bool {
+    let dir = linker_dir(paths);
+    START_FILES[..3]
+        .iter()
+        .chain(SYSTEM_LIBRARIES.iter().map(|(name, _)| name))
+        .chain([&LINKER_DRIVER])
+        .all(|f| dir.join(f).exists())
+}
+
+/// The linker `rustc` runs when there is no `cc`, in [`linker_dir`].
+pub const LINKER_DRIVER: &str = "divax-ld";
+
+/// [`LINKER_DRIVER`]: `rust-lld` (from `DIVAX_RUST_LLD`) as `cc` would run it for Rust. Programs
+/// get glibc's start-up objects and the dynamic loader; shared objects (procedural macros) get
+/// neither. With a response file (`@file`, for long command lines) `-shared` is looked for in it.
+const LINKER_SCRIPT: &str = r#"#!/bin/sh
+# Shell built-ins only: the linker may run with a bare PATH.
+dir=${0%/*}
+shared() {
+  for arg in "$@"; do
+    case "$arg" in
+      -shared) return 0 ;;
+      @*) while IFS= read -r line || [ -n "$line" ]; do
+            [ "$line" = -shared ] && return 0
+          done < "${arg#@}" ;;
+    esac
+  done
+  return 1
+}
+if shared "$@"; then
+  exec "$DIVAX_RUST_LLD" "$@"
+fi
+nonshared=""
+[ -f "$dir/libc_nonshared.a" ] && nonshared="$dir/libc_nonshared.a"
+exec "$DIVAX_RUST_LLD" "$@" --dynamic-linker=/lib64/ld-linux-x86-64.so.2 \
+  "$dir/Scrt1.o" "$dir/crti.o" "$dir/crtn.o" $nonshared
+"#;
+
+/// Set up `DivaX/Toolchain/link` so `rust-lld` can link without a C compiler: the start-up
+/// objects (the system's, else the AppImage's) and, under the names the linker looks for, links
+/// to the system's own glibc libraries. The program then runs against the glibc it was linked
+/// with.
+pub fn prepare_linker(paths: &Paths) -> Result<(), String> {
+    let dir = linker_dir(paths);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let bundled = bundle_share().map(|s| s.join("link"));
+    for file in START_FILES {
+        let from = LIBRARY_DIRS
+            .iter()
+            .map(|d| Path::new(d).join(file))
+            .chain(bundled.iter().map(|b| b.join(file)))
+            .find(|p| p.is_file());
+        match from {
+            Some(from) => {
+                std::fs::copy(&from, dir.join(file))
+                    .map_err(|e| format!("{}: {e}", from.display()))?;
+            }
+            // libc_nonshared.a only adds a few rarely used functions.
+            None if file == "libc_nonshared.a" => {}
+            None => return Err(format!("{file} was not found (is this the AppImage?)")),
+        }
+    }
+    for (name, file) in SYSTEM_LIBRARIES {
+        let Some(target) = LIBRARY_DIRS
+            .iter()
+            .map(|d| Path::new(d).join(file))
+            .find(|p| p.exists())
+        else {
+            return Err(format!("{file} was not found: is this a glibc system?"));
+        };
+        let link = dir.join(name);
+        let _ = std::fs::remove_file(&link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).map_err(|e| format!("{name}: {e}"))?;
+        #[cfg(not(unix))]
+        let _ = target;
+    }
+    let driver = dir.join(LINKER_DRIVER);
+    std::fs::write(&driver, LINKER_SCRIPT).map_err(|e| format!("{}: {e}", driver.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The processor level the game is compiled for: `x86-64-v3` (AVX2, FMA, BMI2) when this
+/// processor has it, else `x86-64-v2` (SSE4.2, POPCNT), else plain `x86-64`. `DIVAX_TARGET_CPU`
+/// overrides it (`native`, for one). None on other processors: their default is used.
+pub fn target_cpu() -> Option<String> {
+    if let Ok(cpu) = std::env::var("DIVAX_TARGET_CPU")
+        && !cpu.is_empty()
+    {
+        return Some(cpu);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let v2 = has!("sse4.2") && has!("popcnt") && has!("ssse3") && has!("cmpxchg16b");
+        let v3 = v2
+            && has!("avx2")
+            && has!("fma")
+            && has!("bmi1")
+            && has!("bmi2")
+            && has!("lzcnt")
+            && has!("movbe")
+            && has!("f16c");
+        return Some(
+            if v3 {
+                "x86-64-v3"
+            } else if v2 {
+                "x86-64-v2"
+            } else {
+                "x86-64"
+            }
+            .into(),
+        );
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// What the user-facing label of [`target_cpu`] is.
+pub fn target_cpu_label(cpu: &str) -> &str {
+    match cpu {
+        "x86-64-v3" => "AVX2",
+        "x86-64-v2" => "SSE4.2",
+        other => other,
+    }
+}
+
+/// This computer's memory in bytes, when known.
+pub fn memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// The link-time optimisation of the game build on Linux: `DIVAX_LTO` (`off`, `thin`, `fat`), else
+/// thin LTO when the computer has the memory for it (16 GiB), else none.
+pub fn game_lto() -> String {
+    if let Ok(lto) = std::env::var("DIVAX_LTO")
+        && !lto.is_empty()
+    {
+        return lto;
+    }
+    match memory_bytes() {
+        Some(m) if m >= 15 << 30 => "thin".into(),
+        _ => "off".into(),
+    }
+}
+
+/// How the game is compiled with a toolchain: cargo arguments and environment.
+#[derive(Debug, Clone, Default)]
+pub struct BuildSettings {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// For the log: the processor level and LTO chosen.
+    pub summary: String,
+}
+
+impl BuildSettings {
+    /// The settings for building against `runtime` with `tc`.
+    pub fn new(paths: &Paths, tc: &Toolchain, runtime: Option<&Path>) -> Self {
+        let mut s = Self::default();
+        // The crates the runtime carries, when it carries them (the AppImage): no network.
+        if let Some(vendor) = runtime.map(|r| r.join("vendor")).filter(|v| v.is_dir()) {
+            s.args.extend([
+                "--config".into(),
+                "source.crates-io.replace-with=\"divax-vendor\"".into(),
+                "--config".into(),
+                format!(
+                    "source.divax-vendor.directory={}",
+                    toml_string(&vendor.display().to_string())
+                ),
+            ]);
+        }
+        let mut flags: Vec<String> = Vec::new();
+        let mut summary = Vec::new();
+        if let Some(cpu) = target_cpu() {
+            summary.push(target_cpu_label(&cpu).to_string());
+            flags.extend(["-C".into(), format!("target-cpu={cpu}")]);
+        }
+        if cfg!(target_os = "linux") {
+            let lto = game_lto();
+            summary.push(format!("LTO {lto}"));
+            s.env.push(("CARGO_PROFILE_RELEASE_LTO".into(), lto));
+            // The game finds the libraries DivaX carries (FFmpeg's decoder, xkbcommon) in the
+            // `lib` folder beside it, also those it opens itself while running.
+            let lld = if system_cc().is_none() {
+                tc.rust_lld()
+            } else {
+                None
+            };
+            flags.extend([
+                "-C".into(),
+                if lld.is_some() {
+                    "link-arg=-rpath=$ORIGIN/lib".into()
+                } else {
+                    "link-arg=-Wl,-rpath,$ORIGIN/lib".into()
+                },
+            ]);
+            if let Some(lld) = lld {
+                summary.push("rust-lld".into());
+                let dir = linker_dir(paths);
+                s.env.push((
+                    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".into(),
+                    dir.join(LINKER_DRIVER).display().to_string(),
+                ));
+                s.env.push(("DIVAX_RUST_LLD".into(), lld.display().to_string()));
+                flags.extend([
+                    "-C".into(),
+                    "linker-flavor=ld.lld".into(),
+                    "-L".into(),
+                    format!("native={}", dir.display()),
+                ]);
+            }
+        }
+        if !flags.is_empty() {
+            s.env
+                .push(("CARGO_ENCODED_RUSTFLAGS".into(), flags.join("\u{1f}")));
+        }
+        s.summary = summary.join(", ");
+        s
+    }
+
+    /// Add these settings to a `cargo <subcommand>` command.
+    pub fn apply(&self, command: &mut Command) {
+        command.args(&self.args);
+        for (k, v) in &self.env {
+            command.env(k, v);
+        }
+    }
+}
+
+/// `text` as a TOML basic string.
+fn toml_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// The workspace these programs were built from, when they run from it (development).
@@ -270,7 +647,13 @@ impl Status {
                     format!(
                         "Rust {} ({})",
                         tc.version,
-                        if tc.is_own() { "DivaX" } else { "this Mac" }
+                        if tc.is_own() {
+                            "DivaX"
+                        } else if cfg!(target_os = "macos") {
+                            "this Mac"
+                        } else {
+                            "this computer"
+                        }
                     ),
                 ),
                 None => (false, "missing (1.88 or later needed)".into()),
@@ -313,6 +696,28 @@ mod tests {
         assert!(!new_enough("1.87.9"));
         assert!(!new_enough("1.90.0-nightly") || new_enough("1.90.0"));
         assert!(!new_enough("junk"));
+    }
+
+    #[test]
+    fn a_carried_vendor_folder_replaces_crates_io() {
+        let root = std::env::temp_dir().join(format!("divax-vendor-{}", std::process::id()));
+        let runtime = root.join("run \"time\"");
+        std::fs::create_dir_all(runtime.join("vendor")).unwrap();
+        let tc = Toolchain {
+            cargo: "cargo".into(),
+            env: Vec::new(),
+            version: "1.88.0".into(),
+        };
+        let paths = Paths::from_root(&root);
+        let settings = BuildSettings::new(&paths, &tc, Some(&runtime));
+        assert_eq!(settings.args[1], "source.crates-io.replace-with=\"divax-vendor\"");
+        assert!(settings.args[3].ends_with("run \\\"time\\\"/vendor\""));
+        let without = BuildSettings::new(&paths, &tc, Some(&root));
+        assert!(without.args.is_empty());
+        if cfg!(target_arch = "x86_64") {
+            assert!(target_cpu().is_some_and(|c| c.starts_with("x86-64") || !c.is_empty()));
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

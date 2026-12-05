@@ -3,16 +3,21 @@
 //! - [`gxp`]: the GXP shader program format (header, parameters, varyings, USSE code).
 //! - [`stream`]: what one draw needs, captured from GXM state as plain data: render target,
 //!   programs, vertex and index data, uniforms, textures and fixed-function state. A frame's
-//!   draws form the stream a backend (the Metal renderer, or the software
-//!   reference used in tests) executes.
+//!   draws form the stream a backend (the Metal or Vulkan renderer, or the
+//!   software reference used in tests) executes.
+//! - [`msl`] and [`wgsl`]: USSE programs as Metal Shading Language (macOS) and WGSL (compiled
+//!   to SPIR-V for Vulkan on Linux).
+//! - [`shader_cache`]: the shader variants seen before, compiled before the first frame.
 
 pub mod gxp;
 pub mod msl;
 pub mod png;
 pub mod raster;
+pub mod shader_cache;
 pub mod stream;
 pub mod texture;
 pub mod usse;
+pub mod wgsl;
 
 /// FNV-1a over bytes: stable identities for programs and dumped data.
 pub fn hash64(bytes: &[u8]) -> u64 {

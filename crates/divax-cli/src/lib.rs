@@ -3,7 +3,6 @@
 //! reports what it actually did.
 
 mod gamepad;
-#[cfg(target_os = "macos")]
 mod gpu;
 pub mod install;
 mod recompile;
@@ -58,8 +57,9 @@ pub fn main_with(functions: &'static [(u32, divax_rt::exec::GuestFn)]) -> ExitCo
         Some("precache") => precache(&args[1..]),
         #[cfg(target_os = "macos")]
         Some("msl") => gpu::translate(&args[1..]),
-        #[cfg(target_os = "macos")]
         Some("compare") => gpu::compare(&args[1..]),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("gpu-check") => gpu::gpu_check(&args[1..]),
         Some("imports") => list_imports(&args[1..]),
         Some("gxp") => gxp(&args[1..]),
         Some("render") => render(&args[1..]),
@@ -91,17 +91,17 @@ fn use_key_file(args: &mut Vec<String>) {
         let saved = Settings::load(&paths.config).ok()?.library.keys_file;
         Some(PathBuf::from(saved)).filter(|p| p.is_file())
     });
-    let chosen = chosen.or_else(|| Some(paths.root.join("keys.txt")).filter(|p| p.is_file()));
+    let chosen = chosen.or_else(|| Some(paths.root.join(divax_container::keys::FILE_NAME)).filter(|p| p.is_file()));
     // Then a `keys.txt` beside the package or the licence, which is kept in the data folder so it
     // is needed only once.
     let chosen = chosen.or_else(|| {
         let beside = |flag: &str| {
             let i = args.iter().position(|a| a == flag)?;
-            let file = Path::new(args.get(i + 1)?).parent()?.join("keys.txt");
+            let file = Path::new(args.get(i + 1)?).parent()?.join(divax_container::keys::FILE_NAME);
             file.is_file().then_some(file)
         };
         let found = beside("--pkg").or_else(|| beside("--license"))?;
-        let kept = paths.root.join("keys.txt");
+        let kept = paths.root.join(divax_container::keys::FILE_NAME);
         Some(
             if divax_container::keys::add_to_file(&found, &kept).is_ok() {
                 kept
@@ -163,6 +163,7 @@ fn help() {
          \n\
          SHADERS:\n\
          \x20   gxp, msl, compare, render        Parse, translate and render GXP shaders offline\n\
+         \x20   gpu-check [--dir <shader cache>]  Every cached shader through HLSL (Direct3D 12)\n\
          \n\
          The docs: https://github.com/ReXecProject/divax-native/tree/main/docs\n\
          Environment variables are listed in docs/development.md (DIVAX_DATA_DIR moves the data folder).",
@@ -845,12 +846,13 @@ fn json_string(text: &str) -> String {
     out
 }
 
-/// `divaxctl keys <file or folder> [--save]`: which keys a source holds, never their values.
+/// `divaxctl keys <keys.txt or its folder> [--save]`: which keys a key file holds, never their
+/// values; `--save` adds them to the data folder's `keys.txt`.
 fn keys_command(args: &[String]) -> ExitCode {
     use divax_container::keys::KeySet;
     let save = args.iter().any(|a| a == "--save");
     let Some(source) = args.iter().find(|a| !a.starts_with("--")) else {
-        eprintln!("usage: divaxctl keys <file or folder> [--save]");
+        eprintln!("usage: divaxctl keys <keys.txt or its folder> [--save]");
         return ExitCode::FAILURE;
     };
     let source = Path::new(source);
@@ -863,7 +865,7 @@ fn keys_command(args: &[String]) -> ExitCode {
     };
     println!("{}", keys.describe());
     if save {
-        let to = Paths::resolve().root.join("keys.txt");
+        let to = Paths::resolve().root.join(divax_container::keys::FILE_NAME);
         match divax_container::keys::add_to_file(source, &to) {
             Ok(all) => println!("saved to {}\n{}", to.display(), all.describe()),
             Err(e) => {
@@ -1979,9 +1981,8 @@ fn precache(args: &[String]) -> ExitCode {
             break;
         }
     }
-    #[cfg(target_os = "macos")]
     {
-        let mut renderer = match divax_metal::Renderer::new() {
+        let mut renderer = match divax_gpu::Renderer::new() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("{e}");

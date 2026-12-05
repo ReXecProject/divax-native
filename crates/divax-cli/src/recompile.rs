@@ -287,6 +287,9 @@ fn write(all: &mut Vec<Function>, out: &Path) -> std::io::Result<usize> {
              [profile.release.package.divax-boot]\nopt-level = 3\n\n\
              [profile.release.package.divax-gfx]\nopt-level = 3\n\n\
              [profile.release.package.divax-metal]\nopt-level = 3\n\n\
+             [profile.release.package.divax-vulkan]\nopt-level = 3\n\n\
+             [profile.release.package.divax-gpu]\nopt-level = 3\n\n\
+             [profile.release.package.divax-input]\nopt-level = 3\n\n\
              [profile.release.package.divax-cli]\nopt-level = 3\n\n\
              [profile.release.package.divax-audio]\nopt-level = 3\n\n\
              [profile.release.package.divax-core]\nopt-level = 3\n",

@@ -31,6 +31,8 @@ For a release zip without macOS metadata:
 ditto -c -k --norsrc --keepParent "target/DivaX Native.app" DivaX-Native-vX.Y.Z-macOS.zip
 ```
 
+On Linux, `./scripts/bundle-linux.sh` builds the AppImage; see [Linux](linux.md#building-the-appimage).
+
 ## Working on the runtime
 
 After you change `divax-native`, `divax-boot`, `divax-rt` or the renderer, rebuild the installed game:
@@ -85,10 +87,17 @@ window visible when you measure.
 | `DIVAX_GPU_TIME=1` | Print the GPU time per frame |
 | `DIVAX_FRAMES_AHEAD=1` | Let the GPU run only one frame behind (default two) |
 | `DIVAX_COPY_FRAMES=1` | Use the old copy path instead of zero-copy guest memory |
+| `DIVAX_ZERO_COPY=1` | Vulkan: let the GPU read guest memory in place (host-pointer import) instead of copying each frame's data; off by default, see [Linux](linux.md) |
+| `DIVAX_MAILBOX=1` | Vulkan with VSync: present with MAILBOX (lowest latency) instead of FIFO |
+| `DIVAX_PRESENT_WAIT=0` | Vulkan: do not use `VK_KHR_present_wait` for present times |
+| `DIVAX_TRACE_PRESENT=1` | Vulkan: print the gap between every two frames on screen (with `DIVAX_LOG_FPS`, a summary every 2 s) |
+| `DIVAX_PREFETCH=0` | Do not read ahead what earlier runs read (`read-profile.txt`) |
+| `DIVAX_D3D12_DEBUG=1` | Windows: turn on the Direct3D 12 debug layer |
 | `DIVAX_SHADER_CACHE=0` | Turn the shader cache off |
 | `DIVAX_WINDOW_DIR`, `DIVAX_WINDOW_EVERY` | Save the window's frames to a folder, every Nth frame |
 | `DIVAX_DUMP_FRAMES`, `DIVAX_DUMP_DIR` | Dump frames as JSON with their GXP programs |
 | `DIVAX_DUMP_MSL` | Write the translated Metal shaders to a folder |
+| `DIVAX_DUMP_HLSL=<dir>` | With `divaxctl gpu-check`, write the translated HLSL shaders to a folder |
 | `DIVAX_TRACE_SOUND`, `DIVAX_TRACE_AUDIO`, `DIVAX_AUDIO_RAW` | Sound: voice events, device pulls, raw recording of the output |
 | `DIVAX_TRACE_VIDEO`, `DIVAX_TRACE_IO` | Log movie decoding and file access |
 | `DIVAX_PEEK=addr:len,…` | Print guest memory after the run |
@@ -104,7 +113,8 @@ window visible when you measure.
 | `divaxctl imports --file eboot.elf` | Which import stubs are linked, bound or missing |
 | `divaxctl gxp`, `msl`, `compare`, `render` | Shader parsing, translation and offline rendering |
 | `divaxctl doctor` | Data folder, display and resolution |
-| `divaxctl keys <file or folder> [--save]` | Which keys a source holds; `--save` adds them to the data folder |
+| `divaxctl gpu-check` | Translate every cached shader to HLSL (and on Windows compile it), to check the Direct3D 12 path |
+| `divaxctl keys <keys.txt> [--save]` | Which keys your key file holds (never their values); `--save` adds them to the data folder |
 
 The Capstone checks need Python 3 with `capstone` (`pip install capstone`):
 

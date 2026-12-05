@@ -10,3 +10,4 @@ description = "GXM state as an API-neutral draw stream, and the GXP shader progr
 [dependencies]
 serde.workspace = true
 flate2.workspace = true
+serde_json = "1"

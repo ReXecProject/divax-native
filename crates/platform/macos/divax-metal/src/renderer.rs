@@ -413,12 +413,20 @@ impl Data<'_> {
         Some(Bytes::Blob(blob, at, size as usize))
     }
 
-    /// The blob holding `address`, and the offset in it.
+    /// The blob holding `address`, and the offset in it. Captured ranges can overlap (one vertex
+    /// stream's range may run a few bytes into the next stream), so of the ranges that hold it,
+    /// the one with the most bytes after `address`: a stream found with `size` 1 must not be read
+    /// from the tail of its neighbour's blob.
     fn find(&self, address: u32, size: u32) -> Option<(u64, usize)> {
-        self.draw.data.iter().find_map(|b| {
-            let at = address.checked_sub(b.address)?;
-            (at.checked_add(size)? <= b.size).then_some((b.hash, at as usize))
-        })
+        self.draw
+            .data
+            .iter()
+            .filter_map(|b| {
+                let at = address.checked_sub(b.address)?;
+                (at.checked_add(size)? <= b.size).then_some((b.size - at, b.hash, at as usize))
+            })
+            .max_by_key(|&(left, ..)| left)
+            .map(|(_, hash, at)| (hash, at))
     }
 }
 
@@ -521,6 +529,12 @@ impl Renderer {
 
     pub fn has_guest(&self) -> bool {
         self.guest.is_some()
+    }
+
+    /// Whether the GPU can read the game's memory in place ([`Renderer::set_guest`]): always,
+    /// with unified memory.
+    pub fn can_read_guest(&self) -> bool {
+        true
     }
 
     /// Call `f` with each frame's index once the GPU has finished it.

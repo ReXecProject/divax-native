@@ -454,6 +454,9 @@ component Bar inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    /// "macOS", "Linux" or "Windows", and the graphics API the game draws with.
+    in property <string> platform: "macOS";
+    in property <string> graphics-api: "Metal";
     title: "DivaX Native";
     icon: @image-url("logo.png");
     preferred-width: 1100px;
@@ -629,7 +632,7 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 0 && !root.installed: Section {
                         title: "Project DIVA X is not installed yet";
-                        subtitle: "Choose your game package and licence. DivaX turns the game into a native Mac program.";
+                        subtitle: "Choose your game package and licence. DivaX turns the game into a native " + (root.platform == "macOS" ? "Mac" : root.platform) + " program.";
                         HorizontalLayout {
                             alignment: start;
                             Action {
@@ -794,7 +797,7 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 1: Section {
                         title: "Build tools";
-                        subtitle: root.cargo-state == 1 ? "Ready." : root.setting-up ? "Downloading the build tools. macOS may ask for your password." : "The game is built on this Mac. These tools are needed once.";
+                        subtitle: root.cargo-state == 1 ? "Ready." : root.setting-up ? (root.platform == "macOS" ? "Downloading the build tools. macOS may ask for your password." : "Preparing the build tools DivaX carries.") : (root.platform == "macOS" ? "The game is built on this Mac. These tools are needed once." : "The game is built on this computer. These tools are needed once.");
                         if root.setting-up || root.cargo-state != 1: HorizontalLayout {
                             spacing: 14px;
                             Bar {
@@ -879,7 +882,7 @@ export component MainWindow inherits Window {
                         if root.keys-state != 1: HorizontalLayout {
                             alignment: start;
                             Action {
-                                text: root.keys-path == "" ? "Choose key file…" : "Add keys…";
+                                text: "Choose keys.txt…";
                                 quiet: true;
                                 enabled: !root.installing;
                                 clicked => { root.pick-keys(); }
@@ -1026,7 +1029,7 @@ export component MainWindow inherits Window {
                         Divider { }
                         SwitchRow {
                             label: "Full screen";
-                            hint: "Toggle in game with F11 or ⌃⌘F.";
+                            hint: root.platform == "macOS" ? "Toggle in game with F11 or ⌃⌘F." : "Toggle in game with F11 or Alt+Enter.";
                             checked <=> root.fullscreen;
                             toggled => { root.settings-changed(); }
                         }
@@ -1053,7 +1056,7 @@ export component MainWindow inherits Window {
                         }
                         SwitchRow {
                             label: "Low-end mode";
-                            hint: "Lower resolution for slower Macs.";
+                            hint: root.platform == "macOS" ? "Lower resolution for slower Macs." : "Lower resolution for slower computers.";
                             checked <=> root.low-end;
                             toggled => { root.settings-changed(); }
                         }
@@ -1201,7 +1204,7 @@ export component MainWindow inherits Window {
                             toggled => { root.settings-changed(); }
                         }
                         Divider { }
-                        Key { label: "Full screen"; keys: "F11  ·  ⌃⌘F"; }
+                        Key { label: "Full screen"; keys: root.platform == "macOS" ? "F11  ·  ⌃⌘F" : "F11  ·  Alt+Enter"; }
                         Key { label: "Star notes"; keys: "Flick a stick, or L3 / R3"; }
                     }
 
@@ -1237,7 +1240,7 @@ export component MainWindow inherits Window {
                                     font-weight: 750;
                                 }
                                 Text {
-                                    text: "Project DIVA X, recompiled to run natively on Apple Silicon.";
+                                    text: "Project DIVA X, recompiled to run natively on " + (root.platform == "macOS" ? "Apple Silicon" : root.platform + " (x86-64)") + ".";
                                     color: #c9d6dd;
                                     font-size: 13px;
                                     wrap: word-wrap;
@@ -1247,7 +1250,7 @@ export component MainWindow inherits Window {
                                     spacing: 8px;
                                     padding-top: 6px;
                                     Badge { text: "Version " + root.version; }
-                                    Badge { text: "Metal"; }
+                                    Badge { text: root.graphics-api; }
                                     Badge { text: "GPL-2.0"; }
                                 }
                             }

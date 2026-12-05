@@ -171,11 +171,19 @@ pub fn simd(c: &mut Cpu, m: &mut GuestMemory, at: u32, op: &neon::Neon) {
 }
 
 /// While it lives, the host thread's floating point behaves as a Vita thread's: flush-to-zero and
-/// default NaN.
+/// default NaN. On x86-64, MXCSR's flush-to-zero and denormals-are-zero give the flushing (x86 has
+/// no default-NaN mode; NaN payloads may differ).
 pub struct FloatMode(u64);
 
 impl FloatMode {
+    /// FPCR's FZ and DN.
+    #[cfg(target_arch = "aarch64")]
     const GUEST: u64 = (1 << 24) | (1 << 25);
+    /// MXCSR's FTZ and DAZ.
+    #[cfg(target_arch = "x86_64")]
+    const GUEST: u64 = (1 << 15) | (1 << 6);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const GUEST: u64 = 0;
 
     pub fn guest() -> Self {
         let old = read_fpcr();
@@ -204,12 +212,29 @@ fn write_fpcr(v: u64) {
     unsafe { std::arch::asm!("msr fpcr, {}", in(reg) v, options(nomem, nostack)) };
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+fn read_fpcr() -> u64 {
+    let mut v: u32 = 0;
+    // Safety: stores MXCSR into `v`.
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags))
+    };
+    u64::from(v)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_fpcr(v: u64) {
+    let v = v as u32;
+    // Safety: only FTZ and DAZ change, and only while guest code runs.
+    unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, readonly)) };
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn read_fpcr() -> u64 {
     0
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn write_fpcr(_: u64) {}
 
 /// Advanced SIMD on host registers. `q` is a pair of d registers, `d` one; everything travels as
@@ -275,5 +300,24 @@ pub mod v {
             let invalid = vbicq_u32(numbers, vceqq_f32(p, p));
             vbslq_f32(invalid, vdupq_n_f32(special), r)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FloatMode;
+    use std::hint::black_box;
+
+    #[test]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn guest_float_mode_flushes_denormals() {
+        let tiny = black_box(f32::MIN_POSITIVE);
+        assert!(black_box(tiny * 0.5) != 0.0, "the host keeps denormals by default");
+        {
+            let _mode = FloatMode::guest();
+            assert_eq!(black_box(tiny * 0.5), 0.0);
+            assert_eq!(black_box(f32::from_bits(1)) * 1.0, 0.0);
+        }
+        assert!(black_box(tiny * 0.5) != 0.0, "the old mode comes back");
     }
 }

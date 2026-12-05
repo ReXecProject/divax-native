@@ -232,7 +232,12 @@ pub fn frame_done(index: u64) {
 fn wait_done(index: u64) {
     let (set, changed) = done();
     let mut s = set.lock().unwrap_or_else(|e| e.into_inner());
-    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_millis(250);
+    // With `DIVAX_LOG_FPS`: every wait long enough to cost the game a frame.
+    static LOG: OnceLock<bool> = OnceLock::new();
+    let log = *LOG.get_or_init(|| std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0"));
+
     while !s.contains(&index) {
         let now = std::time::Instant::now();
         if now >= deadline {
@@ -248,6 +253,13 @@ fn wait_done(index: u64) {
             .wait_timeout(s, deadline - now)
             .unwrap_or_else(|e| e.into_inner())
             .0;
+    }
+    let waited = started.elapsed();
+    if log && waited >= Duration::from_millis(4) {
+        eprintln!(
+            "[gxm] waited {:.1} ms for the GPU to finish frame {index}",
+            waited.as_secs_f32() * 1000.0
+        );
     }
     *s = s.split_off(&(index + 1));
 }

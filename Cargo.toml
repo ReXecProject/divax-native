@@ -11,7 +11,10 @@ members = [
     "crates/divax-cli",
     "crates/divax-boot",
     "crates/divax-gfx",
-    "crates/divax-metal",
+    "crates/divax-gpu",
+    "crates/platform/macos/divax-metal",
+    "crates/platform/linux/divax-vulkan",
+    "crates/platform/windows/divax-d3d12",
     "crates/divax-audio",
     "crates/divax-native",
     "crates/divax-input",
@@ -41,7 +44,10 @@ divax-boot = { path = "crates/divax-boot" }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4.8", default-features = false }
 divax-audio = { path = "crates/divax-audio" }
-divax-metal = { path = "crates/divax-metal" }
+divax-metal = { path = "crates/platform/macos/divax-metal" }
+divax-vulkan = { path = "crates/platform/linux/divax-vulkan" }
+divax-d3d12 = { path = "crates/platform/windows/divax-d3d12" }
+divax-gpu = { path = "crates/divax-gpu" }
 divax-gfx = { path = "crates/divax-gfx" }
 divax-input = { path = "crates/divax-input" }
 aes = "0.8"

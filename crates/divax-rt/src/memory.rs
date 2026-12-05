@@ -4,7 +4,7 @@
 //! writes through a single `*mut u8` base ([`GuestMemory::base`]) with no translation table —
 //! 32-bit pointer semantics are preserved exactly.
 //!
-//! The block is one anonymous `mmap`: the kernel hands out zero pages lazily, so the memory the
+//! The block is one anonymous `mmap` (`VirtualAlloc` on Windows): the kernel hands out zero pages lazily, so the memory the
 //! process is charged for follows what the guest actually touches, not the 4 GiB it can address.
 //! (An aligned `alloc_zeroed` would not do: above malloc's own alignment it writes the zeros
 //! itself, which dirties every page.) Ranges the guest frees go back to the system with
@@ -21,6 +21,17 @@ pub const PAGE: usize = 4096;
 /// Alignment of the block's base: the host page (16 KiB on Apple Silicon), so the GPU can map the
 /// whole guest space as one buffer without a copy.
 pub const BASE_ALIGN: usize = 16384;
+
+/// Set once the GPU reads guest memory in place ([`keep_released_pages`]).
+static KEEP_PAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on [`GuestMemory::release`] keeps the pages. The GPU reads the guest space in place
+/// (Metal's no-copy buffer, Vulkan's imported host memory, D3D12's heap over existing memory),
+/// and a driver may hold the pages it mapped: given back and touched again, the CPU would see new
+/// pages and the GPU the old ones.
+pub fn keep_released_pages() {
+    KEEP_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Flat guest memory. Guest address `a` maps to host pointer `base + a`.
 pub struct GuestMemory {
@@ -53,6 +64,9 @@ impl GuestMemory {
     /// counting against the process, and their contents are undefined until written again. Call
     /// [`GuestMemory::reuse`] before using the range again.
     pub fn release(&self, addr: u32, len: u32) {
+        if KEEP_PAGES.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Some((p, n)) = self.inner_pages(addr, len) {
             // SAFETY: a page-aligned range inside the block.
             unsafe { advise(p, n, false) };
@@ -318,7 +332,40 @@ unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows: reserved and committed in one call. Committed pages count against the system's
+/// commit limit (memory plus page file), but each is backed by a zero page only when first
+/// touched, as `mmap` above. The block's 64 KiB alignment also makes it usable as a Direct3D 12
+/// heap in place (`OpenExistingHeapFromAddress`), as the other systems import it.
+#[cfg(windows)]
+fn map(len: usize) -> io::Result<*mut u8> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: a new region anywhere; checked for failure below.
+    let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    if p.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(p.cast())
+}
+
+#[cfg(windows)]
+unsafe fn unmap(p: *mut u8, _len: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: the caller passes the start of a region from `map`.
+    unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
+}
+
+/// Freed guest ranges: the system may drop their pages instead of writing them to the page
+/// file; the next write brings a page back (its contents are not kept, as on macOS).
+#[cfg(windows)]
+unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
+    use windows_sys::Win32::System::Memory::{MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
+    if !reuse {
+        // SAFETY: the caller passes a page-aligned range inside a region from `map`.
+        unsafe { VirtualAlloc(p.cast(), len, MEM_RESET, PAGE_NOACCESS) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn map(len: usize) -> io::Result<*mut u8> {
     use std::alloc::{Layout, alloc_zeroed};
     let layout = Layout::from_size_align(len, BASE_ALIGN).expect("size overflow");
@@ -333,7 +380,7 @@ fn map(len: usize) -> io::Result<*mut u8> {
     Ok(p)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 unsafe fn unmap(p: *mut u8, len: usize) {
     use std::alloc::{Layout, dealloc};
     let layout = Layout::from_size_align(len, BASE_ALIGN).expect("size overflow");
@@ -341,7 +388,7 @@ unsafe fn unmap(p: *mut u8, len: usize) {
     unsafe { dealloc(p, layout) };
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 unsafe fn advise(_: *mut u8, _: usize, _: bool) {}
 
 #[cfg(test)]

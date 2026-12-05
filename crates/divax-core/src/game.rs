@@ -122,8 +122,11 @@ impl Layout {
     }
 
     /// The game program: inside [`Layout::app`], or the bare `bin/divax` of an install made
-    /// before the app existed.
+    /// before the app existed (and on Linux and Windows, where there is no app bundle).
     pub fn program(&self) -> PathBuf {
+        if !cfg!(target_os = "macos") {
+            return self.bin.join(if cfg!(windows) { "divax.exe" } else { "divax" });
+        }
         let program = self.app().join("Contents/MacOS/divax");
         let legacy = self.bin.join("divax");
         if !program.exists() && legacy.exists() {

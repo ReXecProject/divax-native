@@ -1,13 +1,20 @@
-//! Checks of the Metal renderer: `msl` translates and compiles every shader of a corpus, `compare`
-//! renders a dumped frame on the GPU and with the software renderer and compares the surfaces.
+//! Checks of the GPU renderers: `msl` (macOS) translates and compiles every shader of a corpus;
+//! `compare` renders a dumped frame on the GPU (Metal or Vulkan) and with the software renderer
+//! and compares the surfaces.
 
 use crate::{Dump, Options};
+#[cfg(target_os = "macos")]
 use divax_gfx::gxp::{Kind, Program};
+#[cfg(target_os = "macos")]
 use divax_gfx::stream::{Attribute, StreamLayout, VertexProgram};
-use divax_gfx::{msl, raster, usse::exec::Code};
+#[cfg(target_os = "macos")]
+use divax_gfx::{msl, usse::exec::Code};
+use divax_gfx::raster;
+#[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
+#[cfg(target_os = "macos")]
 /// `msl --root <dir of .gxp>`: translate and compile each; report what fails and why.
 pub fn translate(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
@@ -75,6 +82,7 @@ pub fn translate(args: &[String]) -> ExitCode {
 }
 
 /// A layout for a vertex program on its own: each attribute four floats, one after another.
+#[cfg(target_os = "macos")]
 fn layout(program: &Program) -> VertexProgram {
     let mut attributes = Vec::new();
     for p in &program.parameters {
@@ -126,7 +134,7 @@ pub fn compare(args: &[String]) -> ExitCode {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1)
         .clamp(1, 6);
-    let mut gpu = match divax_metal::Renderer::new() {
+    let mut gpu = match divax_gpu::Renderer::new() {
         Ok(g) => g,
         Err(e) => {
             eprintln!("{e}");
@@ -155,7 +163,7 @@ pub fn compare(args: &[String]) -> ExitCode {
         frame.draw_count(),
     );
     for (what, n) in &first.notes {
-        println!("  GPU notu ({n}): {what}");
+        println!("  GPU note ({n}): {what}");
     }
     let mut worst = 0;
     for address in gpu.surfaces() {
@@ -210,5 +218,137 @@ pub fn compare(args: &[String]) -> ExitCode {
         }
     }
     println!("  worst surface: {worst} pixels");
+    println!("  software notes: {}", reference.notes.len());
+    for (what, n) in &reference.notes {
+        println!("  software note ({n}): {what}");
+    }
     ExitCode::SUCCESS
+}
+
+/// `gpu-check [--dir <shader cache>]`: the Direct3D 12 path's shaders. Every shader variant the
+/// game's cache knows (and the seed list) goes from the console's program through the shared
+/// WGSL to HLSL, and on Windows through `d3dcompiler_47.dll`, with the adapter Direct3D 12 would
+/// use. The first check to run on a new Windows machine.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn gpu_check(args: &[String]) -> ExitCode {
+    use divax_gfx::gxp::Program;
+    use divax_gfx::raster::Store;
+    use divax_gfx::shader_cache::ShaderCache;
+    use divax_gfx::usse::exec::Code;
+    use std::collections::HashSet;
+    let dir = args
+        .windows(2)
+        .find(|w| w[0] == "--dir")
+        .map(|w| std::path::PathBuf::from(&w[1]))
+        .or_else(crate::shader_cache_dir);
+    #[cfg(windows)]
+    match divax_d3d12::adapter_info() {
+        Ok(info) => println!("Direct3D 12: {info}"),
+        Err(e) => println!("Direct3D 12: {e}"),
+    }
+    let Some(dir) = dir else {
+        eprintln!("no shader cache (install the game, or pass --dir)");
+        return ExitCode::from(2);
+    };
+    let cache = ShaderCache::open(&dir);
+    let store = cache.store();
+    let parse = |hash: u64| -> Result<(Program, Code), String> {
+        let bytes = store.program(hash).ok_or("program not in the cache")?;
+        let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
+        let code = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
+        Ok((program, code))
+    };
+    let check = |wgsl: Result<divax_gfx::wgsl::Function, String>,
+                 entry: &str,
+                 stage: naga::ShaderStage|
+     -> Result<(), String> {
+        let wgsl = wgsl?;
+        let (hlsl, _name) = divax_d3d12::hlsl::translate(&wgsl.source, entry, stage)?;
+        // `DIVAX_DUMP_HLSL=<dir>`: every translated shader, to read or to compile by hand.
+        if let Some(out) = std::env::var_os("DIVAX_DUMP_HLSL") {
+            let out = std::path::PathBuf::from(out);
+            let _ = std::fs::create_dir_all(&out);
+            let name = format!("{entry}-{:016x}.hlsl", divax_gfx::hash64(hlsl.as_bytes()));
+            let _ = std::fs::write(out.join(name), &hlsl);
+        }
+        #[cfg(windows)]
+        {
+            let profile = match stage {
+                naga::ShaderStage::Vertex => "vs_5_1",
+                _ => "ps_5_1",
+            };
+            divax_d3d12::compile(&hlsl, &_name, profile)?;
+        }
+        #[cfg(not(windows))]
+        let _ = hlsl;
+        Ok(())
+    };
+    let (mut done, mut missing) = (0usize, 0usize);
+    let mut failed: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let started = std::time::Instant::now();
+    for v in cache.variants(crate::SHADER_SEED) {
+        let vertex_key = format!("v{:016x}{:?}", v.vertex.hash, v.vertex.attributes);
+        if seen.insert(vertex_key) {
+            match parse(v.vertex.hash) {
+                Err(_) => missing += 1,
+                Ok((program, code)) => {
+                    match check(
+                        divax_gfx::wgsl::vertex(&program, &code, &v.vertex),
+                        "vmain",
+                        naga::ShaderStage::Vertex,
+                    ) {
+                        Ok(()) => done += 1,
+                        Err(e) => failed.push(format!("vertex {:016x}: {e}", v.vertex.hash)),
+                    }
+                }
+            }
+        }
+        if seen.insert(format!("f{:016x}/{}", v.fragment, v.natural)) {
+            match parse(v.fragment) {
+                Err(_) => missing += 1,
+                Ok((program, code)) => {
+                    match check(
+                        divax_gfx::wgsl::fragment(&program, &code, v.natural),
+                        "fmain",
+                        naga::ShaderStage::Fragment,
+                    ) {
+                        Ok(()) => done += 1,
+                        Err(e) => failed.push(format!("fragment {:016x}: {e}", v.fragment)),
+                    }
+                }
+            }
+        }
+    }
+    let show = ["vshow", "fshow"].iter().map(|entry| {
+        let stage = if entry.starts_with('v') {
+            naga::ShaderStage::Vertex
+        } else {
+            naga::ShaderStage::Fragment
+        };
+        divax_d3d12::hlsl::translate(divax_gfx::wgsl::SHOW, entry, stage).map(|_| ())
+    });
+    for (entry, r) in ["vshow", "fshow"].iter().zip(show) {
+        if let Err(e) = r {
+            failed.push(format!("{entry}: {e}"));
+        }
+    }
+    println!(
+        "{done} shaders {} in {:.1} s, {} failed, {missing} not in the cache yet",
+        if cfg!(windows) {
+            "translated to HLSL and compiled"
+        } else {
+            "translated to HLSL"
+        },
+        started.elapsed().as_secs_f32(),
+        failed.len()
+    );
+    for f in failed.iter().take(10) {
+        println!("  {f}");
+    }
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

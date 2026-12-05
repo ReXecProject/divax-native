@@ -5,18 +5,17 @@
 //! via `DIVAX_KEYS_FILE`, or pass already-decrypted `eboot.elf` and application directories
 //! directly to `analyze`, `recompile`, and `run`.
 //!
-//! `DIVAX_KEYS_FILE` may name a file or a folder, in any of the layouts keys are commonly kept in
-//! ([`KeySet::from_path`]):
+//! Keys are read from DivaX's own `key = value` file only ([`KeySet::from_path`]), which the
+//! user writes on their own machine:
 //!
-//! - DivaX's own `key = value` file: `pkg_rev2 = <hex>`, `npdrm_rev0 = <hex>`,
-//!   `self.<type>.<rev>.<min>.<max> = <key>:<iv>`.
-//! - C arrays, as in Vita3K's `pkg.h` or pkg2zip: `pkg_vita_2[] = { 0x.., ... }`.
-//! - Key registrations, as in Vita3K's `sce_utils.cpp` (`register_keys(KeyType::METADATA,
-//!   SceType::SELF, rev, "key", "iv", min, max, SelfType::APP)`, retail `case 0` only) or a
-//!   sceutils `keys.py` (`SCE_KEYS.register(KeyType.METADATA, SceType.SELF, ...)`).
-//! - Raw 16-byte files named `gpkg-key-<rev>`, as in wargio/vitakeys (package keys only).
+//! ```text
+//! pkg_rev2 = <32 hex digits>
+//! npdrm_rev0 = <32 hex digits>
+//! self.<type>.<rev>.<min>.<max> = <64 hex digits>:<32 hex digits>
+//! ```
 //!
-//! Several sources merge: package keys from one, SELF keys from another.
+//! `DIVAX_KEYS_FILE` names that file, or a folder holding a `keys.txt`. Several files merge into
+//! the data folder's `keys.txt` ([`add_to_file`]).
 
 use std::sync::OnceLock;
 
@@ -62,52 +61,31 @@ pub struct KeySet {
 
 type KeyStore = KeySet;
 
-/// The SELF types by the names key registrations use.
-const SELF_TYPES: &[(&str, u32)] = &[
-    ("NONE", 0),
-    ("KERNEL", 7),
-    ("APP", 8),
-    ("BOOT", 9),
-    ("SECURE", 0xB),
-    ("USER", 0xD),
-];
+/// The key file's name: in the data folder, and beside a package.
+pub const FILE_NAME: &str = "keys.txt";
 
-/// The most files, and the largest file, a folder search reads.
-const MAX_FILES: usize = 4000;
-const MAX_FILE_BYTES: u64 = 4 << 20;
+/// A key file is a few kilobytes; anything far larger is not one.
+const MAX_FILE_BYTES: u64 = 1 << 20;
 
 impl KeySet {
-    /// Keys from a file or a folder, in any of the layouts in the module documentation. A file
-    /// that does not hold every kind of key is completed from the files around it (its folder,
-    /// or the Vita3K checkout it is part of).
+    /// Keys from a DivaX key file, or from the `keys.txt` in a folder.
     pub fn from_path(path: &std::path::Path) -> std::io::Result<Self> {
-        let mut keys = Self::default();
         if path.is_dir() {
-            keys.read_dir(path, 0, &mut 0);
-            return Ok(keys);
+            return Self::from_file(&path.join(FILE_NAME));
         }
-        keys.read_file(path)?;
-        if !keys.is_complete() {
-            for dir in path.ancestors().skip(1).take(6) {
-                if dir.join("vita3k/packages/src/sce_utils.cpp").is_file() {
-                    keys.read_dir(&dir.join("vita3k/packages"), 0, &mut 0);
-                    break;
-                }
-            }
-        }
-        // Its own folder too (not the folders inside): a key folder kept as several files.
-        if !keys.is_complete()
-            && let Some(dir) = path.parent()
-        {
-            keys.read_dir(dir, 6, &mut 0);
-        }
-        Ok(keys)
+        Self::from_file(path)
     }
 
-    /// Keys from one file only, without looking around it.
+    /// Keys from one DivaX key file.
     pub fn from_file(path: &std::path::Path) -> std::io::Result<Self> {
+        if std::fs::metadata(path)?.len() > MAX_FILE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too large for a key file",
+            ));
+        }
         let mut keys = Self::default();
-        keys.read_file(path)?;
+        keys.read_text(&std::fs::read_to_string(path)?);
         Ok(keys)
     }
 
@@ -244,58 +222,9 @@ impl KeySet {
         }
     }
 
-    fn read_dir(&mut self, dir: &std::path::Path, depth: usize, seen: &mut usize) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            if *seen >= MAX_FILES {
-                return;
-            }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with('.') || name == "target" || name == "node_modules" {
-                continue;
-            }
-            if path.is_dir() {
-                if depth < 6 {
-                    self.read_dir(&path, depth + 1, seen);
-                }
-                continue;
-            }
-            *seen += 1;
-            let _ = self.read_file(&path);
-        }
-    }
-
-    fn read_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let size = std::fs::metadata(path)?.len();
-        if size > MAX_FILE_BYTES {
-            return Ok(());
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        // wargio/vitakeys: one raw key per file.
-        if let Some(rev) = name.strip_prefix("gpkg-key-")
-            && let Ok(rev) = rev.parse::<u64>()
-        {
-            if let Ok(bytes) = <[u8; 16]>::try_from(std::fs::read(path)?.as_slice()) {
-                self.set_pkg(rev, bytes);
-            }
-            return Ok(());
-        }
-        let bytes = std::fs::read(path)?;
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            self.read_text(text);
-        }
-        Ok(())
-    }
-
-    /// Every layout of key text this knows.
+    /// Keys from the text of a DivaX key file.
     pub fn read_text(&mut self, text: &str) {
         self.read_key_values(text);
-        self.read_c_arrays(text);
-        self.read_registrations(text);
     }
 
     fn read_key_values(&mut self, text: &str) {
@@ -346,113 +275,6 @@ impl KeySet {
         }
     }
 
-    /// `pkg_vita_<rev>[] = { 0x.., ... }` (Vita3K's `pkg.h`, pkg2zip).
-    fn read_c_arrays(&mut self, text: &str) {
-        let mut rest = text;
-        while let Some(at) = rest.find("pkg_vita_") {
-            rest = &rest[at + "pkg_vita_".len()..];
-            let Some(rev) = rest.chars().next().and_then(|c| c.to_digit(10)) else {
-                continue;
-            };
-            let (Some(open), Some(close)) = (rest.find('{'), rest.find('}')) else {
-                break;
-            };
-            // The array must follow its name: `pkg_vita_2[] = {`.
-            if open > close || rest[..open].contains(';') {
-                continue;
-            }
-            let bytes: Vec<u8> = rest[open + 1..close]
-                .split(',')
-                .filter_map(|b| parse_u64(b).and_then(|v| u8::try_from(v).ok()))
-                .collect();
-            if let Ok(key) = <[u8; 16]>::try_from(bytes.as_slice()) {
-                self.set_pkg(u64::from(rev), key);
-            }
-        }
-    }
-
-    /// `register_keys(...)` (Vita3K) and `.register(...)` (sceutils) calls for SELF keys.
-    fn read_registrations(&mut self, text: &str) {
-        // Vita3K registers retail keys under `case 0:` and prototype keys under `case 1:`.
-        let text = match (text.find("case 0:"), text.find("case 1:")) {
-            (Some(retail), Some(proto)) if retail < proto && text.contains("register_keys(") => {
-                &text[..proto]
-            }
-            _ => text,
-        };
-        for call in ["register_keys(", ".register("] {
-            let mut rest = text;
-            while let Some(at) = rest.find(call) {
-                rest = &rest[at + call.len()..];
-                let Some(end) = rest.find(')') else {
-                    break;
-                };
-                self.read_registration(&rest[..end]);
-            }
-        }
-    }
-
-    fn read_registration(&mut self, args: &str) {
-        let args: Vec<&str> = args
-            .split(',')
-            .map(|a| a.split("//").next().unwrap_or("").trim())
-            .filter(|a| !a.is_empty())
-            .collect();
-        // Positional first; sceutils may name the last three.
-        let named = |name: &str, index: usize| -> Option<&str> {
-            args.iter()
-                .find_map(|a| {
-                    a.split_once('=')
-                        .filter(|(k, _)| k.trim() == name)
-                        .map(|(_, v)| v.trim())
-                })
-                .or_else(|| args.get(index).copied().filter(|a| !a.contains('=')))
-        };
-        let (Some(kind), Some(sce), Some(rev), Some(key), Some(iv)) = (
-            named("keytype", 0),
-            named("scetype", 1),
-            named("keyrev", 2),
-            named("key", 3),
-            named("iv", 4),
-        ) else {
-            return;
-        };
-        if !sce.ends_with("SELF") {
-            return;
-        }
-        let Some(rev) = parse_u64(rev) else {
-            return;
-        };
-        let min = named("minver", 5).and_then(parse_u64).unwrap_or(0);
-        let max = named("maxver", 6).and_then(parse_u64).unwrap_or(u64::MAX);
-        let self_type = named("selftype", 7)
-            .and_then(|t| {
-                let name = t.rsplit(['.', ':']).next()?;
-                SELF_TYPES.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
-            })
-            .unwrap_or(0);
-        if kind.ends_with("NPDRM") {
-            if let Some(key) = decode_hex::<16>(unquote(key)) {
-                self.set_npdrm(rev, key);
-            }
-        } else if kind.ends_with("METADATA")
-            && let (Some(key), Some(iv)) = (
-                decode_hex::<32>(unquote(key)),
-                decode_hex::<16>(unquote(iv)),
-            )
-        {
-            self.add_self(
-                self_type,
-                MetadataKey {
-                    key_revision: rev as u8,
-                    min_version: min,
-                    max_version: max,
-                    key,
-                    iv,
-                },
-            );
-        }
-    }
 }
 
 fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
@@ -477,7 +299,7 @@ fn parse_u64(s: &str) -> Option<u64> {
     }
 }
 
-/// Add the keys at `from` (any layout [`KeySet::from_path`] reads) to the DivaX key file `to`,
+/// Add the keys at `from` (a key file, or a folder with one: [`KeySet::from_path`]) to the DivaX key file `to`,
 /// keeping the keys already there, and return them all. The file is readable by its owner only.
 pub fn add_to_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<KeySet> {
     let mut keys = if to.is_file() {
@@ -500,10 +322,6 @@ pub fn add_to_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Res
     }
     std::fs::rename(&temp, to)?;
     Ok(keys)
-}
-
-fn unquote(s: &str) -> &str {
-    s.trim_matches(|c| c == '"' || c == '\'')
 }
 
 fn load_store() -> KeyStore {
@@ -616,101 +434,37 @@ mod tests {
     }
 
     #[test]
-    fn reads_c_arrays() {
-        let bytes = (0..16)
-            .map(|i| format!("0x{i:02X}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut keys = KeySet::default();
-        keys.read_text(&format!(
-            "static const uint8_t pkg_psp_key[] = {{ 0x01 }};\n\
-             const uint8_t pkg_vita_2[] = {{ {bytes} }};\n\
-             const uint8_t pkg_vita_4[] = {{ {bytes} }};\n"
-        ));
-        assert_eq!(keys.package_revisions(), [2, 4]);
-        assert_eq!(keys.pkg_rev2.unwrap()[15], 15);
-    }
-
-    #[test]
-    fn reads_vita3k_registrations_but_not_prototype_keys() {
-        let call = |kind: &str, rev: u8, key: &str, ty: &str| {
-            format!(
-                "SCE_KEYS.register_keys(\n KeyType::{kind},\n SceType::SELF,\n {rev},\n \"{key}\",\n \"{}\",\n 0x00000000000,\n 0x36300000000ULL,\n SelfType::{ty});\n",
-                fake(0x22, 16)
-            )
-        };
-        let text = format!(
-            "switch (type) {{\n case 0:\n{}{}{}  break;\n case 1:\n{}}}",
-            call("METADATA", 0, &fake(0x11, 32), "APP"),
-            call("METADATA", 1, &fake(0x12, 32), "KERNEL"),
-            call("NPDRM", 0, &fake(0x13, 16), "APP"),
-            call("METADATA", 5, &fake(0x14, 32), "APP"),
-        );
-        let mut keys = KeySet::default();
-        keys.read_text(&text);
-        assert_eq!(keys.self_key_count(), 2);
-        assert_eq!(keys.self_keys[0].0, 8);
-        assert_eq!(keys.self_keys[1].0, 7);
-        assert_eq!(keys.self_keys[0].1.max_version, 0x363_0000_0000);
-        assert_eq!(keys.npdrm_rev0, Some([0x13; 16]));
-        assert!(keys.decrypts_programs());
-    }
-
-    #[test]
-    fn reads_sceutils_registrations_with_named_arguments() {
-        let mut keys = KeySet::default();
-        keys.read_text(&format!(
-            "SCE_KEYS.register(KeyType.METADATA, SceType.SELF, 0, '{}', '{}', minver=0x01000000000, maxver=0x03650000000, selftype=SelfType.APP)\n\
-             SCE_KEYS.register(KeyType.NPDRM, SceType.SELF, 1, '{}', '{}', selftype=SelfType.APP)\n\
-             SCE_KEYS.register(KeyType.METADATA, SceType.SPKG, 0, '{}', '{}')\n",
-            fake(0x31, 32),
-            fake(0x32, 16),
-            fake(0x33, 16),
-            fake(0x34, 16),
-            fake(0x35, 32),
-            fake(0x36, 16),
-        ));
-        assert_eq!(keys.self_key_count(), 1);
-        let (ty, key) = &keys.self_keys[0];
-        assert_eq!(
-            (*ty, key.min_version, key.max_version),
-            (8, 0x01000000000, 0x03650000000)
-        );
-        assert_eq!(keys.npdrm_rev1, Some([0x33; 16]));
-    }
-
-    #[test]
-    fn reads_a_key_folder_and_merges_sources() {
-        let dir = scratch("folder");
-        std::fs::write(dir.join("gpkg-key-2"), [0x41u8; 16]).unwrap();
-        std::fs::write(dir.join("gpkg-key-3"), [0x42u8; 15]).unwrap(); // wrong size: ignored
-        std::fs::write(dir.join("index-key-100"), [0u8; 32]).unwrap();
-        let packages = KeySet::from_path(&dir).unwrap();
-        assert_eq!(packages.package_revisions(), [2]);
-        assert!(!packages.is_complete());
-
-        let file = dir.join("keys.txt");
+    fn reads_a_key_file_or_its_folder_and_merges() {
+        let dir = scratch("file");
+        let file = dir.join(FILE_NAME);
         std::fs::write(
             &file,
             format!(
-                "npdrm_rev0 = {}\nself.0x8.0.0x0.0xffffffffffffffff = {}:{}\n",
+                "# mine\nnpdrm_rev0 = {}\nself.0x8.0.0x0.0xffffffffffffffff = {}:{}\n",
                 fake(0x51, 16),
                 fake(0x52, 32),
                 fake(0x53, 16)
             ),
         )
         .unwrap();
-        // A file that is not complete is completed from its folder.
-        let all = KeySet::from_path(&file).unwrap();
-        assert!(all.is_complete());
+        let all = KeySet::from_path(&dir).unwrap();
+        assert!(all.decrypts_programs() && !all.is_complete());
         // Written out and read back, nothing is lost.
         let mut again = KeySet::default();
         again.read_text(&all.to_text());
         assert_eq!(again.to_text(), all.to_text());
+        let packages = {
+            let mut k = KeySet::default();
+            k.read_text(&format!("pkg_rev2 = {}\n", fake(0x41, 16)));
+            k
+        };
         let mut merged = KeySet::from_file(&file).unwrap();
         merged.merge(&packages);
         merged.merge(&packages);
-        assert_eq!(merged.to_text(), all.to_text());
+        assert!(merged.is_complete());
+        // Other layouts are not read.
+        std::fs::write(&file, "const uint8_t pkg_vita_2[] = { 0x01 };\n").unwrap();
+        assert!(KeySet::from_file(&file).unwrap().package_revisions().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

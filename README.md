@@ -44,7 +44,8 @@ ordinary Mac program.
 
 ## Requirements
 
-- A Mac with Apple Silicon (M1 or newer), macOS 13 or newer
+- A Mac with Apple Silicon (M1 or newer), macOS 13 or newer, **or** an x86-64 Linux PC with a
+  Vulkan 1.3 GPU and glibc 2.34 or newer ([Linux](docs/linux.md))
 - About 11 GB of free space while installing (under 3 GB afterwards)
 - An internet connection the first time (to download the build tools)
 - Your own files:
@@ -53,7 +54,7 @@ ordinary Mac program.
 | :--- | :--- |
 | `.pkg` | *Project DIVA X*, European release, version 1.00 (`PCSB01007`) |
 | `work.bin` | The licence for that package |
-| `keys.txt` | Your decryption keys. Put it next to the `.pkg`; Vita3K, pkg2zip and sceutils key files work as they are ([Keys](docs/installing.md#keys)). |
+| `keys.txt` | Your decryption keys, in DivaX's key file layout. Put it next to the `.pkg` ([Keys](docs/installing.md#keys)). |
 
 ## Getting started
 
@@ -114,8 +115,8 @@ Saves are backed up after every session, and you can restore one from the Librar
 | Platform | Status |
 | :--- | :--- |
 | macOS (Apple Silicon) | ✅ Available |
-| Windows | 🛠 Planned |
-| Linux | 🛠 Planned |
+| Windows | 🛠 In progress: Direct3D 12 ([Windows](docs/windows.md)) |
+| Linux (x86-64, Vulkan) | 🧪 Preview: one AppImage ([Linux](docs/linux.md)) |
 | Android | 🛠 Planned |
 | iOS | 🛠 Planned |
 
@@ -144,6 +145,7 @@ git clone https://github.com/ReXecProject/divax-native.git
 cd divax-native
 ./scripts/bundle-macos.sh          # builds "target/DivaX Native.app"
 open "target/DivaX Native.app"
+./scripts/bundle-linux.sh          # on Linux: builds target/appimage/DivaX_Native-…-x86_64.AppImage
 ```
 
 You need Rust 1.88 or newer. Run the tests with `cargo test --workspace --release`.
@@ -157,7 +159,6 @@ against what they document and how they behave:
   system's behaviour throughout. That includes module semantics and error codes (kernel, I/O, GXM,
   AppUtil, common dialogs, video decoding, JPEG), relocation and module loading, the GXP shader
   format and USSE instruction encodings, the hardware constant bank and SELF structures.
-  `tools/keys_from_vita3k.py` reads keys from a local Vita3K checkout on your own machine.
 - **[vitasdk](https://github.com/vitasdk)** and **vita-toolchain**: `sce-elf.h` (relocation and
   import formats) and `self.h`.
 - **[TeamMolecule's sceutils](https://github.com/TeamMolecule/sceutils)**: SELF and package

@@ -2188,7 +2188,9 @@ impl<'a, 'm> Emitter<'a, 'm> {
                     format!("let z{i:x} = {}; set_s(c, {n}, z{i:x});", r(*rt))
                 }
             }
-            Insn::Neon { op, .. } => match simd(op, i) {
+            // Host vectors only where the host has Advanced SIMD itself (the program is compiled
+            // where this runs); elsewhere every form goes through the runtime's interpreter.
+            Insn::Neon { op, .. } => match simd(op, i).filter(|_| cfg!(target_arch = "aarch64")) {
                 Some(text) => text,
                 None => {
                     let form = format!("{op:?}");

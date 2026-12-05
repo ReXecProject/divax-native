@@ -8,9 +8,9 @@
 use divax_rt::GuestMemory;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub(crate) const SCE_ERROR_ERRNO_ENOENT: u32 = 0x8001_0002;
 pub(crate) const SCE_ERROR_ERRNO_EBADF: u32 = 0x8001_0009;
@@ -43,9 +43,16 @@ const SCE_SO_IFREG: u32 = 0x0020;
 const STAT_SIZE: u32 = 88;
 
 enum Fd {
+    /// An open file. Reads and writes are positional, outside the table's lock: one thread's
+    /// slow read (an SD card, a hard disk) never holds up another thread's I/O. The position is
+    /// kept here, not by the system.
     File {
-        file: File,
+        file: Arc<File>,
         path: String,
+        position: u64,
+        /// Read-only (`app0:`): its reads go into the read profile ([`crate::prefetch`]).
+        profiled: bool,
+        append: bool,
     },
     Dir {
         entries: Vec<(String, PathBuf)>,
@@ -73,10 +80,23 @@ fn io() -> MutexGuard<'static, Io> {
     .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Mount a host folder as a read-only device (`app0:`).
+/// Mount a host folder as a read-only device (`app0:`). Its files are read ahead from what
+/// earlier runs read ([`crate::prefetch`]).
 pub(crate) fn mount(device: &str, root: &Path) {
     io().devices
         .insert(device.to_string(), (root.to_path_buf(), false));
+    if device == "app0:" {
+        crate::prefetch::start(device, root);
+        if trace() {
+            // Every 2 s: how much the game read and how long it waited for the disk.
+            let _ = std::thread::Builder::new().name("divax-io-trace".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if let Some(line) = stats::take() {
+                    eprintln!("[io] {line}");
+                }
+            });
+        }
+    }
 }
 
 /// Mount a host folder as a writable device (`ux0:`, `savedata0:`), creating it if needed.
@@ -185,8 +205,11 @@ fn open_path(path: &str, flags: u32) -> Result<u32, u32> {
     }
     let file = options.open(&host).map_err(|e| error_code(&e))?;
     Ok(new_fd(Fd::File {
-        file,
+        file: Arc::new(file),
         path: path.to_string(),
+        position: 0,
+        profiled: !writable,
+        append: flags & SCE_O_APPEND != 0,
     }))
 }
 
@@ -201,74 +224,141 @@ pub(crate) fn close_file(fd: u32) -> u32 {
     }
 }
 
-fn with_file<T>(fd: u32, f: impl FnOnce(&mut File) -> Result<T, u32>) -> Result<T, u32> {
-    let mut io = io();
-    match io.fds.get_mut(&fd) {
-        Some(Fd::File { file, .. }) => f(file),
+/// What a read or write needs of an open file, taken under the table's lock and used outside it.
+struct Open {
+    file: Arc<File>,
+    path: String,
+    position: u64,
+    profiled: bool,
+    append: bool,
+}
+
+fn open_fd(fd: u32) -> Result<Open, u32> {
+    match io().fds.get(&fd) {
+        Some(Fd::File {
+            file,
+            path,
+            position,
+            profiled,
+            append,
+        }) => Ok(Open {
+            file: file.clone(),
+            path: path.clone(),
+            position: *position,
+            profiled: *profiled,
+            append: *append,
+        }),
         _ => Err(SCE_ERROR_ERRNO_EBADF),
     }
 }
 
-fn read_into(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u64>) -> u32 {
-    // Straight into guest memory: no buffer, no copy.
-    let Some(bytes) = mem.slice_mut(buf, size) else {
-        return SCE_ERROR_ERRNO_EINVAL;
-    };
-    let result = with_file(fd, |file| {
-        if let Some(offset) = at {
-            // pread leaves the file position alone.
-            let saved = file.stream_position().map_err(|e| error_code(&e))?;
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|e| error_code(&e))?;
-            let n = read_full(file, bytes);
-            file.seek(SeekFrom::Start(saved))
-                .map_err(|e| error_code(&e))?;
-            n
-        } else {
-            read_full(file, bytes)
-        }
-    });
-    result.map_or_else(|code| code, |n| n as u32)
+/// Move file `fd`'s position to `to` (if it is still open).
+fn set_position(fd: u32, to: u64) {
+    if let Some(Fd::File { position, .. }) = io().fds.get_mut(&fd) {
+        *position = to;
+    }
 }
 
-fn read_full(file: &mut File, bytes: &mut [u8]) -> Result<usize, u32> {
+/// `DIVAX_TRACE_IO`: reads slower than this are printed with their time.
+const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Read into `bytes` at `offset` until it is full or the file ends.
+fn read_full_at(open: &Open, bytes: &mut [u8], offset: u64) -> Result<usize, u32> {
+    if open.profiled {
+        crate::prefetch::read_start();
+    }
+    let started = std::time::Instant::now();
     let mut done = 0;
+    let mut result = Ok(());
     while done < bytes.len() {
-        match file.read(&mut bytes[done..]) {
+        match crate::platform::read_at(&open.file, &mut bytes[done..], offset + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(error_code(&e)),
+            Err(e) => {
+                result = Err(error_code(&e));
+                break;
+            }
         }
     }
-    Ok(done)
+    if open.profiled {
+        crate::prefetch::read_end();
+        crate::prefetch::note(&open.path, offset, done as u64);
+    }
+    let took = started.elapsed();
+    stats::read(done as u64, took);
+    if trace() && took >= SLOW_READ {
+        eprintln!(
+            "[io] slow read {} {} KiB at {offset}: {:.1} ms ({})",
+            open.path,
+            bytes.len() >> 10,
+            took.as_secs_f32() * 1000.0,
+            std::thread::current().name().unwrap_or("?")
+        );
+    }
+    result.map(|()| done)
+}
+
+/// Counts of the game's reads, for the I/O summary `DIVAX_TRACE_IO` prints.
+pub(crate) mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    static READS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static MICROS: AtomicU64 = AtomicU64::new(0);
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    static WORST: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn read(bytes: u64, took: Duration) {
+        let us = took.as_micros() as u64;
+        READS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(bytes, Relaxed);
+        MICROS.fetch_add(us, Relaxed);
+        if took >= super::SLOW_READ {
+            SLOW.fetch_add(1, Relaxed);
+        }
+        WORST.fetch_max(us, Relaxed);
+    }
+
+    /// "N reads, M MiB, T s in all, S slower than 8 ms, worst W ms", since the last call.
+    pub(crate) fn take() -> Option<String> {
+        let reads = READS.swap(0, Relaxed);
+        if reads == 0 {
+            return None;
+        }
+        Some(format!(
+            "{reads} reads, {:.1} MiB, {:.2} s reading, {} slower than {} ms, worst {:.1} ms",
+            BYTES.swap(0, Relaxed) as f64 / 1048576.0,
+            MICROS.swap(0, Relaxed) as f64 / 1e6,
+            SLOW.swap(0, Relaxed),
+            super::SLOW_READ.as_millis(),
+            WORST.swap(0, Relaxed) as f64 / 1000.0
+        ))
+    }
 }
 
 /// Read up to `size` bytes of file `fd` at its position into guest memory at `buf`: the count
-/// read, or an error code.
+/// read, or an error code. Straight into guest memory: no buffer, no copy.
 pub(crate) fn read_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32) -> u32 {
-    read_into(mem, fd, buf, size, None)
+    let Some(bytes) = mem.slice_mut(buf, size) else {
+        return SCE_ERROR_ERRNO_EINVAL;
+    };
+    let result = open_fd(fd).and_then(|open| {
+        let n = read_full_at(&open, bytes, open.position)?;
+        set_position(fd, open.position + n as u64);
+        Ok(n)
+    });
+    result.map_or_else(|code| code, |n| n as u32)
 }
 
 /// Read up to `size` bytes at `offset` of file `fd` into guest memory at `buf`, leaving the file
 /// position alone: the count read, or an error code.
 pub(crate) fn pread_file(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, offset: u64) -> u32 {
-    use std::os::unix::fs::FileExt;
     let Some(bytes) = mem.slice_mut(buf, size) else {
         return SCE_ERROR_ERRNO_EINVAL;
     };
-    let result = with_file(fd, |file| {
-        let mut done = 0;
-        while done < bytes.len() {
-            match file.read_at(&mut bytes[done..], offset + done as u64) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(error_code(&e)),
-            }
-        }
-        Ok(done)
-    });
+    let result = open_fd(fd).and_then(|open| read_full_at(&open, bytes, offset));
     result.map_or_else(|code| code, |n| n as u32)
 }
 
@@ -276,20 +366,27 @@ fn write_from(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u6
     let Some(bytes) = mem.read_bytes(buf, size) else {
         return SCE_ERROR_ERRNO_EINVAL;
     };
-    let result = with_file(fd, |file| {
-        let saved = match at {
-            Some(offset) => {
-                let saved = file.stream_position().map_err(|e| error_code(&e))?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|e| error_code(&e))?;
-                Some(saved)
+    let result = open_fd(fd).and_then(|open| {
+        if open.append && at.is_none() {
+            // Appends go to the end, wherever that is now.
+            let mut file: &File = &open.file;
+            file.write_all(&bytes).map_err(|e| error_code(&e))?;
+            let end = open.file.metadata().map_err(|e| error_code(&e))?.len();
+            set_position(fd, end);
+            return Ok(bytes.len() as u32);
+        }
+        let offset = at.unwrap_or(open.position);
+        let mut done = 0;
+        while done < bytes.len() {
+            match crate::platform::write_at(&open.file, &bytes[done..], offset + done as u64) {
+                Ok(0) => return Err(SCE_ERROR_ERRNO_EINVAL),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(error_code(&e)),
             }
-            None => None,
-        };
-        file.write_all(&bytes).map_err(|e| error_code(&e))?;
-        if let Some(saved) = saved {
-            file.seek(SeekFrom::Start(saved))
-                .map_err(|e| error_code(&e))?;
+        }
+        if at.is_none() {
+            set_position(fd, offset + done as u64);
         }
         Ok(bytes.len() as u32)
     });
@@ -359,14 +456,16 @@ pub(crate) fn write_guest_file(path: &str, bytes: &[u8]) -> bool {
 
 /// Move file `fd`'s position: the new position, or an error code sign-extended to 64 bits.
 pub(crate) fn seek_file(fd: u32, offset: i64, whence: u32) -> u64 {
-    let result = with_file(fd, |file| {
-        let from = match whence {
-            0 => SeekFrom::Start(offset.max(0) as u64),
-            1 => SeekFrom::Current(offset),
-            2 => SeekFrom::End(offset),
+    let result = open_fd(fd).and_then(|open| {
+        let base = match whence {
+            0 => 0,
+            1 => open.position as i64,
+            2 => open.file.metadata().map_err(|e| error_code(&e))?.len() as i64,
             _ => return Err(SCE_ERROR_ERRNO_EINVAL),
         };
-        file.seek(from).map_err(|e| error_code(&e))
+        let to = base.checked_add(offset).filter(|&p| p >= 0).ok_or(SCE_ERROR_ERRNO_EINVAL)?;
+        set_position(fd, to as u64);
+        Ok(to as u64)
     });
     match result {
         Ok(position) => position,

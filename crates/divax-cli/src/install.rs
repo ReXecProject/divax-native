@@ -95,7 +95,7 @@ pub fn install(request: &Request) -> Result<(), String> {
     }
     if keys::pkg_vita_key(info.key_type).is_none() {
         return Err(format!(
-            "No package key for revision {}. Put your keys.txt next to the package or in the data folder, or add one with `divaxctl keys <file or folder> --save`.",
+            "No package key for revision {}. Put your keys.txt next to the package or in the data folder, or pass it with `--keys <file>`.",
             info.key_type
         ));
     }
@@ -103,11 +103,16 @@ pub fn install(request: &Request) -> Result<(), String> {
         && let Ok(found) = keys::KeySet::from_path(Path::new(&file))
         && !found.decrypts_programs()
     {
-        return Err("The keys open the package but not the game's programs: SELF and NPDRM keys are missing (key folders such as vitakeys have package keys only). Add them with `divaxctl keys <file or folder> --save`.".into());
+        return Err("The keys open the package but not the game's programs: SELF and NPDRM keys are missing from your keys.txt.".into());
     }
     let cargo = toolchain(&paths)?;
     if !toolchain::developer_tools() {
-        return Err("Apple's developer tools are missing. Open the launcher to set them up, or run `divaxctl setup`.".into());
+        return Err(if cfg!(target_os = "macos") {
+            "Apple's developer tools are missing. Open the launcher to set them up, or run `divaxctl setup`."
+        } else {
+            "No linker is set up. Open the launcher to set it up, or run `divaxctl setup`."
+        }
+        .into());
     }
     {
         // The raw tree and the decrypted tree exist together for a while, then the build.
@@ -251,6 +256,7 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
 /// The game's `Info.plist`. The games category is what lets macOS turn Game Mode on (full
 /// screen only): the CPU and GPU go to the game first, and Bluetooth controllers and AirPods get
 /// a faster polling rate.
+#[cfg(target_os = "macos")]
 const GAME_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -272,7 +278,27 @@ const GAME_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>
 "#;
 
+/// Put the built program into `bin/divax` (Linux, Windows).
+#[cfg(not(target_os = "macos"))]
+fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
+    let program = layout.program();
+    std::fs::create_dir_all(&layout.bin).map_err(|e| e.to_string())?;
+    // A new file renamed over the old one: a running copy keeps its own.
+    let staged = program.with_extension("new");
+    std::fs::copy(built, &staged).map_err(|e| format!("{}: {e}", built.display()))?;
+    std::fs::rename(&staged, &program).map_err(|e| e.to_string())?;
+    // The libraries DivaX carries, in `bin/lib`, where the program looks first.
+    let libraries = Paths::resolve().components.join("lib");
+    if libraries.is_dir() {
+        let to = layout.bin.join("lib");
+        let _ = std::fs::remove_dir_all(&to);
+        game::copy_tree(&libraries, &to).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Put the built program into `bin/DivaX.app` and sign the app (ad hoc).
+#[cfg(target_os = "macos")]
 fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
     let app = layout.app();
     let macos = app.join("Contents/MacOS");
@@ -314,6 +340,7 @@ fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
 }
 
 /// The launcher's icon, when this runs from inside `DivaX Native.app`.
+#[cfg(target_os = "macos")]
 fn app_icon() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let icon = exe.parent()?.parent()?.join("Resources/AppIcon.icns");
@@ -431,11 +458,12 @@ fn decrypt_selfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> 
 }
 
 /// Packages cargo will compile for the generated program, for the progress bar.
-fn crate_count(cargo: &Toolchain, manifest: &Path) -> usize {
-    let out = cargo
-        .cargo()
+fn crate_count(cargo: &Toolchain, settings: &toolchain::BuildSettings, manifest: &Path) -> usize {
+    let mut command = cargo.cargo();
+    command.arg("tree");
+    settings.apply(&mut command);
+    let out = command
         .args([
-            "tree",
             "--offline",
             "--prefix",
             "none",
@@ -469,11 +497,26 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
     {
         let _ = std::fs::copy(runtime.join("Cargo.lock"), &lock);
     }
+    let paths = Paths::resolve();
+    if cfg!(target_os = "linux") && toolchain::system_cc().is_none() {
+        // Kept in step with this divaxctl: the files are small.
+        toolchain::prepare_linker(&paths)?;
+    }
+    let settings = toolchain::BuildSettings::new(
+        &paths,
+        cargo,
+        toolchain::runtime_source(&paths).as_deref(),
+    );
+    if !settings.summary.is_empty() {
+        eprintln!("building for {}", settings.summary);
+    }
     progress(5, 0.0, "counting dependencies");
-    let total = crate_count(cargo, &manifest);
-    let mut child = cargo
-        .cargo()
-        .args(["build", "--release", "--offline", "--bin", "divax", "-j"])
+    let total = crate_count(cargo, &settings, &manifest);
+    let mut command = cargo.cargo();
+    command.arg("build");
+    settings.apply(&mut command);
+    let mut child = command
+        .args(["--release", "--offline", "--bin", "divax", "-j"])
         .arg(jobs.max(1).to_string())
         .arg("--manifest-path")
         .arg(&manifest)

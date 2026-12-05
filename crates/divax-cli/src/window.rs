@@ -3,8 +3,9 @@
 //! than the game held up), and the window on the main thread, where macOS wants it. The keyboard
 //! is the console's controller.
 //!
-//! On macOS frames are drawn by the GPU, straight into the window; elsewhere, and with
-//! `--software`, by the reference renderer, which is far slower.
+//! Frames are drawn by the GPU straight into the window: Metal on macOS, Vulkan on Linux
+//! (`divax-gpu` picks). Without a GPU renderer, and with `--software`, the reference renderer
+//! draws them, far slower.
 
 use divax_boot::capture::LiveFrame;
 use divax_boot::devices;
@@ -14,7 +15,6 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
-#[cfg(target_os = "macos")]
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -65,9 +65,8 @@ struct Picture {
 }
 
 /// What the window tells the renderer that draws into it.
-#[cfg(target_os = "macos")]
 enum Target {
-    Layer(divax_metal::WindowLayer),
+    Layer(divax_gpu::WindowLayer),
     Size(u32, u32),
 }
 
@@ -120,14 +119,12 @@ fn blit(picture: &Picture, buffer: &mut [u32], window: (u32, u32)) {
 
 enum Screen {
     Software(Surface<OwnedDisplayHandle, Rc<Window>>),
-    #[cfg(target_os = "macos")]
     Gpu(Sender<Target>),
 }
 
 /// How [`App`] makes its [`Screen`].
 enum Backend {
     Software(Context<OwnedDisplayHandle>),
-    #[cfg(target_os = "macos")]
     Gpu(Sender<Target>),
 }
 
@@ -137,17 +134,10 @@ impl Backend {
             Backend::Software(context) => Surface::new(context, window.clone())
                 .map(Screen::Software)
                 .map_err(|e| e.to_string()),
-            #[cfg(target_os = "macos")]
             Backend::Gpu(send) => {
-                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                let handle = window.window_handle().map_err(|e| e.to_string())?;
-                let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                    return Err("not an AppKit window".into());
-                };
-                // SAFETY: the handle's view lives as long as the window, and winit calls this on
-                // the main thread.
-                let layer = unsafe { divax_metal::WindowLayer::attach(handle.ns_view) }
-                    .ok_or("no Metal device")?;
+                // SAFETY: the window lives as long as the app (the process ends with it), and
+                // winit calls this on the main thread.
+                let layer = unsafe { divax_gpu::attach(&**window) }?;
                 let size = window.inner_size();
                 layer.resize(size.width, size.height);
                 send.send(Target::Layer(layer))
@@ -298,6 +288,19 @@ impl ApplicationHandler<Event> for App {
                 if let Some(last) = self.last.replace(now) {
                     let step = (now - last).as_secs_f32();
                     self.pace += (step - self.pace) * 0.1;
+                    // With `DIVAX_LOG_FPS`: every frame that came more than 1.6 frames after the
+                    // one before (a hitch you can see), with what drawing it cost.
+                    if self.log_fps && step > 1.6 * self.pace.max(1.0 / 120.0) && step > 0.024 {
+                        let waits = divax_gpu::last_waits().map_or(String::new(), |(gpu, image)| {
+                            format!(", of which {gpu:.1} ms waiting for the GPU and {image:.1} ms for an image")
+                        });
+                        eprintln!(
+                            "[window] hitch: frame {} came {:.1} ms after the one before (drawn in {:.1} ms{waits})",
+                            shown.frame,
+                            step * 1000.0,
+                            shown.seconds * 1000.0
+                        );
+                    }
                 }
                 if let Some((window, _)) = &self.screen {
                     let fps = 1.0 / self.pace.max(0.001);
@@ -348,7 +351,6 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Resized(_size) => match &self.screen {
                 Some((window, Screen::Software(_))) => window.request_redraw(),
-                #[cfg(target_os = "macos")]
                 Some((_, Screen::Gpu(send))) => {
                     // Only fails once the renderer has ended.
                     let _ = send.send(Target::Size(_size.width, _size.height));
@@ -386,10 +388,15 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
+                    // F11 everywhere; ⌃⌘F on macOS, Alt+Enter elsewhere.
                     let toggle = key == KeyCode::F11
-                        || (key == KeyCode::KeyF
+                        || (cfg!(target_os = "macos")
+                            && key == KeyCode::KeyF
                             && self.modifiers.super_key()
-                            && self.modifiers.control_key());
+                            && self.modifiers.control_key())
+                        || (!cfg!(target_os = "macos")
+                            && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
+                            && self.modifiers.alt_key());
                     if toggle {
                         if down && let Some((window, _)) = &self.screen {
                             self.fullscreen = window.fullscreen().is_none();
@@ -525,7 +532,6 @@ fn render(frames: &Receiver<LiveFrame>, send: impl Fn(Shown), dir: Option<&Path>
 }
 
 /// [`render`] on the GPU, into the window's layer.
-#[cfg(target_os = "macos")]
 fn render_gpu(
     frames: &Receiver<LiveFrame>,
     target: &Receiver<Target>,
@@ -533,10 +539,12 @@ fn render_gpu(
     dir: Option<&Path>,
     options: WindowOptions,
 ) -> Result<(), String> {
-    let mut renderer = divax_metal::Renderer::new()?;
-    // The GPU reads the game's memory directly; `DIVAX_COPY_FRAMES=1` copies each frame's data
-    // instead (the old capture path).
-    let direct = std::env::var_os("DIVAX_COPY_FRAMES").is_none_or(|v| v == "0");
+    let mut renderer = divax_gpu::Renderer::new()?;
+    // The GPU reads the game's memory in place where the backend can (Metal; Vulkan with
+    // `VK_EXT_external_memory_host`): no frame data is copied. `DIVAX_COPY_FRAMES=1` copies each
+    // frame's data instead.
+    let direct = renderer.can_read_guest()
+        && std::env::var_os("DIVAX_COPY_FRAMES").is_none_or(|v| v == "0");
     if direct {
         divax_boot::capture::enable_direct();
         renderer.on_completed(divax_boot::capture::frame_done);
@@ -554,8 +562,9 @@ fn render_gpu(
         );
     }
     eprintln!(
-        "[window] GPU: {} · scale {}x · vsync {}{}",
+        "[window] GPU: {} ({}) · scale {}x · vsync {}{}",
         renderer.device_name(),
+        divax_gpu::API,
         renderer.scale(),
         if options.vsync { "on" } else { "off" },
         if options.low_end {
@@ -565,7 +574,7 @@ fn render_gpu(
         }
     );
     let mut notes = Notes::default();
-    let layer = loop {
+    let mut layer = loop {
         match target.recv() {
             Ok(Target::Layer(layer)) => break layer,
             Ok(Target::Size(..)) => {}
@@ -575,7 +584,7 @@ fn render_gpu(
     layer.set_vsync(options.vsync);
     // With VSync, the game's frames start in step with the display's vertical blanks.
     divax_boot::devices::set_vsync(options.vsync);
-    divax_metal::on_presented(divax_boot::devices::note_presented);
+    divax_gpu::on_presented(divax_boot::devices::note_presented);
     let every = std::env::var("DIVAX_WINDOW_EVERY")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -599,9 +608,15 @@ fn render_gpu(
         if direct
             && !renderer.has_guest()
             && let Some((base, size)) = divax_boot::capture::guest_region()
-            && let Err(e) = renderer.set_guest(base, size, divax_boot::capture::texture_version)
         {
-            eprintln!("[window] {e}");
+            match renderer.set_guest(base, size, divax_boot::capture::texture_version) {
+                // The driver may hold the pages it reads: freed guest memory keeps them.
+                Ok(()) => {
+                    divax_rt::memory::keep_released_pages();
+                    eprintln!("[window] the GPU reads the game's memory in place (no frame copies)");
+                }
+                Err(e) => eprintln!("[window] {e}"),
+            }
         }
         for size in target.try_iter() {
             if let Target::Size(width, height) = size {
@@ -623,7 +638,7 @@ fn render_gpu(
         let outcome = if let Some(dir) = dir {
             if every > 1 {
                 let (outcome, presented) =
-                    renderer.render_and_present(&live.frame, &live, shown, &layer);
+                    renderer.render_and_present(&live.frame, &live, shown, &mut layer);
                 for what in outcome.notes.keys() {
                     notes.add(index, what);
                 }
@@ -647,7 +662,7 @@ fn render_gpu(
                     Ok((w, h, rgb)) => dump(dir, index, (w, h, &rgb)),
                     Err(e) => notes.add(index, &e),
                 }
-                if let Err(e) = renderer.present(shown, &layer) {
+                if let Err(e) = renderer.present(shown, &mut layer) {
                     notes.add(index, &e);
                     continue;
                 }
@@ -655,7 +670,7 @@ fn render_gpu(
             }
         } else {
             let (outcome, presented) =
-                renderer.render_and_present(&live.frame, &live, shown, &layer);
+                renderer.render_and_present(&live.frame, &live, shown, &mut layer);
             for what in outcome.notes.keys() {
                 notes.add(index, what);
             }
@@ -669,7 +684,7 @@ fn render_gpu(
         // With `DIVAX_TRACE_AUDIO`: how long a frame takes from the game handing it over to
         // the screen, to set against the sound's "heard after".
         if index.is_multiple_of(120) && std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
-            let shown = divax_metal::present_latency().unwrap_or(0.0);
+            let shown = divax_gpu::present_latency().unwrap_or(0.0);
             eprintln!(
                 "[video] frame {index}: drawn in {:.1} ms, on screen {:.1} ms later ({:.1} ms after the game made it)",
                 seconds * 1000.0,
@@ -734,8 +749,7 @@ pub fn run(
         Ok(e) => e,
         Err(e) => fail(&e),
     };
-    #[cfg(target_os = "macos")]
-    divax_metal::stay_awake();
+    divax_gpu::stay_awake();
     divax_native::sound::set_audible(true);
     crate::gamepad::spawn(
         options.gamepad_layout,
@@ -750,7 +764,7 @@ pub fn run(
         // Only fails once the window is gone, and the process with it.
         let _ = shown.send_event(Event::Shown(picture));
     };
-    let backend = if options.software || cfg!(not(target_os = "macos")) {
+    let backend = if options.software || !divax_gpu::AVAILABLE {
         let context = match Context::new(events.owned_display_handle()) {
             Ok(c) => c,
             Err(e) => fail(&e),
@@ -758,18 +772,13 @@ pub fn run(
         std::thread::spawn(move || render(&frames, send, dir.as_deref()));
         Backend::Software(context)
     } else {
-        #[cfg(not(target_os = "macos"))]
-        unreachable!();
-        #[cfg(target_os = "macos")]
-        {
-            let (tell, target) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                if let Err(e) = render_gpu(&frames, &target, send, dir.as_deref(), options) {
-                    eprintln!("[window] cannot render with the GPU ({e}); try --software");
-                }
-            });
-            Backend::Gpu(tell)
-        }
+        let (tell, target) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Err(e) = render_gpu(&frames, &target, send, dir.as_deref(), options) {
+                eprintln!("[window] cannot render with the GPU ({e}); try --software");
+            }
+        });
+        Backend::Gpu(tell)
     };
     std::thread::spawn(move || {
         let _ = ended.send_event(Event::Ended(guest()));
