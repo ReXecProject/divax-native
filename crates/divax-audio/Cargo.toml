@@ -1,0 +1,28 @@
+[package]
+name = "divax-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Plays the game's audio ports on the host"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+] }
+
+[target.'cfg(target_vendor = "uwp")'.dependencies]
+windows = { version = "0.62", features = [
+  "Media_Devices",
+] }
+windows-core = "0.62"

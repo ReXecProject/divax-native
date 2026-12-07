@@ -1,0 +1,1538 @@
+// DivaX Native — launcher.
+//
+// Every decision lives in Rust (`src/main.rs`, `divax-core`, `divaxctl install`); this file only
+// lays the state out and reports what the user clicked.
+
+import { Button, CheckBox, Slider, Switch, ScrollView } from "std-widgets.slint";
+
+export struct StageRow {
+    name: string,
+    // 0 waiting, 1 running, 2 done, 3 failed
+    state: int,
+    detail: string,
+}
+
+// One supported game in the library.
+export struct GameEntry {
+    slug: string,
+    title: string,
+    short-title: string,
+    title-id: string,
+    installed: bool,
+    details: string,
+}
+
+// One Vita control and what plays it.
+export struct BindingRow {
+    id: string,
+    label: string,
+    key: string,
+    pad: string,
+    // The gamepad has a fixed way to do this (the left stick).
+    pad-fixed: bool,
+}
+
+global Theme {
+    out property <color> bg: #0e0f13;
+    out property <color> sidebar: #121318;
+    out property <color> surface: #17181e;
+    out property <color> raised: #1f2129;
+    out property <color> hover: #262833;
+    out property <color> line: #262833;
+    out property <color> text: #eceef4;
+    out property <color> muted: #8b90a0;
+    out property <color> faint: #5d6170;
+    out property <color> accent: #39c5bb;
+    out property <color> accent-ink: #06201e;
+    out property <color> ok: #4fd69c;
+    out property <color> warn: #f2b45a;
+    out property <color> bad: #f0647a;
+    out property <length> radius: 12px;
+}
+
+// A flat button: primary (accent), secondary (outlined) or quiet (text only).
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> quiet;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (enabled) { root.clicked(); } }
+    height: 36px;
+    min-width: label.preferred-width + 32px;
+    border-radius: 9px;
+    opacity: enabled ? 1.0 : 0.4;
+    background: primary
+        ? (touch.has-hover && enabled ? Theme.accent.brighter(12%) : Theme.accent)
+        : quiet ? (touch.has-hover && enabled ? Theme.hover : transparent)
+        : (touch.has-hover && enabled ? Theme.hover : Theme.raised);
+    border-width: primary || quiet ? 0px : 1px;
+    border-color: danger ? Theme.bad.with-alpha(0.6) : Theme.line;
+    label := Text {
+        text: root.text;
+        color: primary ? Theme.accent-ink : danger ? Theme.bad : Theme.text;
+        font-size: 13px;
+        font-weight: primary ? 650 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active;
+    callback activate();
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-action-default => { root.activate(); }
+    height: 38px;
+    border-radius: 9px;
+    background: active ? Theme.raised : touch.has-hover ? Theme.surface : transparent;
+    Rectangle {
+        x: 0;
+        width: 3px;
+        height: 16px;
+        border-radius: 2px;
+        background: active ? Theme.accent : transparent;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        Rectangle {
+            width: 18px;
+            Path {
+                width: 18px;
+                height: 18px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                fill: transparent;
+                stroke: root.active ? Theme.accent : Theme.muted;
+                stroke-width: 1.8px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+        Text {
+            text: label;
+            vertical-alignment: center;
+            color: active ? Theme.text : Theme.muted;
+            font-size: 13px;
+            font-weight: active ? 600 : 450;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activate(); }
+    }
+}
+
+component Section inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    background: Theme.surface;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.line;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+        if root.title != "": VerticalLayout {
+            spacing: 3px;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 14px;
+                font-weight: 650;
+            }
+            if root.subtitle != "": Text {
+                text: root.subtitle;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        @children
+    }
+}
+
+component PageTitle inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle;
+    spacing: 4px;
+    padding-bottom: 6px;
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: 24px;
+        font-weight: 700;
+    }
+    if root.subtitle != "": Text {
+        text: root.subtitle;
+        color: Theme.muted;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+component Key inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> keys;
+    spacing: 16px;
+    height: 26px;
+    Text {
+        text: label;
+        color: Theme.muted;
+        font-size: 13px;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    Rectangle {
+        border-radius: 6px;
+        background: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.line;
+        width: k.preferred-width + 16px;
+        k := Text {
+            text: root.keys;
+            color: Theme.text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// A binding: shows what is bound, or asks for the next press while it waits.
+component BindChip inherits Rectangle {
+    in property <string> text;
+    in property <string> waiting-text;
+    in property <bool> waiting;
+    in property <bool> fixed;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: waiting ? waiting-text : text;
+    accessible-action-default => { if (!fixed) { root.clicked(); } }
+    width: 168px;
+    height: 30px;
+    border-radius: 7px;
+    background: waiting ? Theme.accent.with-alpha(0.14)
+        : touch.has-hover && !fixed ? Theme.hover : Theme.raised;
+    border-width: 1px;
+    border-color: waiting ? Theme.accent : Theme.line;
+    Text {
+        text: root.waiting ? root.waiting-text : root.text;
+        color: root.waiting ? Theme.accent : root.fixed ? Theme.faint : Theme.text;
+        font-size: 12px;
+        font-weight: root.waiting ? 650 : 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        enabled: !root.fixed;
+        mouse-cursor: root.fixed ? default : pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+    height: 22px;
+    width: t.preferred-width + 18px;
+    border-radius: 11px;
+    background: #ffffff14;
+    border-width: 1px;
+    border-color: #ffffff1f;
+    t := Text {
+        text: root.text;
+        color: #dfe8ec;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A label, a path and a button that opens it.
+component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    callback open();
+    spacing: 16px;
+    height: 32px;
+    Text {
+        text: root.label;
+        color: Theme.muted;
+        width: 80px;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.value;
+        color: Theme.text;
+        font-size: 12px;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    Action {
+        text: "Open";
+        quiet: true;
+        height: 30px;
+        clicked => { root.open(); }
+    }
+}
+
+component SwitchRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in-out property <bool> checked;
+    callback toggled();
+    spacing: 16px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: label;
+            color: Theme.text;
+            font-size: 13px;
+        }
+        if hint != "": Text {
+            text: hint;
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+    Switch {
+        checked <=> root.checked;
+        toggled => { root.toggled(); }
+    }
+}
+
+// One choice among a few, as a segmented control.
+component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> selected;
+    callback changed(int);
+    height: 36px;
+    border-radius: 9px;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: Theme.line;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for option[i] in root.options: Rectangle {
+            border-radius: 7px;
+            background: i == root.selected ? Theme.raised : t.has-hover ? Theme.surface : transparent;
+            border-width: i == root.selected ? 1px : 0px;
+            border-color: Theme.line;
+            min-width: 84px;
+            accessible-role: button;
+            accessible-label: option;
+            accessible-checked: i == root.selected;
+            accessible-action-default => {
+                root.selected = i;
+                root.changed(i);
+            }
+            Text {
+                text: option;
+                color: i == root.selected ? Theme.text : Theme.muted;
+                font-size: 13px;
+                font-weight: i == root.selected ? 600 : 450;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            t := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.selected = i;
+                    root.changed(i);
+                }
+            }
+        }
+    }
+}
+
+component StatusDot inherits Rectangle {
+    in property <int> state; // 0 unknown, 1 ok, 2 bad
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: state == 1 ? Theme.ok : state == 2 ? Theme.bad : Theme.faint;
+}
+
+component FileRow inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> path;
+    in property <string> message;
+    in property <int> state;
+    in property <bool> enabled: true;
+    callback pick();
+    border-radius: 10px;
+    background: Theme.bg;
+    border-width: 1px;
+    border-color: state == 2 ? Theme.bad.with-alpha(0.5) : state == 1 ? Theme.ok.with-alpha(0.35) : Theme.line;
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 14px;
+        StatusDot {
+            state: root.state;
+            y: 6px;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 3px;
+            Text {
+                text: label;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            Text {
+                text: path == "" ? hint : path;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+            if message != "": Text {
+                text: message;
+                color: state == 2 ? Theme.bad : state == 1 ? Theme.ok : Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Action {
+                text: path == "" ? "Choose…" : "Change…";
+                enabled: root.enabled;
+                clicked => { root.pick(); }
+            }
+        }
+    }
+}
+
+component Check inherits HorizontalLayout {
+    in property <int> state;
+    in property <string> text;
+    spacing: 10px;
+    StatusDot {
+        state: root.state;
+        y: 5px;
+    }
+    Text {
+        text: root.text;
+        color: root.state == 2 ? Theme.bad : Theme.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+component Bar inherits Rectangle {
+    in property <float> progress;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.raised;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.progress, 0, 1);
+        border-radius: 3px;
+        background: Theme.accent;
+        animate width { duration: 250ms; easing: ease-out; }
+    }
+}
+
+export component MainWindow inherits Window {
+    /// "macOS", "Linux" or "Windows", and the graphics API the game draws with.
+    in property <string> platform: "macOS";
+    in property <string> graphics-api: "Metal";
+    title: "DivaX Native";
+    icon: @image-url("logo.png");
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 920px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-size: 13px;
+
+    in-out property <int> page: 0;
+    in property <string> toast;
+
+    // Library
+    in property <[GameEntry]> games;
+    in property <[string]> game-options: ["Project DIVA X", "Project DIVA F 2nd"];
+    in-out property <int> selected-game: 0;
+    in property <string> selected-game-title: "Project DIVA X";
+    in property <string> selected-game-subtitle: "European release: PCSB01007, version 1.00.";
+    in property <bool> installed;
+    in property <string> game-title;
+    in property <string> game-details;
+    in property <bool> running;
+    in property <string> play-status;
+    in property <[string]> backups;
+    in-out property <int> backup-index: 0;
+    in property <string> save-path;
+    in-out property <bool> confirm-uninstall;
+    in-out property <bool> remove-saves;
+
+    // Install
+    in property <string> pkg-path;
+    in property <string> pkg-message;
+    in property <int> pkg-state;
+    in property <string> license-path;
+    in property <string> license-message;
+    in property <int> license-state;
+    in property <string> keys-path;
+    in property <string> keys-message;
+    in property <int> keys-state;
+    in property <string> cargo-message;
+    in property <int> cargo-state; // 1 once every component is ready
+    in property <bool> setting-up;
+    in property <[StageRow]> setup-steps;
+    in property <float> setup-progress;
+    in property <string> setup-error;
+    in property <bool> installing;
+    in property <float> install-progress;
+    in property <[StageRow]> stages;
+    in property <string> install-message;
+    in property <string> install-error;
+    in property <string> install-elapsed;
+
+    // Graphics
+    in-out property <bool> auto-resolution: true;
+    in-out property <int> scale: 2;
+    in-out property <int> max-scale: 4;
+    in property <string> scale-description;
+    in property <string> display-description;
+    in-out property <int> fps-choice: 0; // 0: 60, 1: 120, 2: unlimited
+    in-out property <bool> vsync: true;
+    in-out property <bool> fullscreen;
+    in-out property <bool> low-end;
+    in-out property <int> screen-fit: 0; // 0 ambient, 1 original, 2 zoom, 3 stretch
+
+    // Controls
+    in-out property <int> layout-choice: 0;
+    in-out property <float> deadzone: 0.15;
+    in-out property <bool> rumble: true;
+    in-out property <float> rumble-strength: 1.0;
+    in-out property <bool> mouse-touch: true;
+    in property <[BindingRow]> bindings;
+    in property <string> pad-name;
+    in property <string> pad-family;
+    // The binding waiting for a press: its id, and 1 keyboard or 2 gamepad.
+    in-out property <string> capture-id;
+    in-out property <int> capture-device;
+    callback start-capture(string, int);
+    callback cancel-capture();
+    callback reset-bindings();
+
+    // About
+    in property <string> version;
+    in property <string> data-path;
+    in property <string> settings-path;
+    in property <string> backups-path;
+    in property <string> logs-path;
+    callback open-path(string);
+    callback open-website();
+
+    callback nav(int);
+    callback select-game(int);
+    callback pick-pkg();
+    callback pick-license();
+    callback pick-keys();
+    callback start-install();
+    callback start-setup();
+    callback cancel-install();
+    callback rebuild();
+    callback build-android();
+    // Android install mode: 0 install on phone over USB (adb), 1 build APK only.
+    in-out property <int> android-mode: 0;
+    in-out property <bool> android-data: true;
+    in property <string> android-apk-path;
+    callback build-xbone();
+    in-out property <bool> xbone-data: true;
+    in property <string> xbone-msix-path;
+    callback play();
+    callback open-saves();
+    callback backup();
+    callback restore();
+    callback uninstall();
+    callback open-logs();
+    callback settings-changed();
+
+    HorizontalLayout {
+        // ── Sidebar ─────────────────────────────────────────────────────────────────────────
+        Rectangle {
+            width: 210px;
+            background: Theme.sidebar;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.line;
+            }
+            VerticalLayout {
+                padding: 14px;
+                padding-top: 22px;
+                spacing: 2px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-bottom: 22px;
+                    spacing: 10px;
+                    Image {
+                        width: 32px;
+                        height: 32px;
+                        source: @image-url("logo.png");
+                        image-fit: contain;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "DivaX Native";
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.selected-game-title;
+                            color: Theme.muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+                NavItem { icon: "M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z M10 8.5v7l5.5-3.5z"; label: "Library"; active: root.page == 0; activate => { root.nav(0); } }
+                NavItem { icon: "M12 4v11 M7.5 10.5L12 15l4.5-4.5 M5 20h14"; label: "Install"; active: root.page == 1; activate => { root.nav(1); } }
+                NavItem { icon: "M4 5h16a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M9 20h6 M12 16v4"; label: "Graphics"; active: root.page == 2; activate => { root.nav(2); } }
+                NavItem { icon: "M7.5 7h9a4.5 4.5 0 0 1 4.5 4.5v2a3 3 0 0 1-5.4 1.8L14 13h-4l-1.6 2.3A3 3 0 0 1 3 13.5v-2A4.5 4.5 0 0 1 7.5 7z M8 9.5v3.5 M6.25 11.25h3.5 M15.5 10.5h.01 M17.5 12.5h.01"; label: "Controls"; active: root.page == 3; activate => { root.nav(3); } }
+                NavItem { icon: "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z M12 11v5.5 M12 7.75h.01"; label: "About"; active: root.page == 4; activate => { root.nav(4); } }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    spacing: 8px;
+                    StatusDot {
+                        y: 5px;
+                        state: root.installed ? 1 : 0;
+                        background: root.installed ? Theme.ok : root.installing ? Theme.warn : Theme.faint;
+                    }
+                    Text {
+                        text: root.installed ? (root.running ? "Running" : "Ready to play") : root.installing ? "Installing…" : "Not installed";
+                        color: Theme.muted;
+                        font-size: 12px;
+                    }
+                }
+            }
+        }
+
+        // ── Pages ───────────────────────────────────────────────────────────────────────────
+        Rectangle {
+            horizontal-stretch: 1;
+            ScrollView {
+                VerticalLayout {
+                    padding: 32px;
+                    padding-top: 28px;
+                    spacing: 16px;
+                    alignment: start;
+
+                    // Library
+                    if root.page == 0: HorizontalLayout {
+                        spacing: 12px;
+                        PageTitle {
+                            horizontal-stretch: 1;
+                            title: "Library";
+                            subtitle: "Select a game below to play, manage saves, or build.";
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            if root.installed: Action {
+                                text: "Rebuild";
+                                enabled: !root.running && !root.installing;
+                                clicked => { root.rebuild(); }
+                            }
+                            Action {
+                                text: root.installed ? "Build / Android & Xbox…" : "Install / Build…";
+                                primary: !root.installed;
+                                enabled: !root.running;
+                                clicked => { root.nav(1); }
+                            }
+                        }
+                    }
+                    if root.page == 0 && root.games.length > 0: HorizontalLayout {
+                        spacing: 12px;
+                        for g[i] in root.games: Rectangle {
+                            horizontal-stretch: 1;
+                            height: 76px;
+                            border-radius: Theme.radius;
+                            background: i == root.selected-game ? Theme.raised : gtouch.has-hover ? Theme.hover : Theme.surface;
+                            border-width: 1px;
+                            border-color: i == root.selected-game ? Theme.accent : Theme.line;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 4px;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    StatusDot {
+                                        y: 5px;
+                                        state: g.installed ? 1 : 0;
+                                    }
+                                    Text {
+                                        text: g.title;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 650;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                Text {
+                                    text: g.title-id + " · " + (g.installed ? "Installed" : "Not installed");
+                                    color: i == root.selected-game ? Theme.accent : Theme.muted;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+                            gtouch := TouchArea {
+                                mouse-cursor: pointer;
+                                enabled: !root.installing && !root.running;
+                                clicked => { root.select-game(i); }
+                            }
+                        }
+                    }
+                    if root.page == 0 && !root.installed: Section {
+                        title: root.selected-game-title + " is not installed yet";
+                        subtitle: "Choose your game package and licence. DivaX turns the game into a native " + (root.platform == "macOS" ? "Mac" : root.platform) + " program.";
+                        HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                text: root.installing ? "Show progress" : "Install " + root.selected-game-title;
+                                primary: true;
+                                clicked => { root.nav(1); }
+                            }
+                        }
+                    }
+                    if root.page == 0 && root.installed: Rectangle {
+                        height: 220px;
+                        border-radius: 16px;
+                        background: @linear-gradient(125deg, #143f3c 0%, #1b2a3f 55%, #2a1f3d 100%);
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        VerticalLayout {
+                            padding: 28px;
+                            spacing: 6px;
+                            Text {
+                                text: root.platform == "macOS" ? "NATIVE · APPLE SILICON" : "NATIVE · " + root.platform.to-uppercase() + " X86-64";
+                                color: Theme.accent;
+                                font-size: 11px;
+                                font-weight: 700;
+                                letter-spacing: 1.5px;
+                            }
+                            Text {
+                                text: root.game-title;
+                                color: white;
+                                font-size: 30px;
+                                font-weight: 750;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.game-details;
+                                color: #c9d6dd;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            Rectangle { vertical-stretch: 1; }
+                            HorizontalLayout {
+                                spacing: 14px;
+                                alignment: start;
+                                Action {
+                                    text: root.running ? "Running…" : "▶  Play";
+                                    primary: true;
+                                    enabled: !root.running && !root.installing;
+                                    min-width: 140px;
+                                    height: 40px;
+                                    clicked => { root.play(); }
+                                }
+                                Text {
+                                    text: root.play-status;
+                                    color: #c9d6dd;
+                                    vertical-alignment: center;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
+                    if root.page == 0 && root.installed: Section {
+                        title: "Save data";
+                        subtitle: root.save-path;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action { text: "Open folder"; clicked => { root.open-saves(); } }
+                            Action { text: "Back up now"; clicked => { root.backup(); } }
+                        }
+                        if root.backups.length == 0: Text {
+                            text: "No backups yet.";
+                            color: Theme.faint;
+                        }
+                        if root.backups.length > 0: VerticalLayout {
+                            spacing: 4px;
+                            for b[i] in root.backups: Rectangle {
+                                height: 36px;
+                                accessible-role: list-item;
+                                accessible-label: b;
+                                accessible-action-default => { root.backup-index = i; }
+                                border-radius: 8px;
+                                background: i == root.backup-index ? Theme.raised : bt.has-hover ? Theme.surface.brighter(8%) : transparent;
+                                border-width: 1px;
+                                border-color: i == root.backup-index ? Theme.accent.with-alpha(0.5) : transparent;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    Text {
+                                        text: b;
+                                        color: i == root.backup-index ? Theme.text : Theme.muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                bt := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.backup-index = i; }
+                                }
+                            }
+                        }
+                        if root.backups.length > 0: HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                text: "Restore selected backup";
+                                enabled: !root.running;
+                                clicked => { root.restore(); }
+                            }
+                        }
+                    }
+                    if root.page == 0 && root.installed: Section {
+                        title: "Installation";
+                        subtitle: "Rebuild the native program for this computer.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action {
+                                text: "Rebuild";
+                                enabled: !root.running && !root.installing;
+                                clicked => { root.rebuild(); }
+                            }
+                            Action { text: "Open logs"; clicked => { root.open-logs(); } }
+                            Action {
+                                text: "Uninstall…";
+                                danger: true;
+                                enabled: !root.running && !root.installing;
+                                clicked => { root.confirm-uninstall = true; }
+                            }
+                        }
+                        if root.confirm-uninstall: Rectangle {
+                            border-radius: 10px;
+                            background: Theme.bad.with-alpha(0.08);
+                            border-width: 1px;
+                            border-color: Theme.bad.with-alpha(0.5);
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                Text {
+                                    text: "The game, its native program and its shader cache will be deleted. This cannot be undone.";
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                                CheckBox {
+                                    text: "Also delete save data and backups";
+                                    checked <=> root.remove-saves;
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    Action { text: "Cancel"; clicked => { root.confirm-uninstall = false; } }
+                                    Action {
+                                        text: "Uninstall";
+                                        danger: true;
+                                        clicked => { root.uninstall(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Install
+                    if root.page == 1: PageTitle {
+                        title: "Install & Build";
+                        subtitle: root.selected-game-subtitle;
+                    }
+                    if root.page == 1: HorizontalLayout {
+                        alignment: start;
+                        Segmented {
+                            options: root.game-options;
+                            selected <=> root.selected-game;
+                            changed(i) => {
+                                if !root.installing && !root.running {
+                                    root.select-game(i);
+                                }
+                            }
+                        }
+                    }
+                    if root.page == 1: Section {
+                        title: "Build tools";
+                        subtitle: root.cargo-state == 1 ? "Ready." : root.setting-up ? (root.platform == "macOS" ? "Downloading the build tools. macOS may ask for your password." : "Preparing the build tools DivaX carries.") : (root.platform == "macOS" ? "The game is built on this Mac. These tools are needed once." : "The game is built on this computer. These tools are needed once.");
+                        if root.setting-up || root.cargo-state != 1: HorizontalLayout {
+                            spacing: 14px;
+                            Bar {
+                                y: 6px;
+                                horizontal-stretch: 1;
+                                progress: root.setup-progress;
+                            }
+                            Text {
+                                text: round(root.setup-progress * 100) + "%";
+                                color: Theme.text;
+                                font-weight: 650;
+                                width: 44px;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            for s in root.setup-steps: HorizontalLayout {
+                                spacing: 12px;
+                                height: 24px;
+                                Text {
+                                    width: 16px;
+                                    text: s.state == 2 ? "✓" : s.state == 1 ? "●" : s.state == 3 ? "✕" : "○";
+                                    color: s.state == 2 ? Theme.ok : s.state == 1 ? Theme.accent : s.state == 3 ? Theme.bad : Theme.faint;
+                                    font-size: s.state == 1 ? 9px : 12px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: s.name;
+                                    width: 190px;
+                                    color: s.state == 0 ? Theme.faint : Theme.text;
+                                    font-weight: s.state == 1 ? 600 : 400;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: s.detail;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        if root.setup-error != "": Text {
+                            text: root.setup-error;
+                            color: Theme.bad;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if !root.setting-up && root.cargo-state != 1: HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                text: "Set up again";
+                                clicked => { root.start-setup(); }
+                            }
+                        }
+                    }
+                    if root.page == 1: Section {
+                        title: "Game files";
+                        FileRow {
+                            label: "Game package";
+                            hint: "A .pkg file";
+                            path: root.pkg-path;
+                            message: root.pkg-message;
+                            state: root.pkg-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-pkg(); }
+                        }
+                        FileRow {
+                            label: "Licence";
+                            hint: "work.bin or a .rif file";
+                            path: root.license-path;
+                            message: root.license-message;
+                            state: root.license-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-license(); }
+                        }
+                        Divider { }
+                        Check { state: root.keys-state; text: root.keys-message; }
+                        if root.keys-state != 1: HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                text: "Choose keys.txt…";
+                                quiet: true;
+                                enabled: !root.installing;
+                                clicked => { root.pick-keys(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            padding-top: 4px;
+                            Action {
+                                text: root.installed ? "Reinstall" : "Install";
+                                primary: true;
+                                min-width: 120px;
+                                enabled: !root.installing && !root.setting-up && !root.running && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1 && root.cargo-state == 1;
+                                clicked => { root.start-install(); }
+                            }
+                            if root.installing: Action {
+                                text: "Cancel";
+                                clicked => { root.cancel-install(); }
+                            }
+                        }
+                    }
+                    if root.page == 1: Section {
+                        title: "Android";
+                        subtitle: root.installed
+                            ? "Build " + root.selected-game-title + " for an arm64 Android phone (Android 9 or later). If the Android NDK is not installed yet, DivaX downloads and sets it up automatically."
+                            : "Install " + root.selected-game-title + " on this computer first, then build it for an arm64 Android phone here.";
+                        HorizontalLayout {
+                            alignment: start;
+                            Segmented {
+                                options: ["Install over USB (adb)", "Build APK only"];
+                                selected <=> root.android-mode;
+                            }
+                        }
+                        if root.android-mode == 0: CheckBox {
+                            text: "Copy the game's files to the phone (needed the first time)";
+                            checked <=> root.android-data;
+                        }
+                        if root.android-mode == 1: Text {
+                            text: "Creates a signed APK without connecting a phone. Copy the APK to your phone and install it there.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action {
+                                text: root.android-mode == 0 ? "Build and install on the phone" : "Build APK";
+                                primary: root.installed;
+                                enabled: root.installed && !root.installing && !root.setting-up && !root.running && root.cargo-state == 1;
+                                clicked => { root.build-android(); }
+                            }
+                            if root.installing: Action {
+                                text: "Cancel";
+                                clicked => { root.cancel-install(); }
+                            }
+                        }
+                        if root.android-apk-path != "": InfoRow {
+                            label: "APK";
+                            value: root.android-apk-path;
+                            open => { root.open-path(root.android-apk-path); }
+                        }
+                    }
+                    if root.page == 1: Section {
+                        title: "Xbox One UWP";
+                        subtitle: root.installed
+                            ? "Build " + root.selected-game-title + " for Xbox One Dev Mode (AMD Jaguar btver2, pure Direct3D 12, 1080p @ 60 FPS) as a signed .msix package. Required UWP tools are set up automatically."
+                            : "Install " + root.selected-game-title + " on this computer first, then build a signed Xbox One UWP .msix package here.";
+                        CheckBox {
+                            text: "Include game files & precompiled DXBC shaders in the MSIX (self-contained)";
+                            checked <=> root.xbone-data;
+                        }
+                        if root.platform != "Windows": Text {
+                            text: "Xbox One UWP MSIX builds require Windows (MSVC + Windows SDK).";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action {
+                                text: "Build signed MSIX (Xbox One UWP)";
+                                primary: root.installed && root.platform == "Windows";
+                                enabled: root.installed && root.platform == "Windows" && !root.installing && !root.setting-up && !root.running && root.cargo-state == 1;
+                                clicked => { root.build-xbone(); }
+                            }
+                            if root.installing: Action {
+                                text: "Cancel";
+                                clicked => { root.cancel-install(); }
+                            }
+                        }
+                        if root.xbone-msix-path != "": InfoRow {
+                            label: "MSIX";
+                            value: root.xbone-msix-path;
+                            open => { root.open-path(root.xbone-msix-path); }
+                        }
+                    }
+                    if root.page == 1 && (root.installing || root.install-progress > 0 || root.install-error != ""): Section {
+                        title: "Progress";
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Bar {
+                                y: 6px;
+                                horizontal-stretch: 1;
+                                progress: root.install-progress;
+                            }
+                            Text {
+                                text: round(root.install-progress * 100) + "%";
+                                color: Theme.text;
+                                font-weight: 650;
+                                width: 44px;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        Text {
+                            text: root.install-message;
+                            color: Theme.muted;
+                            overflow: elide;
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            for s in root.stages: HorizontalLayout {
+                                spacing: 12px;
+                                height: 26px;
+                                Text {
+                                    width: 16px;
+                                    text: s.state == 2 ? "✓" : s.state == 1 ? "●" : s.state == 3 ? "✕" : "○";
+                                    color: s.state == 2 ? Theme.ok : s.state == 1 ? Theme.accent : s.state == 3 ? Theme.bad : Theme.faint;
+                                    font-size: s.state == 1 ? 9px : 12px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: s.name;
+                                    width: 190px;
+                                    color: s.state == 0 ? Theme.faint : Theme.text;
+                                    font-weight: s.state == 1 ? 600 : 400;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: s.detail;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.install-elapsed;
+                            color: Theme.faint;
+                            font-size: 12px;
+                        }
+                        if root.install-error != "": Rectangle {
+                            border-radius: 10px;
+                            background: Theme.bad.with-alpha(0.08);
+                            border-width: 1px;
+                            border-color: Theme.bad.with-alpha(0.5);
+                            VerticalLayout {
+                                padding: 14px;
+                                Text {
+                                    text: root.install-error;
+                                    color: Theme.bad;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    // Graphics
+                    if root.page == 2: PageTitle {
+                        title: "Graphics";
+                        subtitle: "Changes apply the next time the game starts.";
+                    }
+                    if root.page == 2: Section {
+                        title: "Resolution";
+                        subtitle: root.display-description;
+                        SwitchRow {
+                            label: "Automatic";
+                            hint: "Matches the window and the screen.";
+                            checked <=> root.auto-resolution;
+                            toggled => { root.settings-changed(); }
+                        }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Text {
+                                text: root.auto-resolution ? "Upper limit" : "Fixed scale";
+                                color: Theme.text;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            Slider {
+                                horizontal-stretch: 1;
+                                minimum: 1;
+                                maximum: 6;
+                                step: 1;
+                                value: root.auto-resolution ? root.max-scale : root.scale;
+                                changed(v) => {
+                                    if (root.auto-resolution) { root.max-scale = round(v); } else { root.scale = round(v); }
+                                    root.settings-changed();
+                                }
+                            }
+                            Text {
+                                text: (root.auto-resolution ? root.max-scale : root.scale) + "×";
+                                color: Theme.accent;
+                                font-weight: 700;
+                                width: 30px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: root.scale-description;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        Divider { }
+                        SwitchRow {
+                            label: "Full screen";
+                            hint: root.platform == "macOS" ? "Toggle in game with F11 or ⌃⌘F." : "Toggle in game with F11 or Alt+Enter.";
+                            checked <=> root.fullscreen;
+                            toggled => { root.settings-changed(); }
+                        }
+                    }
+                    if root.page == 2: Section {
+                        title: "Frame rate";
+                        Segmented {
+                            options: ["60 FPS", "120 FPS", "Unlimited"];
+                            selected <=> root.fps-choice;
+                            changed => { root.settings-changed(); }
+                        }
+                        Text {
+                            text: "Used during songs. Menus and movies always run at 60 FPS.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        Divider { }
+                        SwitchRow {
+                            label: "VSync";
+                            hint: "Prevents tearing. 120 FPS needs a 120 Hz display.";
+                            checked <=> root.vsync;
+                            toggled => { root.settings-changed(); }
+                        }
+                        SwitchRow {
+                            label: "Low-end mode";
+                            hint: root.platform == "macOS" ? "Lower resolution for slower Macs." : "Lower resolution for slower computers.";
+                            checked <=> root.low-end;
+                            toggled => { root.settings-changed(); }
+                        }
+                        Divider { }
+                        Text {
+                            text: "Wide screens";
+                            color: Theme.text;
+                        }
+                        Segmented {
+                            options: ["Ambient", "Original", "Zoom", "Stretch"];
+                            selected <=> root.screen-fit;
+                            changed => { root.settings-changed(); }
+                        }
+                        Text {
+                            text: root.screen-fit == 0 ? "The picture keeps its shape; a blurred copy of it fills the sides instead of black bars."
+                                : root.screen-fit == 1 ? "The picture keeps its shape, with black bars."
+                                : root.screen-fit == 2 ? "The picture fills the screen; the top and bottom edges are cut off."
+                                : "The picture is stretched to the screen.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // Controls
+                    if root.page == 3: PageTitle {
+                        title: "Controls";
+                    }
+                    if root.page == 3: Section {
+                        title: "Controller";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            StatusDot {
+                                y: (parent.height - self.height) / 2;
+                                state: root.pad-name != "" ? 1 : 0;
+                            }
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: root.pad-name != "" ? "Connected · " + root.pad-name : "No controller connected";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.pad-name != ""
+                                        ? root.pad-family + " layout"
+                                        : "Connect one over USB or Bluetooth.";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        Divider { }
+                        Text {
+                            text: "Face buttons";
+                            color: Theme.muted;
+                            font-size: 12px;
+                        }
+                        Segmented {
+                            options: ["Auto", "PlayStation", "Xbox", "Switch"];
+                            selected <=> root.layout-choice;
+                            changed => { root.settings-changed(); }
+                        }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Text {
+                                text: "Stick dead zone";
+                                color: Theme.text;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            Slider {
+                                horizontal-stretch: 1;
+                                minimum: 0;
+                                maximum: 0.5;
+                                value: root.deadzone;
+                                changed(v) => {
+                                    root.deadzone = round(v * 100) / 100;
+                                    root.settings-changed();
+                                }
+                            }
+                            Text {
+                                text: round(root.deadzone * 100) + "%";
+                                color: Theme.accent;
+                                font-weight: 700;
+                                width: 40px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Divider { }
+                        SwitchRow {
+                            label: "Vibration";
+                            hint: "Presses are felt on the controller: a light tick in menus; in songs 90% for notes, W arrow notes and Stars. DualSense, DualShock 4, Xbox, 8BitDo, Switch and other controllers with motors.";
+                            checked <=> root.rumble;
+                            toggled => { root.settings-changed(); }
+                        }
+                        if root.rumble: HorizontalLayout {
+                            spacing: 16px;
+                            Text {
+                                text: "Strength";
+                                color: Theme.text;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            Slider {
+                                horizontal-stretch: 1;
+                                minimum: 0.1;
+                                maximum: 1;
+                                value: root.rumble-strength;
+                                changed(v) => {
+                                    root.rumble-strength = round(v * 100) / 100;
+                                    root.settings-changed();
+                                }
+                            }
+                            Text {
+                                text: round(root.rumble-strength * 100) + "%";
+                                color: Theme.accent;
+                                font-weight: 700;
+                                width: 40px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if root.page == 3: Section {
+                        title: "Buttons";
+                        subtitle: "Click a box, then press the new key or button. Esc cancels.";
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: "Action";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: "Keyboard";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                width: 168px;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Controller";
+                                color: Theme.faint;
+                                font-size: 11px;
+                                width: 168px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        for row in root.bindings: HorizontalLayout {
+                            spacing: 12px;
+                            height: 30px;
+                            Text {
+                                text: row.label;
+                                color: Theme.text;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            BindChip {
+                                text: row.key;
+                                waiting-text: "Press a key…";
+                                waiting: root.capture-device == 1 && root.capture-id == row.id;
+                                clicked => { root.start-capture(row.id, 1); }
+                            }
+                            BindChip {
+                                text: row.pad;
+                                waiting-text: "Press a button…";
+                                fixed: row.pad-fixed;
+                                waiting: root.capture-device == 2 && root.capture-id == row.id;
+                                clicked => { root.start-capture(row.id, 2); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            if root.capture-device != 0: Action {
+                                text: "Cancel";
+                                quiet: true;
+                                clicked => { root.cancel-capture(); }
+                            }
+                            Action {
+                                text: "Reset to defaults";
+                                clicked => { root.reset-bindings(); }
+                            }
+                        }
+                    }
+                    if root.page == 3: Section {
+                        title: "Keyboard and mouse";
+                        SwitchRow {
+                            label: "Mouse as touch screen";
+                            hint: "Left click taps; right click taps with two fingers.";
+                            checked <=> root.mouse-touch;
+                            toggled => { root.settings-changed(); }
+                        }
+                        Divider { }
+                        Key { label: "Full screen"; keys: root.platform == "macOS" ? "F11  ·  ⌃⌘F" : "F11  ·  Alt+Enter"; }
+                        Key { label: "Star notes"; keys: "Flick a stick, or L3 / R3"; }
+                    }
+
+                    // About
+                    if root.page == 4: Rectangle {
+                        border-radius: 16px;
+                        background: @linear-gradient(125deg, #143f3c 0%, #1b2a3f 55%, #2a1f3d 100%);
+                        border-width: 1px;
+                        border-color: #ffffff14;
+                        HorizontalLayout {
+                            padding: 28px;
+                            spacing: 24px;
+                            Rectangle {
+                                width: 96px;
+                                height: 96px;
+                                border-radius: 22px;
+                                background: #00000040;
+                                clip: true;
+                                Image {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: @image-url("logo.png");
+                                    image-fit: cover;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Text {
+                                    text: "DivaX Native";
+                                    color: white;
+                                    font-size: 28px;
+                                    font-weight: 750;
+                                }
+                                Text {
+                                    text: "Project DIVA X, recompiled to run natively on " + (root.platform == "macOS" ? "Apple Silicon" : root.platform + " (x86-64)") + ".";
+                                    color: #c9d6dd;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    padding-top: 6px;
+                                    Badge { text: "Version " + root.version; }
+                                    Badge { text: root.graphics-api; }
+                                    Badge { text: "GPL-2.0"; }
+                                }
+                            }
+                        }
+                    }
+                    if root.page == 4: Section {
+                        title: "Folders";
+                        InfoRow { label: "Data"; value: root.data-path; open => { root.open-path(root.data-path); } }
+                        InfoRow { label: "Settings"; value: root.settings-path; open => { root.open-path(root.settings-path); } }
+                        InfoRow { label: "Saves"; value: root.save-path; open => { root.open-saves(); } }
+                        InfoRow { label: "Backups"; value: root.backups-path; open => { root.open-path(root.backups-path); } }
+                        InfoRow { label: "Logs"; value: root.logs-path; open => { root.open-logs(); } }
+                    }
+                    if root.page == 4: Section {
+                        title: "Legal";
+                        Text {
+                            text: "DivaX ships no game files, firmware or keys; the game is installed only from files you own. It is an independent project, not affiliated with Sony Interactive Entertainment, SEGA or Crypton Future Media.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Action { text: "View on GitHub"; clicked => { root.open-website(); } }
+                        }
+                    }
+                }
+            }
+
+            if root.toast != "": Rectangle {
+                y: parent.height - self.height - 20px;
+                x: (parent.width - self.width) / 2;
+                width: min(parent.width - 48px, 520px);
+                height: toast-text.preferred-height + 24px;
+                border-radius: 10px;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.line;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #00000080;
+                toast-text := Text {
+                    x: 16px;
+                    width: parent.width - 32px;
+                    text: root.toast;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

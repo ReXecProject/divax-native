@@ -1,0 +1,76 @@
+[package]
+name = "divax-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless entry point for DivaX Native: inspect paths, settings and pipeline stages."
+
+[lib]
+name = "divax_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "divaxctl"
+path = "src/main.rs"
+
+[features]
+default = ["android-package", "xbone-package", "game-divax"]
+# `divaxctl install --android`: the APK writer. The games themselves build without it.
+android-package = ["dep:p256", "dep:rand_core"]
+# `divaxctl install --xbone`: the Xbox One UWP MSIX builder & signer.
+xbone-package = []
+# Link Project DIVA X (PCSB01007) native engine replacements by guest address.
+game-divax = ["divax-native/game-divax"]
+
+[dependencies]
+divax-native.workspace = true
+divax-core.workspace = true
+divax-container.workspace = true
+divax-loader.workspace = true
+divax-analyze.workspace = true
+divax-codegen.workspace = true
+divax-rt.workspace = true
+divax-boot.workspace = true
+divax-gfx.workspace = true
+divax-gpu.workspace = true
+divax-input.workspace = true
+divax-xbone.workspace = true
+serde_json = "1"
+sha2.workspace = true
+toml.workspace = true
+# The game's icon, for its window.
+png = "0.18"
+# Signing Android packages (`apk.rs`).
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+
+# Desktop & Android windowing (`winit` / `softbuffer`). Excluded on Xbox One UWP so desktop Win32
+# DLLs (`user32`, `gdi32`, `shell32`, `dwmapi`) are never linked into the AppContainer binary.
+[target.'cfg(not(target_vendor = "uwp"))'.dependencies]
+winit.workspace = true
+softbuffer.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+divax-metal.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+divax-d3d12.workspace = true
+naga = { version = "31", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { workspace = true, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+softbuffer = { workspace = true, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+
+# Android: the game window is a NativeActivity (no Java), started by winit's Android backend.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+raw-window-handle = "0.6"
+libc = "0.2"
+# The loading screen's text, in the phone's own font (`loading.rs`).
+ab_glyph = "0.2"
+
+[dev-dependencies]
+ab_glyph = "0.2"

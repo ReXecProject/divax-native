@@ -1,0 +1,32 @@
+[package]
+name = "divax-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Gamepad reading for DivaX Native, shared by the game and the launcher."
+
+[dependencies]
+divax-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Vibration goes through Java's `Vibrator` (no NDK API): raw JNI, and the activity's VM.
+jni-sys = "0.4"
+ndk-context = "0.1"
+
+[target.'cfg(all(windows, not(target_vendor = "uwp")))'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_XboxController"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Gaming_Input",
+  "Win32_System_WinRT",
+] }

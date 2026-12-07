@@ -1,0 +1,35 @@
+[package]
+name = "divax-d3d12"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Draws captured GXM frames on the GPU with Direct3D 12 (Windows)"
+
+[dependencies]
+# WGSL → HLSL is pure Rust and checked on every platform (`divaxctl gpu-check`); the HLSL is
+# compiled with d3dcompiler_47.dll, part of Windows 10 and 11: no SDK to install.
+naga = { version = "31", default-features = false, features = ["wgsl-in", "hlsl-out"] }
+divax-gfx.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+  "Win32_System_Performance",
+  "Win32_System_Threading",
+] }
+
+# Direct3D 11 fallback & desktop power APIs are desktop-Windows only; Xbox One UWP is pure D3D12.
+[target.'cfg(all(windows, not(target_vendor = "uwp")))'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Graphics_Direct3D11",
+  "Win32_System_Power",
+] }

@@ -1,0 +1,13 @@
+[package]
+name = "divax-gfx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GXM state as an API-neutral draw stream, and the GXP shader program format"
+
+[dependencies]
+serde.workspace = true
+flate2.workspace = true
+serde_json = "1"

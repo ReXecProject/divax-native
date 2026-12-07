@@ -1,0 +1,48 @@
+// Control-flow helpers called by generated guest code.
+//
+// Instruction semantics are not defined here: arithmetic, shifts, flags and memory operations
+// come from `divax_rt::alu`, `divax_rt::ops`, `divax_rt::vfp` and `divax_rt::neon`, the same
+// functions `divax-codegen`'s executor calls. What remains is how control leaves a generated
+// function: calls through the dispatcher, the check after a call returns, and stopping the guest
+// thread when it cannot go on.
+
+use divax_rt::exec::{self, Stop};
+use divax_rt::{Cpu, GuestMemory};
+
+/// Called when generated code reaches an instruction the emitter does not support yet. The caller
+/// has set r15 to its address.
+#[inline(never)]
+#[cold]
+pub fn trap(cpu: &mut Cpu, word: u32) -> ! {
+    exec::stop(Stop::Untranslated { at: cpu.r[15], word })
+}
+
+/// A guest load or store outside guest memory.
+#[inline(never)]
+#[cold]
+pub fn fault(cpu: &mut Cpu, addr: u32) -> ! {
+    exec::stop(Stop::Fault { at: cpu.r[15], addr })
+}
+
+/// A call or tail call to an address that is not a function of this module.
+#[inline(always)]
+pub fn call(cpu: &mut Cpu, mem: &mut GuestMemory, target: u32) {
+    exec::call(cpu, mem, target)
+}
+
+/// After a call: the callee must have come back to the instruction after it.
+#[inline(always)]
+pub fn expect_return(cpu: &mut Cpu, expected: u32) {
+    if cpu.r[15] != expected {
+        unexpected_return(cpu, expected)
+    }
+}
+
+#[inline(never)]
+#[cold]
+fn unexpected_return(cpu: &mut Cpu, expected: u32) -> ! {
+    exec::stop(Stop::UnexpectedReturn {
+        expected,
+        got: cpu.r[15],
+    })
+}

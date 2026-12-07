@@ -1,0 +1,30 @@
+[package]
+name = "divax-xbone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Xbox One UWP platform module (AMD Jaguar btver2, 1080p 60fps, CoreWindow, MSIX assets & manifest)"
+
+[dependencies]
+png = "0.18"
+
+[target.'cfg(target_vendor = "uwp")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+  "ApplicationModel",
+  "ApplicationModel_Core",
+  "Foundation",
+  "Storage",
+  "Storage_Search",
+  "System",
+  "System_Display",
+  "UI_Core",
+  "UI_ViewManagement",
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_WinRT",
+] }
+windows-core = "0.62"

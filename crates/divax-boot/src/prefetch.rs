@@ -1,0 +1,300 @@
+//! Reading ahead for slow storage (SD cards, USB sticks, hard disks).
+//!
+//! The game reads nearly everything from one 2 GB archive (`rom/data.psarc`) at scattered
+//! offsets. On an SSD each read takes well under a millisecond; on an SD card a scattered read
+//! costs several, and a screen that needs a few hundred of them stalls. So DivaX learns which
+//! parts of the read-only files the game reads, in the order it first needs them
+//! ([`note`], in chunks of [`CHUNK`] bytes), keeps that list next to the installed game
+//! (`read-profile.txt`, merged over runs), and on the next start a background thread reads those
+//! chunks back in that order, so the system's file cache holds them before the game asks.
+//!
+//! The reader never competes with the game: it runs at the lowest CPU and I/O priority the
+//! system has ([`crate::platform::background_thread`]), waits while any game read is in flight
+//! and for a moment after, reads at most [`RUN`] bytes at a time, and stops at a budget of the
+//! memory the system has free. On a fast disk it is simply done sooner.
+//!
+//! `DIVAX_PREFETCH=0` turns it off.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The profile's granularity: large enough to read efficiently, small enough not to drag in
+/// much the game does not use.
+pub(crate) const CHUNK: u64 = 256 * 1024;
+/// The most one background read takes (adjacent chunks are joined up to this).
+const RUN: u64 = 4 << 20;
+/// How long the disk must have been free of game reads before the reader takes its turn.
+const QUIET: Duration = Duration::from_millis(4);
+/// The profile file, in the installed game's folder.
+const PROFILE: &str = "read-profile.txt";
+/// At most this much of the files is read ahead, whatever memory is free.
+const MAX_BUDGET: u64 = 1536 << 20;
+
+/// Game reads in flight now.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// When the last game read ended (ms since [`epoch`]).
+static LAST_READ_MS: AtomicU64 = AtomicU64::new(0);
+/// Chunks read ahead, and the game's reads that found their chunk already read ahead.
+static PREFETCHED: AtomicU64 = AtomicU64::new(0);
+static PROFILE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn epoch() -> Instant {
+    static E: OnceLock<Instant> = OnceLock::new();
+    *E.get_or_init(Instant::now)
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64
+}
+
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DIVAX_PREFETCH").map_or(true, |v| v != "0"))
+}
+
+/// One file's chunks, in the order the game first read them.
+#[derive(Default)]
+struct Track {
+    seen: Vec<u64>,
+    order: Vec<u32>,
+}
+
+impl Track {
+    fn add(&mut self, chunk: u32) -> bool {
+        let (word, bit) = (chunk as usize / 64, chunk % 64);
+        if word >= self.seen.len() {
+            self.seen.resize(word + 1, 0);
+        }
+        if self.seen[word] >> bit & 1 != 0 {
+            return false;
+        }
+        self.seen[word] |= 1 << bit;
+        self.order.push(chunk);
+        true
+    }
+}
+
+#[derive(Default)]
+struct Profile {
+    /// Where the profile is kept; nothing is recorded before [`start`] names it.
+    file: Option<PathBuf>,
+    /// Guest path ("app0:rom/data.psarc") → its chunks.
+    files: HashMap<String, Track>,
+}
+
+fn profile() -> MutexGuard<'static, Profile> {
+    static P: OnceLock<Mutex<Profile>> = OnceLock::new();
+    P.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A game read of a read-only file is starting: the reader holds back until [`read_end`].
+pub(crate) fn read_start() {
+    ACTIVE.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The read [`read_start`] announced is over.
+pub(crate) fn read_end() {
+    LAST_READ_MS.store(now_ms(), Ordering::Release);
+    ACTIVE.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// The game read `len` bytes at `offset` of the read-only file at guest path `path`.
+pub(crate) fn note(path: &str, offset: u64, len: u64) {
+    if len == 0 || !enabled() {
+        return;
+    }
+    let mut p = profile();
+    if p.file.is_none() {
+        return;
+    }
+    let first = offset / CHUNK;
+    let last = (offset + len - 1) / CHUNK;
+    let track = p.files.entry(path.to_string()).or_default();
+    let mut added = false;
+    for chunk in first..=last.min(u64::from(u32::MAX)) {
+        added |= track.add(chunk as u32);
+    }
+    if added {
+        PROFILE_DIRTY.store(true, Ordering::Release);
+    }
+}
+
+fn parse(text: &str) -> HashMap<String, Track> {
+    let mut files = HashMap::new();
+    let mut lines = text.lines();
+    // Written with another chunk size: start over.
+    if lines.next() != Some(&format!("divax read profile {CHUNK}")[..]) {
+        return files;
+    }
+    for line in lines {
+        let Some((path, chunks)) = line.split_once('\t') else {
+            continue;
+        };
+        let track: &mut Track = files.entry(path.to_string()).or_default();
+        for c in chunks.split(' ').filter_map(|c| c.parse::<u32>().ok()) {
+            track.add(c);
+        }
+    }
+    files
+}
+
+fn save(file: &Path) {
+    if !PROFILE_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let text = {
+        let p = profile();
+        let mut out = format!("divax read profile {CHUNK}\n");
+        let mut paths: Vec<_> = p.files.keys().collect();
+        paths.sort();
+        for path in paths {
+            let order = &p.files[path].order;
+            out.push_str(path);
+            out.push('\t');
+            for (i, c) in order.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&c.to_string());
+            }
+            out.push('\n');
+        }
+        out
+    };
+    let partial = file.with_extension("part");
+    if std::fs::write(&partial, text).is_ok() {
+        let _ = std::fs::rename(partial, file);
+    }
+}
+
+/// Start reading ahead what earlier runs read of the device mounted from `root` (`app0:`), and
+/// record this run's reads into the profile kept in `root`'s parent folder.
+pub(crate) fn start(device: &str, root: &Path) {
+    if !enabled() {
+        return;
+    }
+    let Some(file) = root.parent().map(|p| p.join(PROFILE)) else {
+        return;
+    };
+    let learned = std::fs::read_to_string(&file)
+        .map(|t| parse(&t))
+        .unwrap_or_default();
+    // The reading order: each file's chunks as first read, files in turn by name (a game has a
+    // main archive; the rest are small).
+    let mut work: Vec<(PathBuf, Vec<u32>)> = learned
+        .iter()
+        .filter_map(|(path, track)| {
+            let rest = path.strip_prefix(device)?;
+            let mut host = root.to_path_buf();
+            host.extend(rest.split(['/', '\\']).filter(|p| !p.is_empty() && *p != "."));
+            Some((host, track.order.clone()))
+        })
+        .collect();
+    work.sort_by(|a, b| a.0.cmp(&b.0));
+    {
+        let mut p = profile();
+        p.files = learned;
+        p.file = Some(file.clone());
+    }
+    let _ = std::thread::Builder::new()
+        .name("divax-prefetch".into())
+        .spawn(move || run(&file, work));
+}
+
+fn budget() -> u64 {
+    let free = crate::platform::available_memory().unwrap_or(2 << 30);
+    (free / 3).min(MAX_BUDGET)
+}
+
+/// Wait until no game read has been in flight for [`QUIET`].
+fn wait_turn() {
+    loop {
+        let idle = ACTIVE.load(Ordering::Acquire) == 0
+            && now_ms().saturating_sub(LAST_READ_MS.load(Ordering::Acquire))
+                >= QUIET.as_millis() as u64;
+        if idle {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>) {
+    crate::platform::background_thread();
+    let started = Instant::now();
+    let budget = budget();
+    let mut read = 0u64;
+    let mut buf = vec![0u8; RUN as usize];
+    'files: for (host, order) in &work {
+        let Ok(file) = File::open(host) else { continue };
+        let size = file.metadata().map_or(0, |m| m.len());
+        let mut i = 0;
+        while i < order.len() {
+            // Chunks adjacent in the file and in the order: one read.
+            let first = order[i];
+            let mut n = 1;
+            while i + n < order.len()
+                && order[i + n] == first + n as u32
+                && u64::from(n as u32 + 1) * CHUNK <= RUN
+            {
+                n += 1;
+            }
+            i += n;
+            let offset = u64::from(first) * CHUNK;
+            if offset >= size {
+                continue;
+            }
+            let len = (n as u64 * CHUNK).min(size - offset);
+            if read + len > budget {
+                break 'files;
+            }
+            wait_turn();
+            let mut done = 0usize;
+            while (done as u64) < len {
+                match crate::platform::read_at(&file, &mut buf[done..len as usize], offset + done as u64) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => done += k,
+                }
+            }
+            read += done as u64;
+            PREFETCHED.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+    if read > 0 {
+        eprintln!(
+            "[io] read ahead {} MiB of what earlier runs used, in {:.1} s",
+            read >> 20,
+            started.elapsed().as_secs_f32()
+        );
+    }
+    // From now on, keep the profile current (new screens, new songs) without writing it on the
+    // game's threads.
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        save(profile_file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_keeps_first_read_order_and_reads_back() {
+        let mut t = Track::default();
+        for c in [5, 1, 5, 2, 70, 1] {
+            t.add(c);
+        }
+        assert_eq!(t.order, [5, 1, 2, 70]);
+        let text = format!("divax read profile {CHUNK}\napp0:rom/data.psarc\t9 3 4\n");
+        let files = parse(&text);
+        assert_eq!(files["app0:rom/data.psarc"].order, [9, 3, 4]);
+        assert!(parse("divax read profile 1\nx\t1\n").is_empty());
+    }
+}

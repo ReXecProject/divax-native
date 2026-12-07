@@ -1,0 +1,46 @@
+# Graphics, sound and timing
+
+## Graphics backends
+
+All GPU backends share one common `divax_gfx` GXP parser, USSE decoder, texture decoder, wide-screen
+aspect fitter, and `divax_gpu` frontend trait:
+
+| Platform | Primary GPU Backend | Fallback | Shader Pipeline |
+| :--- | :--- | :--- | :--- |
+| macOS | Metal (`divax-metal`) | Software | USSE → MSL |
+| Linux / Steam Deck | Vulkan 1.3 (`divax-vulkan`) | Software | USSE → WGSL → SPIR-V (`naga`) |
+| Android | Vulkan 1.1+ (`divax-vulkan`) | OpenGL ES 3.0 (`gles`) | USSE → WGSL → SPIR-V / GLSL (`naga`) |
+| Windows Desktop | Direct3D 12 (`divax-d3d12`) | Direct3D 11 (`d3d11`) | USSE → WGSL → HLSL SM 5.1 / 5.0 (`naga` + `d3dcompiler_47`) |
+| Xbox One (UWP) | **Pure Direct3D 12** (`divax-d3d12`) | None (`d3d11` excluded) | USSE → WGSL → HLSL SM 5.1 (precompiled DXBC cache) |
+
+- **Direct guest memory access:** On Metal, Vulkan (`DIVAX_ZERO_COPY=1`), and desktop Direct3D 12 where supported, the GPU reads vertex, index, and uniform data straight from guest memory; upload arenas handle hardware/targets where coherent host-import isn't available (including UWP D3D12).
+- **Partial surface updates:** Self-referencing render targets track dirty scissor rectangles so only modified regions copy per draw.
+- **Wide screens:** 16:9 game output renders at its exact aspect ratio with **Ambient** (blurred side fill), **Original** (letterbox/pillarbox), **Zoom**, or **Stretch** configured under **Graphics → Wide screens** (`DIVAX_SCREEN`).
+
+## Resolution & scaling
+
+The PS Vita renders natively at `960 × 544`:
+
+- **Desktop / macOS / Linux:** Integer scales from `1×` (`960 × 544`) up to `6×` (`5760 × 3264`), with optional **Dynamic resolution** stepping scale to preserve target frame time and a **Low-end mode** for integrated GPUs.
+- **Xbox One (UWP):** Configured for `2×` (`1920 × 1088` crisp pixel-matched inside `1920 × 1080` TV output) at 60 FPS.
+- **Android:** Renders cleanly at `1×` (configurable via `DIVAX_SCALE`) with fitted window buffers to maximize GPU thermal headroom.
+
+## Shader cache
+
+First-run pipeline compilation stalls are eliminated cleanly via:
+
+1. **Runtime variant recording:** Each new `(vertex program, fragment program, blend state, color/depth format)` tuple is appended to `Game/<TitleId>/shaders/variants.jsonl`, storing raw GXP blobs under `shaders/programs/<hash>.gxp`.
+2. **Pre-warming (`divaxctl precache` / startup):** Known variants and seed tuples (`crates/divax-cli/shaders/<TitleId>.jsonl` — hashes/pipeline metadata only, zero game shaders) are compiled before gameplay starts. On Direct3D 12/11 (including Xbox One MSIX builds), compiled DXBC blobs are cached in `shaders/d3d12/`.
+
+## Frame-rate rules & VSync
+
+Players choose **60 FPS**, **120 FPS**, or **Unlimited** (fixed at **60 Hz** on Xbox One TV output):
+
+- **During songs:** Runs at the chosen rate (for titles whose PV clock steps proportionally to audio time).
+- **Menus, loading, results & H.264 movies:** Capped at **60 FPS** so frame-stepped animations and 29.97 FPS videos play at normal speed without double-stepping or stalling.
+- **Display-locked VSync:** Uses platform presentation timestamps (`addPresentedHandler` on Metal, `VK_KHR_present_wait` on Vulkan, `IDXGISwapChain::GetFrameStatistics` on D3D12/D3D11) to align frame pacing to real refresh boundaries.
+
+## Sound & movies
+
+- **Audio:** `divax_native::sound` (plus clean-room `sceNgs`/`sceAudioOut` HLE across the trilogy) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA/PipeWire, WASAPI, AAudio).
+- **Video:** `sceAvcdec` routes H.264 Annex B streams to VideoToolbox (macOS), bundled H.264-only LGPL `libavcodec` (Linux), Media Foundation `CLSID_MSH264DecoderMFT` (Windows / Xbox One), or `AMediaCodec` (Android), reordering B-frames into display order (`avc_order`).
