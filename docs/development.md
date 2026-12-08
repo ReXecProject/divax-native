@@ -63,7 +63,7 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `DIVAX_SAVES`, `DIVAX_MODULES` | Override save or bundled module folder for `run` |
 | `DIVAX_FPS`, `DIVAX_SCALE`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT`, `DIVAX_SCREEN`, `DIVAX_FIXED_MENU_SCALE` | Runtime video/input overrides (`DIVAX_FIXED_MENU_SCALE=1` keeps menus at the native scale instead of adapting) |
 | `DIVAX_RUN_SECONDS`, `DIVAX_PRESS` | Scripted run duration and timed button injections |
-| `DIVAX_LOG_FPS`, `DIVAX_GPU_TIME`, `DIVAX_TRACE_FRAMES` | FPS, GPU timing, and frame pipeline diagnostics |
+| `DIVAX_LOG_FPS`, `DIVAX_GPU_TIME`, `DIVAX_TRACE_FRAMES`, `DIVAX_LOG_DRAWS` | FPS, GPU timing, frame pipeline diagnostics, and per-draw GPU timing (`[draws]`, slowest eight, with the fragment program hash) |
 | `DIVAX_D3D=11\|12`, `DIVAX_GPU=<name>` | Windows adapter & Direct3D backend selection (`11` unavailable on Xbox One UWP) |
 | `DIVAX_D3D12_DEBUG=1`, `DIVAX_D3D11_DEBUG=1` | Enable Direct3D validation layers |
 | `DIVAX_VULKAN=1`, `DIVAX_GLES=1`, `DIVAX_MAILBOX=1`, `DIVAX_ZERO_COPY=1` | Vulkan/GLES renderer & swapchain selection |

@@ -498,6 +498,17 @@ pub fn frame_stats() -> (Option<f32>, u32, u64) {
 
 /// Passes a frame times with `DIVAX_LOG_PASSES`.
 const TIMED_PASSES: usize = 32;
+/// Indexed draws a frame times with `DIVAX_LOG_DRAWS`.
+const TIMED_DRAWS: usize = 128;
+
+/// One timed draw: where it is (pass, position in the pass), what it draws, and its shader.
+struct DrawLog {
+    pass: usize,
+    count: u32,
+    fragment: u64,
+    wgsl: u64,
+    scissor: [u32; 4],
+}
 
 /// Surface copies drawn (`Renderer::blit`) rather than made with `vkCmdCopyImage`;
 /// `DIVAX_BLIT_COPIES=0` copies.
@@ -511,6 +522,12 @@ fn blit_copies() -> bool {
 fn depth_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DIVAX_SKIP_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Time each indexed draw (`DIVAX_LOG_DRAWS=1`): every two seconds, the slowest of them.
+fn log_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_LOG_DRAWS").is_some_and(|v| v != "0"))
 }
 
 /// `VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` (ash 0.38 does not name it).
@@ -656,6 +673,10 @@ struct Arena {
     recording: bool,
     /// Two timestamps: the frame's commands start and its draws end.
     queries: vk::QueryPool,
+    /// Two timestamps per indexed draw, with `DIVAX_LOG_DRAWS=1`.
+    draw_queries: vk::QueryPool,
+    /// The draws timed in this frame, in the order they were recorded.
+    draws: Vec<DrawLog>,
     /// The end was written: the results can be read once the frame is done.
     stamped: bool,
     /// The passes timed in this frame: target size and draws.
@@ -715,6 +736,16 @@ impl Arena {
                         None,
                     )
                     .map_err(vkerr("query pool"))?,
+                draw_queries: cx
+                    .device
+                    .create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(2 * TIMED_DRAWS as u32),
+                        None,
+                    )
+                    .map_err(vkerr("query pool"))?,
+                draws: Vec::new(),
                 stamped: false,
                 passes: Vec::new(),
             })
@@ -793,12 +824,19 @@ impl Arena {
                         GPU_NS.store(ns.max(1), Ordering::Relaxed);
                     }
                     self.report_passes(cx, tick);
+                    self.report_draws(cx, tick);
                 }
                 cx.device.cmd_reset_query_pool(
                     self.commands,
                     self.queries,
                     0,
                     2 + 2 * TIMED_PASSES as u32,
+                );
+                cx.device.cmd_reset_query_pool(
+                    self.commands,
+                    self.draw_queries,
+                    0,
+                    2 * TIMED_DRAWS as u32,
                 );
                 cx.device.cmd_write_timestamp(
                     self.commands,
@@ -810,7 +848,64 @@ impl Arena {
         }
         self.stamped = false;
         self.passes.clear();
+        self.draws.clear();
         (done, begun.map_err(vkerr("command buffer")))
+    }
+
+    /// With `DIVAX_LOG_DRAWS=1`, every two seconds: the frame's slowest indexed draws.
+    fn report_draws(&self, cx: &Context, tick: f32) {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        if self.draws.is_empty() || !log_draws() {
+            return;
+        }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        let n = self.draws.len();
+        let mut stamps = vec![0u64; 2 * n];
+        // SAFETY: the frame that wrote them is done.
+        if unsafe {
+            cx.device.get_query_pool_results(
+                self.draw_queries,
+                0,
+                &mut stamps,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let mut timed: Vec<(f32, usize)> = (0..n)
+            .map(|i| {
+                let ns = stamps[2 * i + 1].saturating_sub(stamps[2 * i]) as f64 * f64::from(tick);
+                (ns as f32 / 1e6, i)
+            })
+            .collect();
+        timed.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let list: Vec<String> = timed
+            .iter()
+            .take(8)
+            .map(|&(ms, i)| {
+                let d = &self.draws[i];
+                format!(
+                    "#{} draw {i}: {} idx 0x{:x} wgsl 0x{:x} [{}x{}] {ms:.1} ms",
+                    d.pass,
+                    d.count,
+                    d.fragment,
+                    d.wgsl,
+                    d.scissor[2],
+                    d.scissor[3],
+                )
+            })
+            .collect();
+        eprintln!(
+            "[draws] {} timed: {}",
+            n,
+            list.join(", ")
+        );
     }
 
     /// With `DIVAX_LOG_PASSES=1`, every two seconds: the frame's passes, slowest first.
@@ -1074,6 +1169,10 @@ struct Ready {
     pipeline: vk::Pipeline,
     /// Without dynamic state: what the pipeline is made from, for its fixed-state twin.
     source: Option<Rc<Source>>,
+    /// The fragment program's hash, for `DIVAX_LOG_DRAWS` and the shader cache.
+    fragment: u64,
+    /// The translated WGSL's hash (the `DIVAX_DUMP_WGSL` file name), with `DIVAX_LOG_DRAWS`.
+    wgsl: u64,
     vertex_sa: (Buf, usize),
     fragment_sa: (Buf, usize),
     /// Words in `fragment_sa`.
@@ -3295,6 +3394,12 @@ impl Renderer {
         Ok(Some(Ready {
             pipeline,
             source,
+            fragment: fp.hash,
+            wgsl: if log_draws() {
+                divax_gfx::hash64(fragment.info.source.as_bytes())
+            } else {
+                0
+            },
             vertex_sa,
             fragment_sa,
             fragment_sa_len,
@@ -3860,7 +3965,43 @@ impl Renderer {
                         cx.device.cmd_bind_index_buffer(commands, b.buffer, *at as u64, *ty);
                         last_index = Some(key);
                     }
+                    // With `DIVAX_LOG_DRAWS=1`: how long this draw took, for the frame's report.
+                    let slot = {
+                        let arena = self.arena();
+                        (log_draws() && arena.draws.len() < TIMED_DRAWS).then(|| {
+                            let slot = 2 * arena.draws.len() as u32;
+                            cx.device.cmd_write_timestamp(
+                                commands,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                arena.draw_queries,
+                                slot,
+                            );
+                            slot
+                        })
+                    };
                     cx.device.cmd_draw_indexed(commands, *count as u32, 1, 0, 0, 0);
+                    if let Some(slot) = slot {
+                        let arena = self.arena();
+                        cx.device.cmd_write_timestamp(
+                            commands,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            arena.draw_queries,
+                            slot + 1,
+                        );
+                        let s = r.scissor;
+                        arena.draws.push(DrawLog {
+                            pass: arena.passes.len().saturating_sub(1),
+                            count: *count as u32,
+                            fragment: r.fragment,
+                            wgsl: r.wgsl,
+                            scissor: [
+                                s.offset.x as u32,
+                                s.offset.y as u32,
+                                s.extent.width,
+                                s.extent.height,
+                            ],
+                        });
+                    }
                 }
             }
             if pass.is_some() {
