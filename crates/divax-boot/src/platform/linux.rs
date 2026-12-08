@@ -17,12 +17,14 @@ pub fn present_clock_ns() -> u64 {
 }
 
 /// Ahead of ordinary threads, as far as this user may (`RLIMIT_NICE`; nothing changes without
-/// it). The kernel's timers have no leeway to shrink as macOS's do.
+/// it). On Linux, also tighten timer slack to 1 µs so `clock_nanosleep` wakes on schedule.
 pub fn frame_thread_priority() {
-    // SAFETY: changes only the calling thread's nice level.
+    // SAFETY: changes only the calling thread's nice level and timer slack.
     unsafe {
         let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
         libc::setpriority(libc::PRIO_PROCESS, tid, -10);
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
     }
 }
 
@@ -47,6 +49,113 @@ pub fn sleep_precise(wait: Duration) {
 }
 
 // ---- files ---------------------------------------------------------------------------------
+
+/// Underlying storage medium used to tune read-ahead and concurrency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageKind {
+    Nvme,
+    Ssd,
+    Hdd,
+}
+
+impl StorageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageKind::Nvme => "NVMe",
+            StorageKind::Ssd => "SSD",
+            StorageKind::Hdd => "HDD",
+        }
+    }
+}
+
+/// Detect whether `path` resides on NVMe, SATA/USB SSD, or spinning disk via `/sys/dev/block`.
+pub fn storage_kind(path: &std::path::Path) -> StorageKind {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return StorageKind::Ssd;
+    };
+    let dev = meta.dev();
+    let major = libc::major(dev);
+    let minor = libc::minor(dev);
+    let block_dir = std::path::PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    let Ok(canonical) = std::fs::canonicalize(&block_dir) else {
+        return StorageKind::Ssd;
+    };
+    // Partition sysfs paths end at `.../nvme0n1/nvme0n1p2` or `.../sda/sda2`; check both leaf
+    // and parent directory, plus `slaves/` for dm-crypt / LVM volumes.
+    let mut dirs = vec![canonical.clone()];
+    if let Some(parent) = canonical.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Ok(slaves) = std::fs::read_dir(canonical.join("slaves")) {
+        for s in slaves.flatten() {
+            if let Ok(target) = std::fs::canonicalize(s.path()) {
+                dirs.push(target.clone());
+                if let Some(p) = target.parent() {
+                    dirs.push(p.to_path_buf());
+                }
+            }
+        }
+    }
+    let is_nvme = dirs.iter().any(|d| {
+        d.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("nvme"))
+    });
+    if is_nvme {
+        return StorageKind::Nvme;
+    }
+    for d in &dirs {
+        if let Ok(rot) = std::fs::read_to_string(d.join("queue/rotational")) {
+            return if rot.trim() == "0" {
+                StorageKind::Ssd
+            } else {
+                StorageKind::Hdd
+            };
+        }
+    }
+    StorageKind::Ssd
+}
+
+/// Open a read-only asset file with Linux page-cache hints (`POSIX_FADV_SEQUENTIAL` for
+/// streaming media, `POSIX_FADV_RANDOM` for scattered archives).
+pub fn open_readonly_fast(path: &std::path::Path, sequential: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        let advice = if sequential {
+            libc::POSIX_FADV_SEQUENTIAL
+        } else {
+            libc::POSIX_FADV_RANDOM
+        };
+        // SAFETY: valid file descriptor from `File::open`.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+    }
+    let _ = sequential;
+    Ok(file)
+}
+
+/// Ask the kernel to asynchronously populate (`POSIX_FADV_WILLNEED`) or mark random (`RANDOM`)
+/// a file range. Returns `true` when the kernel handles the prefetch hint directly.
+pub fn advise_file_read(file: &std::fs::File, offset: u64, len: u64, random: bool) -> bool {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let advice = if random {
+            libc::POSIX_FADV_RANDOM
+        } else {
+            libc::POSIX_FADV_WILLNEED
+        };
+        // SAFETY: valid descriptor; kernel bounds-checks `offset`/`len`.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, advice) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, len, random);
+        false
+    }
+}
 
 /// Read at `offset` without moving the file's position (`pread`): several threads may read one
 /// file at once.

@@ -436,9 +436,20 @@ pub fn prepare_linker(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-/// The processor level the game is compiled for: `x86-64-v3` (AVX2, FMA, BMI2) when this
-/// processor has it, else `x86-64-v2` (SSE4.2, POPCNT), else plain `x86-64`. `DIVAX_TARGET_CPU`
-/// overrides it (`native`, for one). None on other processors: their default is used.
+/// Detect Steam Deck (AMD VanGogh Zen 2) on Linux via environment or DMI product name.
+#[cfg(target_os = "linux")]
+fn is_steam_deck() -> bool {
+    if std::env::var_os("SteamDeck").is_some_and(|v| v != "0") {
+        return true;
+    }
+    std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
+        .is_ok_and(|p| p.contains("Jupiter") || p.contains("Galileo"))
+}
+
+/// The processor level the game is compiled for: `znver2` on Steam Deck, `x86-64-v3` (AVX2, FMA,
+/// BMI2) when this processor has it, else `x86-64-v2` (SSE4.2, POPCNT), else plain `x86-64`.
+/// `DIVAX_TARGET_CPU` overrides it (`native`, for one). None on other processors: their default
+/// is used.
 pub fn target_cpu() -> Option<String> {
     if let Ok(cpu) = std::env::var("DIVAX_TARGET_CPU")
         && !cpu.is_empty()
@@ -447,6 +458,10 @@ pub fn target_cpu() -> Option<String> {
     }
     #[cfg(target_arch = "x86_64")]
     {
+        #[cfg(target_os = "linux")]
+        if is_steam_deck() {
+            return Some("znver2".into());
+        }
         use std::arch::is_x86_feature_detected as has;
         let v2 = has!("sse4.2") && has!("popcnt") && has!("ssse3") && has!("cmpxchg16b");
         let v3 = v2
@@ -475,6 +490,8 @@ pub fn target_cpu() -> Option<String> {
 /// What the user-facing label of [`target_cpu`] is.
 pub fn target_cpu_label(cpu: &str) -> &str {
     match cpu {
+        "znver2" => "AMD Zen 2 (AVX2)",
+        "btver2" => "AMD Jaguar (SSE4.2/AVX)",
         "x86-64-v3" => "AVX2",
         "x86-64-v2" => "SSE4.2",
         other => other,
@@ -483,14 +500,77 @@ pub fn target_cpu_label(cpu: &str) -> &str {
 
 /// This computer's memory in bytes, when known.
 pub fn memory_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib * 1024)
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(kib * 1024);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut bytes = 0u64;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `sysctlbyname("hw.memsize")` writes at most `len` bytes into `bytes`.
+        let ok = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut bytes).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        } == 0;
+        return ok.then_some(bytes);
+    }
+    #[cfg(all(windows, not(target_vendor = "uwp")))]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut m = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: zeroed/initialized struct with `dw_length` set to its exact byte size.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        return ok.then_some(m.ull_total_phys);
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
-/// The link-time optimisation of the game build on Linux: `DIVAX_LTO` (`off`, `thin`, `fat`), else
-/// thin LTO when the computer has the memory for it (16 GiB), else none.
+/// The link-time optimisation of the game build: `DIVAX_LTO` (`off`, `thin`, `fat`), else
+/// thin LTO when the computer has the memory for it (>= 8 GiB), else none.
 pub fn game_lto() -> String {
     if let Ok(lto) = std::env::var("DIVAX_LTO")
         && !lto.is_empty()
@@ -498,7 +578,7 @@ pub fn game_lto() -> String {
         return lto;
     }
     match memory_bytes() {
-        Some(m) if m >= 15 << 30 => "thin".into(),
+        Some(m) if m >= (7 << 30) => "thin".into(),
         _ => "off".into(),
     }
 }
@@ -534,15 +614,17 @@ impl BuildSettings {
             summary.push(target_cpu_label(&cpu).to_string());
             flags.extend(["-C".into(), format!("target-cpu={cpu}")]);
         }
+        if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
+            let lto = game_lto();
+            summary.push(format!("LTO {lto}"));
+            s.env.push(("CARGO_PROFILE_RELEASE_LTO".into(), lto));
+        }
         if cfg!(windows) {
             // The C runtime linked in: the game runs without the Visual C++ Redistributable,
             // which a fresh Windows does not have.
             flags.extend(["-C".into(), "target-feature=+crt-static".into()]);
         }
         if cfg!(target_os = "linux") {
-            let lto = game_lto();
-            summary.push(format!("LTO {lto}"));
-            s.env.push(("CARGO_PROFILE_RELEASE_LTO".into(), lto));
             // The game finds the libraries DivaX carries (FFmpeg's decoder, xkbcommon) in the
             // `lib` folder beside it, also those it opens itself while running.
             let lld = if system_cc().is_none() {

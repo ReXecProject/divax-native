@@ -343,6 +343,13 @@ fn map(len: usize) -> io::Result<*mut u8> {
     if p == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
+    // Back large guest mappings with 2 MiB Transparent Huge Pages on Linux to cut TLB misses.
+    #[cfg(target_os = "linux")]
+    if len >= (2 << 20) && std::env::var_os("DIVAX_HUGEPAGES").is_none_or(|v| v != "0") {
+        // SAFETY: `p` is a valid page-aligned private mapping of `len` bytes; `EINVAL` if THP is
+        // disabled on this kernel is harmless.
+        unsafe { libc::madvise(p, len, libc::MADV_HUGEPAGE) };
+    }
     // mmap returns host-page-aligned memory: 16 KiB on Apple Silicon, at least 4 KiB elsewhere.
     debug_assert!((p as usize).is_multiple_of(PAGE));
     Ok(p.cast())

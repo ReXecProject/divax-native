@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 type Object<T> = Retained<ProtocolObject<T>>;
 type Tex = Object<dyn MTLTexture>;
@@ -247,7 +249,7 @@ pub struct Renderer {
     completed: Option<Completed>,
     device: Object<dyn MTLDevice>,
     queue: Object<dyn MTLCommandQueue>,
-    programs: HashMap<u64, Result<Rc<Parsed>, String>>,
+    programs: HashMap<u64, Result<Arc<Parsed>, String>>,
     vertex: HashMap<VertexKey, Result<Rc<Compiled>, String>>,
     fragment: HashMap<(u64, u32), Result<Rc<Compiled>, String>>,
     pipelines: HashMap<PipelineKey, Result<Object<dyn MTLRenderPipelineState>, String>>,
@@ -627,12 +629,12 @@ impl Renderer {
             .ok_or_else(|| format!("{name} missing"))
     }
 
-    fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Rc<Parsed>, String> {
+    fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Arc<Parsed>, String> {
         if let Some(p) = self.programs.get(&hash) {
             return p.clone();
         }
         let bytes = store.program(hash).ok_or("program missing")?;
-        let parse = || -> Result<Rc<Parsed>, String> {
+        let parse = || -> Result<Arc<Parsed>, String> {
             let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
             let primary = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
             let secondary = Code::decode(&program.secondary, true).map_err(|e| e.to_string())?;
@@ -645,7 +647,7 @@ impl Renderer {
             sampler_units.sort_unstable();
             sampler_units.dedup();
             let cubes = program.cubes();
-            Ok(Rc::new(Parsed {
+            Ok(Arc::new(Parsed {
                 program,
                 primary,
                 secondary,
@@ -1008,22 +1010,125 @@ impl Renderer {
         };
         let variants = cache.variants(seed);
         let store = cache.store();
+        let n = variants.len();
+        let shown = |part: f64| ((part * n as f64).round() as usize).min(n);
+
+        let mut parsed_variants: Vec<(&Variant, Arc<Parsed>, Arc<Parsed>)> = Vec::with_capacity(n);
+        let mut vertex_jobs: Vec<(VertexKey, Arc<Parsed>, VertexProgram)> = Vec::new();
+        let mut fragment_jobs: Vec<((u64, u32), Arc<Parsed>)> = Vec::new();
+        let mut seen_v: HashSet<VertexKey> = HashSet::new();
+        let mut seen_f: HashSet<(u64, u32)> = HashSet::new();
+
+        for v in &variants {
+            let parsed = self
+                .parsed(v.vertex.hash, &store)
+                .and_then(|vs| Ok((vs, self.parsed(v.fragment, &store)?)));
+            if let Ok((vs, fs)) = parsed
+                && fs.program.kind == Kind::Fragment
+            {
+                let vkey = VertexKey::new(&v.vertex);
+                if !self.vertex.contains_key(&vkey) && seen_v.insert(vkey.clone()) {
+                    vertex_jobs.push((vkey, Arc::clone(&vs), v.vertex.clone()));
+                }
+                let fkey = (v.fragment, v.natural);
+                if !self.fragment.contains_key(&fkey) && seen_f.insert(fkey) {
+                    fragment_jobs.push((fkey, Arc::clone(&fs)));
+                }
+                parsed_variants.push((v, vs, fs));
+            }
+        }
+
+        let total_jobs = vertex_jobs.len() + fragment_jobs.len();
+        if total_jobs > 0 {
+            let threads = std::env::var("DIVAX_WARM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map_or(1, |k| k.get())
+                        .clamp(1, 12)
+                })
+                .max(1);
+            type MslSlot = Mutex<Option<Result<Function, String>>>;
+            let v_count = vertex_jobs.len();
+            let next = AtomicUsize::new(0);
+            let done = AtomicUsize::new(0);
+            let v_results: Vec<MslSlot> =
+                (0..vertex_jobs.len()).map(|_| Mutex::new(None)).collect();
+            let f_results: Vec<MslSlot> =
+                (0..fragment_jobs.len()).map(|_| Mutex::new(None)).collect();
+
+            std::thread::scope(|scope| {
+                for _ in 0..threads.min(total_jobs) {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= total_jobs {
+                                break;
+                            }
+                            if i < v_count {
+                                let (_, ref vs, ref vp) = vertex_jobs[i];
+                                let res = msl::vertex(&vs.program, &vs.primary, vp);
+                                *v_results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            } else {
+                                let fi = i - v_count;
+                                let ((_, natural), ref fs) = fragment_jobs[fi];
+                                let res = msl::fragment(&fs.program, &fs.primary, natural);
+                                *f_results[fi].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(res);
+                            }
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                loop {
+                    let finished = done.load(Ordering::Relaxed);
+                    progress(self, shown(finished as f64 / total_jobs as f64 * 0.2), n);
+                    if finished >= total_jobs {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+
+            for ((key, _, _), made) in vertex_jobs.into_iter().zip(v_results) {
+                if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let compiled = autoreleasepool(|_| {
+                        res.and_then(|info| {
+                            let function = self.compile(&info.source, "vmain")?;
+                            Ok(Rc::new(Compiled { function, info }))
+                        })
+                    });
+                    self.vertex.insert(key, compiled);
+                }
+            }
+            for ((key, _), made) in fragment_jobs.into_iter().zip(f_results) {
+                if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let compiled = autoreleasepool(|_| {
+                        res.and_then(|info| {
+                            let function = self.compile(&info.source, "fmain")?;
+                            Ok(Rc::new(Compiled { function, info }))
+                        })
+                    });
+                    self.fragment.insert(key, compiled);
+                }
+            }
+        } else {
+            progress(self, shown(0.2), n);
+        }
+
         let mut ready = 0;
         let mut outcome = Outcome::default();
-        for (i, v) in variants.iter().enumerate() {
+        let pv_len = parsed_variants.len().max(1);
+        for (i, (v, vs, fs)) in parsed_variants.into_iter().enumerate() {
             autoreleasepool(|_| {
-                let parsed = self
-                    .parsed(v.vertex.hash, &store)
-                    .and_then(|vs| Ok((vs, self.parsed(v.fragment, &store)?)));
-                if let Ok((vs, fs)) = parsed
-                    && fs.program.kind == Kind::Fragment
-                    && self.prepare(v, (&vs, &fs), &store, &mut outcome).is_ok()
-                {
+                if self.prepare(v, (&vs, &fs), &store, &mut outcome).is_ok() {
                     ready += 1;
                 }
             });
-            progress(self, i + 1, variants.len());
+            progress(self, shown(0.2 + 0.8 * ((i + 1) as f64 / pv_len as f64)), n);
         }
+        progress(self, n, n);
         self.shader_cache = Some(cache);
         ready
     }

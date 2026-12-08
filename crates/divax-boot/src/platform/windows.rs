@@ -95,6 +95,203 @@ pub fn sleep_precise(wait: Duration) {
 
 // ---- files ---------------------------------------------------------------------------------
 
+/// Underlying storage medium used to tune read-ahead and concurrency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageKind {
+    Nvme,
+    Ssd,
+    Hdd,
+}
+
+impl StorageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageKind::Nvme => "NVMe",
+            StorageKind::Ssd => "SSD",
+            StorageKind::Hdd => "HDD",
+        }
+    }
+}
+
+/// Detect whether `path` resides on NVMe, SSD (no seek penalty), or HDD.
+pub fn storage_kind(path: &std::path::Path) -> StorageKind {
+    #[cfg(target_vendor = "uwp")]
+    {
+        let _ = path;
+        StorageKind::Hdd
+    }
+    #[cfg(not(target_vendor = "uwp"))]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+        #[repr(C)]
+        struct StoragePropertyQuery {
+            property_id: u32,
+            query_type: u32,
+            additional_parameters: [u8; 1],
+        }
+        #[repr(C)]
+        struct DeviceSeekPenaltyDescriptor {
+            version: u32,
+            size: u32,
+            incurs_seek_penalty: u8,
+        }
+        #[repr(C)]
+        struct StorageAdapterDescriptor {
+            version: u32,
+            size: u32,
+            max_transfer_length: u32,
+            max_physical_pages: u32,
+            alignment_mask: u32,
+            adapter_uses_pio: u8,
+            adapter_scans_down: u8,
+            command_queueing: u8,
+            accelerated_transfer: u8,
+            bus_type: u8,
+            bus_major_version: u16,
+            bus_minor_version: u16,
+            srb_type: u8,
+            address_type: u8,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *const core::ffi::c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: HANDLE,
+            ) -> HANDLE;
+            fn DeviceIoControl(
+                h_device: HANDLE,
+                dw_io_control_code: u32,
+                lp_in_buffer: *const core::ffi::c_void,
+                n_in_buffer_size: u32,
+                lp_out_buffer: *mut core::ffi::c_void,
+                n_out_buffer_size: u32,
+                lp_bytes_returned: *mut u32,
+                lp_overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+        const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+        const OPEN_EXISTING: u32 = 3;
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002d_1400;
+        const BUS_TYPE_NVME: u8 = 17;
+
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return StorageKind::Ssd;
+        };
+        let Some(drive) = canon
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_alphabetic())
+        else {
+            return StorageKind::Ssd;
+        };
+        let volume: Vec<u16> = format!(r"\\.\{drive}:")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: queries storage metadata on a valid volume path with 0 desired access.
+        let handle = unsafe {
+            CreateFileW(
+                volume.as_ptr(),
+                0,
+                FILE_SHARE_READ_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return StorageKind::Ssd;
+        }
+        let mut kind = StorageKind::Ssd;
+        let mut bytes = 0u32;
+        let adapter_query = StoragePropertyQuery {
+            property_id: 1, // StorageAdapterProperty
+            query_type: 0,  // PropertyStandardQuery
+            additional_parameters: [0],
+        };
+        let mut adapter_desc: StorageAdapterDescriptor = unsafe { std::mem::zeroed() };
+        // SAFETY: querying `StorageAdapterProperty` on the opened volume handle.
+        if unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&raw const adapter_query).cast(),
+                std::mem::size_of::<StoragePropertyQuery>() as u32,
+                (&raw mut adapter_desc).cast(),
+                std::mem::size_of::<StorageAdapterDescriptor>() as u32,
+                &mut bytes,
+                std::ptr::null_mut(),
+            )
+        } != 0
+            && adapter_desc.bus_type == BUS_TYPE_NVME
+        {
+            kind = StorageKind::Nvme;
+        } else {
+            let seek_query = StoragePropertyQuery {
+                property_id: 7, // StorageDeviceSeekPenaltyProperty
+                query_type: 0,
+                additional_parameters: [0],
+            };
+            let mut seek_desc: DeviceSeekPenaltyDescriptor = unsafe { std::mem::zeroed() };
+            // SAFETY: querying `StorageDeviceSeekPenaltyProperty` on the opened volume handle.
+            if unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    (&raw const seek_query).cast(),
+                    std::mem::size_of::<StoragePropertyQuery>() as u32,
+                    (&raw mut seek_desc).cast(),
+                    std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+                    &mut bytes,
+                    std::ptr::null_mut(),
+                )
+            } != 0
+            {
+                kind = if seek_desc.incurs_seek_penalty == 0 {
+                    StorageKind::Ssd
+                } else {
+                    StorageKind::Hdd
+                };
+            }
+        }
+        // SAFETY: closes handle opened above.
+        unsafe { CloseHandle(handle) };
+        let _ = OsStrExt::encode_wide;
+        kind
+    }
+}
+
+/// Open a read-only asset file with Windows caching flags (`FILE_FLAG_SEQUENTIAL_SCAN` or
+/// `FILE_FLAG_RANDOM_ACCESS`).
+pub fn open_readonly_fast(path: &std::path::Path, sequential: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(if sequential {
+            FILE_FLAG_SEQUENTIAL_SCAN
+        } else {
+            FILE_FLAG_RANDOM_ACCESS
+        })
+        .open(path)
+}
+
+/// Page-cache read-ahead hint (handled synchronously via `read_at` fallback on Windows).
+pub fn advise_file_read(_file: &std::fs::File, _offset: u64, _len: u64, _random: bool) -> bool {
+    false
+}
+
 /// Read at `offset`. Windows moves the handle's position too, but DivaX keeps each file's
 /// position itself, so several threads may read one file at once.
 pub fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {

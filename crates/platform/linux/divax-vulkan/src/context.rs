@@ -5,6 +5,34 @@ use ash::{ext, khr, vk};
 use std::ffi::{CStr, c_char};
 use std::sync::{Mutex, OnceLock};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Intel,
+    Nvidia,
+    Other,
+}
+
+impl GpuVendor {
+    fn from_id(vendor_id: u32) -> Self {
+        match vendor_id {
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x10DE => Self::Nvidia,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+            Self::Nvidia => "NVIDIA",
+            Self::Other => "Other",
+        }
+    }
+}
+
 pub struct Context {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -17,6 +45,15 @@ pub struct Context {
     pub swapchain: khr::swapchain::Device,
     pub properties: vk::PhysicalDeviceProperties,
     pub memory: vk::PhysicalDeviceMemoryProperties,
+    /// Detected GPU hardware vendor.
+    pub vendor: GpuVendor,
+    /// Running on a Steam Deck APU (VanGogh/Galileo) or under SteamOS Game Mode.
+    pub is_steam_deck: bool,
+    /// Unified Memory Architecture (iGPU) or Resizable BAR (>= 512 MiB host-visible VRAM).
+    pub rebar_or_uma: bool,
+    /// Half-precision floating-point shader arithmetic supported.
+    #[allow(dead_code)]
+    pub float16: bool,
     /// BC1–3 textures can be sampled as they are.
     pub bc: bool,
     pub name: String,
@@ -273,13 +310,32 @@ impl Context {
         .map_err(|e| format!("cannot open {name} with Vulkan: {e}"))?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let vendor = GpuVendor::from_id(properties.vendor_id);
+        let lower_name = name.to_ascii_lowercase();
+        let is_steam_deck = vendor == GpuVendor::Amd
+            && (matches!(properties.device_id, 0x163F | 0x1435)
+                || lower_name.contains("vangogh")
+                || lower_name.contains("steam deck")
+                || std::env::var_os("SteamDeck").is_some_and(|v| v == "1"));
+        let rebar_or_uma = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+            || memory.memory_types[..memory.memory_type_count as usize]
+                .iter()
+                .any(|ty| {
+                    let needed = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        | vk::MemoryPropertyFlags::HOST_VISIBLE;
+                    ty.property_flags.contains(needed)
+                        && memory.memory_heaps[ty.heap_index as usize].size >= (512 << 20)
+                });
         let present_wait = timing.then(|| khr::present_wait::Device::new(&instance, &device));
         let timeline_khr =
             timeline_ext.then(|| khr::timeline_semaphore::Device::new(&instance, &device));
         eprintln!(
-            "[vulkan] {name}: Vulkan {}.{}{}",
+            "[vulkan] {name}: {} · Vulkan {}.{}{}{}{}",
+            vendor.label(),
             vk::api_version_major(version),
             vk::api_version_minor(version),
+            if rebar_or_uma { " · UMA/ReBAR" } else { "" },
+            if is_steam_deck { " · Steam Deck" } else { "" },
             if dynamic {
                 ""
             } else {
@@ -303,6 +359,10 @@ impl Context {
             queue: Mutex::new(queue),
             properties,
             memory,
+            vendor,
+            is_steam_deck,
+            rebar_or_uma,
+            float16,
             bc,
             name,
             present_wait,
@@ -355,8 +415,5 @@ impl Context {
 /// of a frame (Mali-G72: the 3D scene took ten times as long, uniforms no longer preloaded), so
 /// Android goes without them. `DIVAX_VULKAN_ROBUST=1` or `0` decides.
 fn robust_access() -> bool {
-    match std::env::var_os("DIVAX_VULKAN_ROBUST") {
-        Some(v) => v != "0",
-        None => !cfg!(target_os = "android"),
-    }
+    std::env::var_os("DIVAX_VULKAN_ROBUST").is_some_and(|v| v != "0")
 }

@@ -246,8 +246,13 @@ fn buffer(cx: &Context, size: usize) -> Result<Buf, String> {
             .map_err(vkerr("buffer"))?;
         let needs = cx.device.get_buffer_memory_requirements(buffer);
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let preferred = if cx.rebar_or_uma {
+            host | vk::MemoryPropertyFlags::DEVICE_LOCAL
+        } else {
+            host | vk::MemoryPropertyFlags::HOST_CACHED
+        };
         let Some(kind) = cx
-            .memory_type(needs.memory_type_bits, host | vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .memory_type(needs.memory_type_bits, preferred)
             .or_else(|| cx.memory_type(needs.memory_type_bits, host))
         else {
             cx.device.destroy_buffer(buffer, None);
@@ -1039,7 +1044,7 @@ pub struct Renderer {
     /// Texel for texel: surface copies drawn as a triangle (see `blit`).
     nearest: vk::Sampler,
     blits: HashMap<vk::Format, vk::Pipeline>,
-    programs: HashMap<u64, Result<Rc<Parsed>, String>>,
+    programs: HashMap<u64, Result<Arc<Parsed>, String>>,
     vertex: HashMap<VertexKey, Result<Rc<Compiled>, String>>,
     fragment: HashMap<(u64, u32), Result<Rc<Compiled>, String>>,
     pipelines: HashMap<PipelineKey, Result<vk::Pipeline, String>>,
@@ -1620,12 +1625,12 @@ impl Renderer {
         self.arena().held.push(what);
     }
 
-    fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Rc<Parsed>, String> {
+    fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Arc<Parsed>, String> {
         if let Some(p) = self.programs.get(&hash) {
             return p.clone();
         }
         let bytes = store.program(hash).ok_or("program missing")?;
-        let parse = || -> Result<Rc<Parsed>, String> {
+        let parse = || -> Result<Arc<Parsed>, String> {
             let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
             let primary = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
             let secondary = Code::decode(&program.secondary, true).map_err(|e| e.to_string())?;
@@ -1638,7 +1643,7 @@ impl Renderer {
             sampler_units.sort_unstable();
             sampler_units.dedup();
             let cubes = program.cubes();
-            Ok(Rc::new(Parsed {
+            Ok(Arc::new(Parsed {
                 program,
                 primary,
                 secondary,
@@ -2269,27 +2274,134 @@ impl Renderer {
         let variants = with_likely_states(cache.variants(seed), self.cx.dynamic);
         let store = cache.store();
         let mut outcome = Outcome::default();
-        // Shaders are translated here, one after the other; the pipelines (the GPU driver's
-        // compiler, most of the time) are made afterwards on several cores. The bar gives the
-        // first part a seventh.
+        // Shaders are translated in parallel across CPU cores first; pipelines (the GPU driver's
+        // compiler) are then built on several cores. The bar gives the first part a seventh.
         let n = variants.len();
         let shown = |part: f64| ((part * n as f64).round() as usize).min(n);
-        self.deferred = Some(HashMap::default());
-        let mut usable = Vec::with_capacity(n);
-        for (i, v) in variants.iter().enumerate() {
+
+        let mut parsed_variants: Vec<(&Variant, Arc<Parsed>, Arc<Parsed>)> = Vec::with_capacity(n);
+        let mut vertex_jobs: Vec<(VertexKey, Arc<Parsed>, VertexProgram)> = Vec::new();
+        let mut fragment_jobs: Vec<((u64, u32), Arc<Parsed>)> = Vec::new();
+        let mut seen_v: HashSet<VertexKey> = HashSet::default();
+        let mut seen_f: HashSet<(u64, u32)> = HashSet::default();
+
+        for v in &variants {
             let parsed = self
                 .parsed(v.vertex.hash, &store)
                 .and_then(|vs| Ok((vs, self.parsed(v.fragment, &store)?)));
             if let Ok((vs, fs)) = parsed
                 && fs.program.kind == Kind::Fragment
             {
-                match self.prepare(v, (&vs, &fs), &store, &mut outcome) {
-                    Ok(_) => usable.push(None),
-                    Err(e) if e.contains(DEFERRED) => usable.push(Some((v, vs, fs))),
-                    Err(_) => {}
+                let vkey = VertexKey::new(&v.vertex);
+                if !self.vertex.contains_key(&vkey) && seen_v.insert(vkey.clone()) {
+                    vertex_jobs.push((vkey, Arc::clone(&vs), v.vertex.clone()));
+                }
+                let fkey = (v.fragment, v.natural);
+                if !self.fragment.contains_key(&fkey) && seen_f.insert(fkey) {
+                    fragment_jobs.push((fkey, Arc::clone(&fs)));
+                }
+                parsed_variants.push((v, vs, fs));
+            }
+        }
+
+        let total_jobs = vertex_jobs.len() + fragment_jobs.len();
+        if total_jobs > 0 {
+            type SpirvSlot = std::sync::Mutex<Option<Result<(Vec<u32>, Function), String>>>;
+            let threads = warm_threads();
+            let v_count = vertex_jobs.len();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let v_results: Vec<SpirvSlot> =
+                (0..vertex_jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let f_results: Vec<SpirvSlot> =
+                (0..fragment_jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+            std::thread::scope(|scope| {
+                for _ in 0..threads.min(total_jobs) {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= total_jobs {
+                                break;
+                            }
+                            if i < v_count {
+                                let (_, ref vs, ref vp) = vertex_jobs[i];
+                                let res = wgsl::vertex(&vs.program, &vs.primary, vp).and_then(
+                                    |info| {
+                                        let words = shader::spirv(
+                                            &info.source,
+                                            "vmain",
+                                            naga::ShaderStage::Vertex,
+                                        )?;
+                                        Ok((words, info))
+                                    },
+                                );
+                                *v_results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            } else {
+                                let fi = i - v_count;
+                                let ((_, natural), ref fs) = fragment_jobs[fi];
+                                let res =
+                                    wgsl::fragment(&fs.program, &fs.primary, natural).and_then(
+                                        |info| {
+                                            let source = wgsl::uniform_attributes(&info.source);
+                                            let words = shader::spirv(
+                                                &source,
+                                                "fmain",
+                                                naga::ShaderStage::Fragment,
+                                            )?;
+                                            Ok((words, info))
+                                        },
+                                    );
+                                *f_results[fi].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(res);
+                            }
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                loop {
+                    let finished = done.load(Ordering::Relaxed);
+                    progress(self, shown(finished as f64 / total_jobs as f64 / 7.0), n);
+                    if finished >= total_jobs {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+
+            let device = &self.cx.device;
+            for ((key, _, _), made) in vertex_jobs.into_iter().zip(v_results) {
+                if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let compiled = res.and_then(|(words, info)| {
+                        let module = shader::module(device, &words)?;
+                        Ok(Rc::new(Compiled { module, info }))
+                    });
+                    outcome.compiled += 1;
+                    self.vertex.insert(key, compiled);
                 }
             }
-            progress(self, shown((i + 1) as f64 / n as f64 / 7.0), n);
+            for ((key, _), made) in fragment_jobs.into_iter().zip(f_results) {
+                if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let compiled = res.and_then(|(words, info)| {
+                        let module = shader::module(device, &words)?;
+                        Ok(Rc::new(Compiled { module, info }))
+                    });
+                    outcome.compiled += 1;
+                    self.fragment.insert(key, compiled);
+                }
+            }
+        } else {
+            progress(self, shown(1.0 / 7.0), n);
+        }
+
+        self.deferred = Some(HashMap::default());
+        let mut usable = Vec::with_capacity(parsed_variants.len());
+        for (v, vs, fs) in parsed_variants {
+            match self.prepare(v, (&vs, &fs), &store, &mut outcome) {
+                Ok(_) => usable.push(None),
+                Err(e) if e.contains(DEFERRED) => usable.push(Some((v, vs, fs))),
+                Err(_) => {}
+            }
         }
         self.build_deferred(|r, done, all| {
             let part = if all == 0 { 1.0 } else { done as f64 / all as f64 };
@@ -2486,11 +2598,7 @@ impl Renderer {
         let Some(jobs) = self.deferred.take() else { return };
         let jobs: Vec<(PipelineKey, Job)> = jobs.into_iter().collect();
         let all = jobs.len();
-        let threads = std::env::var("DIVAX_WARM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-            .clamp(1, 8);
+        let threads = warm_threads();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::atomic::AtomicUsize::new(0);
         let results: Vec<std::sync::Mutex<Option<Result<vk::Pipeline, String>>>> =
@@ -2539,6 +2647,16 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Worker count for parallel shader translation and pipeline compilation.
+fn warm_threads() -> usize {
+    let max_threads = if cfg!(target_os = "android") { 8 } else { 16 };
+    std::env::var("DIVAX_WARM_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .clamp(1, max_threads)
 }
 
 /// The state most of the game's draws use: back faces culled and a depth test with writes

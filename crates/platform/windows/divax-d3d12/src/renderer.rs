@@ -29,10 +29,11 @@ use divax_gfx::wgsl::{
 };
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -532,7 +533,7 @@ pub struct Renderer {
     back_rtv: ID3D12DescriptorHeap,
     /// The show pass's pipeline by back buffer format.
     show: HashMap<i32, ID3D12PipelineState>,
-    programs: HashMap<u64, Result<Rc<Parsed>, String>>,
+    programs: HashMap<u64, Result<Arc<Parsed>, String>>,
     vertex: HashMap<VertexKey, Result<Rc<Compiled>, String>>,
     fragment: HashMap<(u64, u32), Result<Rc<Compiled>, String>>,
     pipelines: HashMap<PipelineKey, Result<ID3D12PipelineState, String>>,
@@ -937,12 +938,12 @@ impl Renderer {
         self.arena().held.push(what);
     }
 
-    fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Rc<Parsed>, String> {
+    fn parsed(&mut self, hash: u64, store: &dyn Store) -> Result<Arc<Parsed>, String> {
         if let Some(p) = self.programs.get(&hash) {
             return p.clone();
         }
         let bytes = store.program(hash).ok_or("program missing")?;
-        let parse = || -> Result<Rc<Parsed>, String> {
+        let parse = || -> Result<Arc<Parsed>, String> {
             let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
             let primary = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
             let secondary = Code::decode(&program.secondary, true).map_err(|e| e.to_string())?;
@@ -955,7 +956,7 @@ impl Renderer {
             sampler_units.sort_unstable();
             sampler_units.dedup();
             let cubes = program.cubes();
-            Ok(Rc::new(Parsed {
+            Ok(Arc::new(Parsed {
                 program,
                 primary,
                 secondary,
@@ -1367,42 +1368,7 @@ impl Renderer {
     /// DXBC for `entry` of the WGSL `source`: from the cache folder, else translated, compiled
     /// and kept there.
     fn compile(&self, source: &str, entry: &str, stage: naga::ShaderStage) -> Result<Vec<u8>, String> {
-        let (hlsl, name) = crate::hlsl::translate(source, entry, stage)?;
-        let profile = match stage {
-            naga::ShaderStage::Vertex => "vs_5_1",
-            _ => "ps_5_1",
-        };
-        let key = divax_gfx::hash64(format!("{profile}\n{name}\n{hlsl}").as_bytes());
-        if let Some(dir) = std::env::var_os("DIVAX_DUMP_HLSL") {
-            let dir = std::path::PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join(format!("{key:016x}.hlsl")), &hlsl);
-        }
-        // For debugging a shader: a hand-edited `<key>.hlsl` in DIVAX_HLSL_OVERRIDE replaces it
-        // (and is not cached).
-        if let Some(edited) = std::env::var_os("DIVAX_HLSL_OVERRIDE")
-            .and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join(format!("{key:016x}.hlsl"))).ok())
-        {
-            return crate::compile::compile(&edited, &name, profile);
-        }
-        let file = self.dxbc_dir.as_ref().map(|d| d.join(format!("{key:016x}.dxbc")));
-        if let Some(code) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-            return Ok(code);
-        }
-        let code = crate::compile::compile(&hlsl, &name, profile)?;
-        if let Some(file) = file {
-            let code = code.clone();
-            divax_gfx::shader_cache::write_later(move || {
-                if let Some(dir) = file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let partial = file.with_extension("part");
-                if std::fs::write(&partial, code).is_ok() {
-                    let _ = std::fs::rename(partial, file);
-                }
-            });
-        }
-        Ok(code)
+        compile_dxbc(self.dxbc_dir.as_deref(), source, entry, stage)
     }
 
     /// The shaders for one shader variant, compiled on first use.
@@ -1511,20 +1477,165 @@ impl Renderer {
         };
         let variants = cache.variants(seed);
         let store = cache.store();
-        let mut ready = 0;
-        let mut outcome = Outcome::default();
-        for (i, v) in variants.iter().enumerate() {
+        let n = variants.len();
+        let shown = |part: f64| ((part * n as f64).round() as usize).min(n);
+
+        let mut parsed_variants: Vec<(&Variant, Arc<Parsed>, Arc<Parsed>)> = Vec::with_capacity(n);
+        let mut vertex_jobs: Vec<(VertexKey, Arc<Parsed>, VertexProgram)> = Vec::new();
+        let mut fragment_jobs: Vec<((u64, u32), Arc<Parsed>)> = Vec::new();
+        let mut seen_v: HashSet<VertexKey> = HashSet::new();
+        let mut seen_f: HashSet<(u64, u32)> = HashSet::new();
+
+        for v in &variants {
             let parsed = self
                 .parsed(v.vertex.hash, &store)
                 .and_then(|vs| Ok((vs, self.parsed(v.fragment, &store)?)));
             if let Ok((vs, fs)) = parsed
                 && fs.program.kind == Kind::Fragment
-                && self.shaders(v, (&vs, &fs), &mut outcome).is_ok()
+            {
+                let vkey = VertexKey::new(&v.vertex);
+                if !self.vertex.contains_key(&vkey) && seen_v.insert(vkey.clone()) {
+                    vertex_jobs.push((vkey, Arc::clone(&vs), v.vertex.clone()));
+                }
+                let fkey = (v.fragment, v.natural);
+                if !self.fragment.contains_key(&fkey) && seen_f.insert(fkey) {
+                    fragment_jobs.push((fkey, Arc::clone(&fs)));
+                }
+                parsed_variants.push((v, vs, fs));
+            }
+        }
+
+        let total_jobs = vertex_jobs.len() + fragment_jobs.len();
+        if total_jobs > 0 {
+            let threads = std::env::var("DIVAX_WARM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or_else(|| {
+                    if cfg!(target_vendor = "uwp") {
+                        4
+                    } else {
+                        std::thread::available_parallelism()
+                            .map_or(1, |k| k.get())
+                            .clamp(1, 12)
+                    }
+                })
+                .max(1);
+            type DxbcSlot = Mutex<Option<Result<(Vec<u8>, Function), String>>>;
+            let dxbc_dir = self.dxbc_dir.clone();
+            let v_count = vertex_jobs.len();
+            let next = AtomicUsize::new(0);
+            let done = AtomicUsize::new(0);
+            let v_results: Vec<DxbcSlot> =
+                (0..vertex_jobs.len()).map(|_| Mutex::new(None)).collect();
+            let f_results: Vec<DxbcSlot> =
+                (0..fragment_jobs.len()).map(|_| Mutex::new(None)).collect();
+
+            std::thread::scope(|scope| {
+                for _ in 0..threads.min(total_jobs) {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= total_jobs {
+                                break;
+                            }
+                            if i < v_count {
+                                let (_, ref vs, ref vp) = vertex_jobs[i];
+                                let res = wgsl::vertex(&vs.program, &vs.primary, vp).and_then(
+                                    |info| {
+                                        let code = compile_dxbc(
+                                            dxbc_dir.as_deref(),
+                                            &info.source,
+                                            "vmain",
+                                            naga::ShaderStage::Vertex,
+                                        )?;
+                                        Ok((code, info))
+                                    },
+                                );
+                                *v_results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            } else {
+                                let fi = i - v_count;
+                                let ((_, natural), ref fs) = fragment_jobs[fi];
+                                let res =
+                                    wgsl::fragment(&fs.program, &fs.primary, natural).and_then(
+                                        |info| {
+                                            let code = compile_dxbc(
+                                                dxbc_dir.as_deref(),
+                                                &info.source,
+                                                "fmain",
+                                                naga::ShaderStage::Fragment,
+                                            )?;
+                                            Ok((code, info))
+                                        },
+                                    );
+                                *f_results[fi].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(res);
+                            }
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+                loop {
+                    let finished = done.load(Ordering::Relaxed);
+                    progress(self, shown(finished as f64 / total_jobs as f64 * 0.8), n);
+                    if finished >= total_jobs {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+
+            for ((key, _, _), made) in vertex_jobs.into_iter().zip(v_results) {
+                if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    self.vertex.insert(
+                        key,
+                        res.map(|(code, info)| Rc::new(Compiled { code, info })),
+                    );
+                }
+            }
+            for ((key, _), made) in fragment_jobs.into_iter().zip(f_results) {
+                if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    self.fragment.insert(
+                        key,
+                        res.map(|(code, info)| Rc::new(Compiled { code, info })),
+                    );
+                }
+            }
+        } else {
+            progress(self, shown(0.8), n);
+        }
+
+        let mut ready = 0;
+        let mut outcome = Outcome::default();
+        let pv_len = parsed_variants.len().max(1);
+        for (i, (v, vs, fs)) in parsed_variants.into_iter().enumerate() {
+            let raster = match v.fixed {
+                Some([cull, func, write]) => Raster {
+                    cull: cull.min(3),
+                    depth: (v.depth && func != u32::MAX).then_some((func, write != 0)),
+                },
+                None => {
+                    if v.depth {
+                        Raster {
+                            cull: 2,
+                            depth: Some((0x00C0_0000, true)),
+                        }
+                    } else {
+                        Raster {
+                            cull: 0,
+                            depth: None,
+                        }
+                    }
+                }
+            };
+            if self
+                .prepare(v, (&vs, &fs), raster, &store, &mut outcome)
+                .is_ok()
             {
                 ready += 1;
             }
-            progress(self, i + 1, variants.len());
+            progress(self, shown(0.8 + 0.2 * ((i + 1) as f64 / pv_len as f64)), n);
         }
+        progress(self, n, n);
         self.shader_cache = Some(cache);
         ready
     }
@@ -2531,4 +2642,49 @@ impl Drop for Renderer {
             a.held.clear();
         }
     }
+}
+
+/// DXBC for `entry` of the WGSL `source`: from `dxbc_dir`, else translated, compiled and saved.
+fn compile_dxbc(
+    dxbc_dir: Option<&std::path::Path>,
+    source: &str,
+    entry: &str,
+    stage: naga::ShaderStage,
+) -> Result<Vec<u8>, String> {
+    let (hlsl, name) = crate::hlsl::translate(source, entry, stage)?;
+    let profile = match stage {
+        naga::ShaderStage::Vertex => "vs_5_1",
+        _ => "ps_5_1",
+    };
+    let key = divax_gfx::hash64(format!("{profile}\n{name}\n{hlsl}").as_bytes());
+    if let Some(dir) = std::env::var_os("DIVAX_DUMP_HLSL") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{key:016x}.hlsl")), &hlsl);
+    }
+    // For debugging a shader: a hand-edited `<key>.hlsl` in DIVAX_HLSL_OVERRIDE replaces it
+    // (and is not cached).
+    if let Some(edited) = std::env::var_os("DIVAX_HLSL_OVERRIDE").and_then(|d| {
+        std::fs::read_to_string(std::path::Path::new(&d).join(format!("{key:016x}.hlsl"))).ok()
+    }) {
+        return crate::compile::compile(&edited, &name, profile);
+    }
+    let file = dxbc_dir.map(|d| d.join(format!("{key:016x}.dxbc")));
+    if let Some(code) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
+        return Ok(code);
+    }
+    let code = crate::compile::compile(&hlsl, &name, profile)?;
+    if let Some(file) = file {
+        let code = code.clone();
+        divax_gfx::shader_cache::write_later(move || {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let partial = file.with_extension("part");
+            if std::fs::write(&partial, code).is_ok() {
+                let _ = std::fs::rename(partial, file);
+            }
+        });
+    }
+    Ok(code)
 }

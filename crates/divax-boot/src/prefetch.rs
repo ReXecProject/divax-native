@@ -19,25 +19,33 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The profile's granularity: large enough to read efficiently, small enough not to drag in
 /// much the game does not use.
 pub(crate) const CHUNK: u64 = 256 * 1024;
 /// The most one background read takes (adjacent chunks are joined up to this).
-const RUN: u64 = 4 << 20;
-/// How long the disk must have been free of game reads before the reader takes its turn.
-const QUIET: Duration = Duration::from_millis(4);
+const HDD_RUN: u64 = 4 << 20;
+const SSD_RUN: u64 = 8 << 20;
+const NVME_RUN: u64 = 16 << 20;
+/// How long the disk must have been free of game reads before an HDD reader takes its turn.
+const HDD_QUIET_MS: u64 = 4;
+const SSD_QUIET_MS: u64 = 1;
 /// The profile file, in the installed game's folder.
 const PROFILE: &str = "read-profile.txt";
-/// At most this much of the files is read ahead, whatever memory is free.
-const MAX_BUDGET: u64 = 1536 << 20;
+/// At most this much of the files is read ahead, per storage class.
+const HDD_MAX_BUDGET: u64 = 1536 << 20;
+const SSD_MAX_BUDGET: u64 = 2048 << 20;
+const NVME_MAX_BUDGET: u64 = 3072 << 20;
 
 /// Game reads in flight now.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// When the last game read ended (ms since [`epoch`]).
 static LAST_READ_MS: AtomicU64 = AtomicU64::new(0);
+/// Windowed burst tracking for eliminating frame-paced stalls on loading screens.
+static BURST_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
+static BURST_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Chunks read ahead, and the game's reads that found their chunk already read ahead.
 static PREFETCHED: AtomicU64 = AtomicU64::new(0);
 static PROFILE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -98,10 +106,29 @@ pub(crate) fn read_start() {
     ACTIVE.fetch_add(1, Ordering::AcqRel);
 }
 
-/// The read [`read_start`] announced is over.
-pub(crate) fn read_end() {
-    LAST_READ_MS.store(now_ms(), Ordering::Release);
+/// The read [`read_start`] announced is over, having read `bytes` bytes.
+pub(crate) fn read_end(bytes: u64) {
+    let now = now_ms();
+    LAST_READ_MS.store(now, Ordering::Release);
     ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    let win = BURST_WINDOW_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(win) > 120 {
+        BURST_WINDOW_MS.store(now, Ordering::Relaxed);
+        BURST_BYTES.store(bytes, Ordering::Release);
+    } else {
+        BURST_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// True while the game is in a heavy read burst (e.g. unpacking `.psarc`/`.farc` assets on a
+/// loading screen) so `wait_vblank` can run at full CPU/NVMe speed instead of spinning on 60 Hz.
+pub(crate) fn loading_io_active() -> bool {
+    if ACTIVE.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    let now = now_ms();
+    let recent = now.saturating_sub(BURST_WINDOW_MS.load(Ordering::Relaxed)) <= 120;
+    recent && BURST_BYTES.load(Ordering::Acquire) >= (512 << 10)
 }
 
 /// The game read `len` bytes at `offset` of the read-only file at guest path `path`.
@@ -202,46 +229,62 @@ pub(crate) fn start(device: &str, root: &Path) {
         p.files = learned;
         p.file = Some(file.clone());
     }
+    let kind = crate::platform::storage_kind(root);
+    eprintln!("[io] storage: {}", kind.as_str());
     let _ = std::thread::Builder::new()
         .name("divax-prefetch".into())
-        .spawn(move || run(&file, work));
+        .spawn(move || run(&file, work, kind));
 }
 
-fn budget() -> u64 {
+fn budget(kind: crate::platform::StorageKind) -> u64 {
     let free = crate::platform::available_memory().unwrap_or(2 << 30);
-    (free / 3).min(MAX_BUDGET)
-}
-
-/// Wait until no game read has been in flight for [`QUIET`].
-fn wait_turn() {
-    loop {
-        let idle = ACTIVE.load(Ordering::Acquire) == 0
-            && now_ms().saturating_sub(LAST_READ_MS.load(Ordering::Acquire))
-                >= QUIET.as_millis() as u64;
-        if idle {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    match kind {
+        crate::platform::StorageKind::Nvme => (free / 2).min(NVME_MAX_BUDGET),
+        crate::platform::StorageKind::Ssd => (free / 2).min(SSD_MAX_BUDGET),
+        crate::platform::StorageKind::Hdd => (free / 3).min(HDD_MAX_BUDGET),
     }
 }
 
-fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>) {
-    crate::platform::background_thread();
+/// Wait until no game read has been in flight for `quiet_ms`.
+fn wait_turn(quiet_ms: u64) {
+    if quiet_ms == 0 {
+        return;
+    }
+    loop {
+        let idle = ACTIVE.load(Ordering::Acquire) == 0
+            && now_ms().saturating_sub(LAST_READ_MS.load(Ordering::Acquire)) >= quiet_ms;
+        if idle {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platform::StorageKind) {
+    use crate::platform::StorageKind;
+    if kind == StorageKind::Hdd {
+        crate::platform::background_thread();
+    }
+    let (run_bytes, quiet_ms, workers) = match kind {
+        StorageKind::Nvme => (NVME_RUN, 0, 4usize),
+        StorageKind::Ssd => (SSD_RUN, SSD_QUIET_MS, 2usize),
+        StorageKind::Hdd => (HDD_RUN, HDD_QUIET_MS, 1usize),
+    };
     let started = Instant::now();
-    let budget = budget();
-    let mut read = 0u64;
-    let mut buf = vec![0u8; RUN as usize];
-    'files: for (host, order) in &work {
+    let budget = budget(kind);
+    let mut planned = 0u64;
+    let mut spans: Vec<(Arc<File>, u64, u64, usize)> = Vec::new();
+    'collect: for (host, order) in &work {
         let Ok(file) = File::open(host) else { continue };
         let size = file.metadata().map_or(0, |m| m.len());
+        let file = Arc::new(file);
         let mut i = 0;
         while i < order.len() {
-            // Chunks adjacent in the file and in the order: one read.
             let first = order[i];
             let mut n = 1;
             while i + n < order.len()
                 && order[i + n] == first + n as u32
-                && u64::from(n as u32 + 1) * CHUNK <= RUN
+                && u64::from(n as u32 + 1) * CHUNK <= run_bytes
             {
                 n += 1;
             }
@@ -251,26 +294,62 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>) {
                 continue;
             }
             let len = (n as u64 * CHUNK).min(size - offset);
-            if read + len > budget {
-                break 'files;
+            if planned + len > budget {
+                break 'collect;
             }
-            wait_turn();
-            let mut done = 0usize;
-            while (done as u64) < len {
-                match crate::platform::read_at(&file, &mut buf[done..len as usize], offset + done as u64) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => done += k,
-                }
-            }
-            read += done as u64;
-            PREFETCHED.fetch_add(n as u64, Ordering::Relaxed);
+            planned += len;
+            spans.push((file.clone(), offset, len, n));
         }
     }
+    let read_total = AtomicU64::new(0);
+    let next_idx = AtomicUsize::new(0);
+    if !spans.is_empty() {
+        let worker_count = workers.min(spans.len());
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let mut buf = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((file, offset, len, chunks)) = spans.get(idx) else {
+                            break;
+                        };
+                        wait_turn(quiet_ms);
+                        let advised =
+                            crate::platform::advise_file_read(file, *offset, *len, false);
+                        let got = if advised {
+                            *len
+                        } else {
+                            if buf.len() < *len as usize {
+                                buf.resize(*len as usize, 0);
+                            }
+                            let mut done = 0usize;
+                            while (done as u64) < *len {
+                                match crate::platform::read_at(
+                                    file,
+                                    &mut buf[done..*len as usize],
+                                    *offset + done as u64,
+                                ) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(k) => done += k,
+                                }
+                            }
+                            done as u64
+                        };
+                        read_total.fetch_add(got, Ordering::Relaxed);
+                        PREFETCHED.fetch_add(*chunks as u64, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+    }
+    let read = read_total.load(Ordering::Relaxed);
     if read > 0 {
         eprintln!(
-            "[io] read ahead {} MiB of what earlier runs used, in {:.1} s",
+            "[io] read ahead {} MiB of what earlier runs used, in {:.1} s ({})",
             read >> 20,
-            started.elapsed().as_secs_f32()
+            started.elapsed().as_secs_f32(),
+            kind.as_str()
         );
     }
     // From now on, keep the profile current (new screens, new songs) without writing it on the

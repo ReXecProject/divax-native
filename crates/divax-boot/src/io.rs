@@ -190,20 +190,29 @@ fn open_path(path: &str, flags: u32) -> Result<u32, u32> {
     if host.is_dir() {
         return Err(SCE_ERROR_ERRNO_EISDIR);
     }
-    let mut options = OpenOptions::new();
-    options
-        .read(access != SCE_O_WRONLY)
-        .write(access == SCE_O_WRONLY || access == SCE_O_RDWR)
-        .append(flags & SCE_O_APPEND != 0)
-        .truncate(flags & SCE_O_TRUNC != 0);
-    if flags & SCE_O_CREAT != 0 {
-        if flags & SCE_O_EXCL != 0 {
-            options.create_new(true);
-        } else {
-            options.create(true);
+    let file = if !writable && !writes {
+        let lower = path.to_ascii_lowercase();
+        let sequential = lower.ends_with(".ogg")
+            || lower.ends_with(".avc")
+            || lower.ends_with(".mp4")
+            || lower.ends_with(".at9");
+        crate::platform::open_readonly_fast(&host, sequential).map_err(|e| error_code(&e))?
+    } else {
+        let mut options = OpenOptions::new();
+        options
+            .read(access != SCE_O_WRONLY)
+            .write(access == SCE_O_WRONLY || access == SCE_O_RDWR)
+            .append(flags & SCE_O_APPEND != 0)
+            .truncate(flags & SCE_O_TRUNC != 0);
+        if flags & SCE_O_CREAT != 0 {
+            if flags & SCE_O_EXCL != 0 {
+                options.create_new(true);
+            } else {
+                options.create(true);
+            }
         }
-    }
-    let file = options.open(&host).map_err(|e| error_code(&e))?;
+        options.open(&host).map_err(|e| error_code(&e))?
+    };
     Ok(new_fd(Fd::File {
         file: Arc::new(file),
         path: path.to_string(),
@@ -282,7 +291,7 @@ fn read_full_at(open: &Open, bytes: &mut [u8], offset: u64) -> Result<usize, u32
         }
     }
     if open.profiled {
-        crate::prefetch::read_end();
+        crate::prefetch::read_end(done as u64);
         crate::prefetch::note(&open.path, offset, done as u64);
     }
     let took = started.elapsed();

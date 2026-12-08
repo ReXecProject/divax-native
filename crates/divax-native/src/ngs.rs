@@ -907,14 +907,7 @@ pub(crate) unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
             continue;
         }
         let buf = mixes.get(vh).unwrap_or(&default_mix);
-        v.master_pcm.clear();
-        v.master_pcm.reserve(granularity * 2);
-        for frame in buf {
-            v.master_pcm
-                .push((frame[0].clamp(-1.0, 1.0) * 32767.0) as i16);
-            v.master_pcm
-                .push((frame[1].clamp(-1.0, 1.0) * 32767.0) as i16);
-        }
+        crate::sound::mix_f32_to_i16(buf, &mut v.master_pcm);
     }
 
     c.r[0] = 0;

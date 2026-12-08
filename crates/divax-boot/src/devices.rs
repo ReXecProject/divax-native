@@ -597,6 +597,15 @@ pub(crate) fn align_movie_frame() {
 }
 
 /// The platform's display: wait for the `count`th vertical blank from the last one waited for, at
+/// Whether loading-screen vblank waits are bypassed while assets unpack from disk.
+fn fast_load_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("DIVAX_FAST_LOAD") {
+        Some(v) => v != "0",
+        None => !cfg!(any(target_os = "android", target_vendor = "uwp")),
+    })
+}
+
 /// the rate the frame-rate setting gives.
 pub(crate) fn wait_vblank(count: u32) {
     frame_thread_priority();
@@ -616,16 +625,20 @@ pub(crate) fn wait_vblank(count: u32) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
     }
     let count = u64::from(count.max(1));
+    let fast_load = fast_load_enabled()
+        && !divax_rt::system::song_playing()
+        && !crate::video::movie_playing(now)
+        && crate::prefetch::loading_io_active();
     // Locked to the display when VSync is on and its rate fits; the game's own 30 fps keeps the
     // Vita's clock.
-    let lock = if fps == 30 {
+    let lock = if fps == 30 || fast_load {
         None
     } else {
         display_lock(now, fps)
     };
     static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
     static LOCKED: AtomicBool = AtomicBool::new(false);
-    if LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {
+    if !fast_load && LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {
         match lock {
             Some(_) => eprintln!(
                 "[display] {fps} fps locked to the display's vertical blanks ({:.2} Hz)",
@@ -639,8 +652,8 @@ pub(crate) fn wait_vblank(count: u32) {
     } else {
         1_000_000_000 / (u64::from(fps) * 2)
     };
-    // While a movie plays the frames are paced where they are queued: see `align_movie_frame`.
-    let target = if fps != 30 && crate::video::movie_playing(now) {
+    // While loading assets or playing a movie, skip vblank sleeps so spinner loops run at full speed.
+    let target = if fast_load || (fps != 30 && crate::video::movie_playing(now)) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         LOCKED_TARGET.store(0, Ordering::Relaxed);
         now

@@ -67,7 +67,41 @@ pub fn sleep_precise(wait: Duration) {
 
 // ---- files ---------------------------------------------------------------------------------
 
+/// Underlying storage medium used to tune read-ahead and concurrency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageKind {
+    Nvme,
+    Ssd,
+    Hdd,
+}
+
+impl StorageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageKind::Nvme => "NVMe",
+            StorageKind::Ssd => "SSD",
+            StorageKind::Hdd => "HDD",
+        }
+    }
+}
+
+/// Apple Silicon Macs ship unified NVMe SSDs; Intel Macs default to SSD.
+pub fn storage_kind(_path: &std::path::Path) -> StorageKind {
+    if cfg!(target_arch = "aarch64") {
+        StorageKind::Nvme
+    } else {
+        StorageKind::Ssd
+    }
+}
+
+#[repr(C)]
+struct Radvisory {
+    ra_offset: i64,
+    ra_count: i32,
+}
+
 unsafe extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
     fn sysctlbyname(
         name: *const std::ffi::c_char,
@@ -76,6 +110,32 @@ unsafe extern "C" {
         new: *const std::ffi::c_void,
         new_len: usize,
     ) -> i32;
+}
+
+/// Open a read-only asset file with macOS read-ahead toggled for sequential vs random access.
+pub fn open_readonly_fast(path: &std::path::Path, sequential: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    const F_RDAHEAD: i32 = 45;
+    let file = std::fs::File::open(path)?;
+    // SAFETY: `F_RDAHEAD` takes a `c_int` flag (1 enable / 0 disable) on a valid fd.
+    unsafe { fcntl(file.as_raw_fd(), F_RDAHEAD, i32::from(sequential)) };
+    Ok(file)
+}
+
+/// Ask macOS (`F_RDADVISE`) to asynchronously stage `[offset, offset + len)` into the UBC page
+/// cache without copying into userspace.
+pub fn advise_file_read(file: &std::fs::File, offset: u64, len: u64, random: bool) -> bool {
+    use std::os::unix::io::AsRawFd;
+    const F_RDADVISE: i32 = 44;
+    if random {
+        return false;
+    }
+    let adv = Radvisory {
+        ra_offset: offset as i64,
+        ra_count: len.min(i32::MAX as u64) as i32,
+    };
+    // SAFETY: `F_RDADVISE` reads `Radvisory` from pointer on a valid fd.
+    unsafe { fcntl(file.as_raw_fd(), F_RDADVISE, &adv) == 0 }
 }
 
 /// Read at `offset` without moving the file's position (`pread`): several threads may read one

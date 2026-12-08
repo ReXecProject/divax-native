@@ -5,7 +5,8 @@
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_D3D12_OPTIONS,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_ARCHITECTURE1,
+    D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_ARCHITECTURE1,
     D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FENCE_FLAG_NONE, D3D12CreateDevice,
     D3D12GetDebugInterface, ID3D12CommandQueue, ID3D12Debug, ID3D12Device, ID3D12Device3,
     ID3D12Fence,
@@ -14,6 +15,34 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG,
     DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Intel,
+    Nvidia,
+    Other,
+}
+
+impl GpuVendor {
+    fn from_id(vendor_id: u32) -> Self {
+        match vendor_id {
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x10DE => Self::Nvidia,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+            Self::Nvidia => "NVIDIA",
+            Self::Other => "Other",
+        }
+    }
+}
 
 pub struct Context {
     pub factory: IDXGIFactory6,
@@ -24,6 +53,10 @@ pub struct Context {
     /// Signalled with rising values as submissions finish.
     pub fence: ID3D12Fence,
     pub name: String,
+    pub vendor: GpuVendor,
+    pub uma: bool,
+    pub cache_coherent_uma: bool,
+    pub is_xbox_one: bool,
     /// `ID3D12Device3::OpenExistingHeapFromAddress`: the game's memory as a GPU heap, read in
     /// place (zero copy).
     pub open_existing_heap: bool,
@@ -55,8 +88,18 @@ pub fn adapter_info() -> Result<String, String> {
     // SAFETY: a plain query of the adapter.
     let desc = unsafe { cx.adapter.GetDesc1() }.map_err(|e| e.to_string())?;
     Ok(format!(
-        "{} · {} MiB video memory, {} MiB shared · resource binding tier {} · {}",
+        "{} ({}{}) · {} MiB video memory, {} MiB shared · resource binding tier {} · {}",
         cx.name,
+        cx.vendor.label(),
+        if cx.is_xbox_one {
+            ", Xbox One UMA"
+        } else if cx.cache_coherent_uma {
+            ", CacheCoherent UMA"
+        } else if cx.uma {
+            ", UMA"
+        } else {
+            ""
+        },
         desc.DedicatedVideoMemory >> 20,
         desc.SharedSystemMemory >> 20,
         cx.binding_tier,
@@ -88,7 +131,7 @@ impl Context {
             let factory: IDXGIFactory6 =
                 CreateDXGIFactory2(flags).map_err(|e| format!("DXGI: {e}"))?;
             let wanted = std::env::var("DIVAX_GPU").ok().map(|w| w.to_ascii_lowercase());
-            let mut chosen: Option<(IDXGIAdapter1, String, ID3D12Device)> = None;
+            let mut chosen: Option<(IDXGIAdapter1, String, u32, ID3D12Device)> = None;
             for i in 0.. {
                 let adapter = factory
                     .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
@@ -114,11 +157,12 @@ impl Context {
                 if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_ok()
                     && let Some(device) = device
                 {
-                    chosen = Some((adapter, name, device));
+                    chosen = Some((adapter, name, desc.VendorId, device));
                     break;
                 }
             }
-            let (adapter, name, device) = chosen.ok_or("no GPU with Direct3D 12")?;
+            let (adapter, name, vendor_id, device) = chosen.ok_or("no GPU with Direct3D 12")?;
+            let vendor = GpuVendor::from_id(vendor_id);
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -134,10 +178,19 @@ impl Context {
                 (&raw mut options).cast(),
                 std::mem::size_of_val(&options) as u32,
             );
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            let _ = device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut arch).cast(),
+                std::mem::size_of_val(&arch) as u32,
+            );
+            let is_xbox_one = cfg!(target_vendor = "uwp");
+            let uma = is_xbox_one || arch.UMA.as_bool();
+            let cache_coherent_uma = arch.CacheCoherentUMA.as_bool();
             // On Xbox One / UWP, guest memory is lazily committed (MEM_RESERVE + fault commit),
             // so `OpenExistingHeapFromAddress` over the entire 4 GiB space is disabled in favor
             // of the upload arena.
-            let open_existing_heap = !cfg!(target_vendor = "uwp")
+            let open_existing_heap = !is_xbox_one
                 && windows::core::Interface::cast::<ID3D12Device3>(&device).is_ok();
             Ok(Self {
                 factory,
@@ -146,6 +199,10 @@ impl Context {
                 queue: Mutex::new(queue),
                 fence,
                 name,
+                vendor,
+                uma,
+                cache_coherent_uma,
+                is_xbox_one,
                 open_existing_heap,
                 binding_tier: options.ResourceBindingTier.0,
             })

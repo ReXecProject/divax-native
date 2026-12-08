@@ -377,13 +377,100 @@ fn refill(c: &mut Cpu, m: &mut GuestMemory, voice: u32, b: Buffer) {
     unlock(c, m, voice);
 }
 
+#[inline(always)]
+fn mix_sample(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * 32767.0) as i16
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must ensure `out.capacity() >= flat.len()` and `out.is_empty()`.
+unsafe fn mix_f32_to_i16_avx2(flat: &[f32], out: &mut Vec<i16>) -> usize {
+    use std::arch::x86_64::*;
+
+    let neg_one = _mm256_set1_ps(-1.0);
+    let pos_one = _mm256_set1_ps(1.0);
+    let scale = _mm256_set1_ps(32767.0);
+    let src = flat.as_ptr();
+    let dst = out.as_mut_ptr();
+    let mut i = 0;
+    while i + 8 <= flat.len() {
+        // SAFETY: `i + 8 <= flat.len()`, and `out` has capacity `>= flat.len()`.
+        unsafe {
+            let v = _mm256_loadu_ps(src.add(i));
+            let ord = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
+            let clean = _mm256_and_ps(v, ord);
+            let clamped = _mm256_min_ps(_mm256_max_ps(clean, neg_one), pos_one);
+            let i32v = _mm256_cvttps_epi32(_mm256_mul_ps(clamped, scale));
+            let lo = _mm256_castsi256_si128(i32v);
+            let hi = _mm256_extracti128_si256::<1>(i32v);
+            let packed = _mm_packs_epi32(lo, hi);
+            _mm_storeu_si128(dst.add(i).cast::<__m128i>(), packed);
+        }
+        i += 8;
+    }
+    // SAFETY: `0..i` were just initialized via `_mm_storeu_si128` and `i <= out.capacity()`.
+    unsafe { out.set_len(i) };
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+/// # Safety
+/// Caller must ensure `out.capacity() >= flat.len()` and `out.is_empty()`.
+unsafe fn mix_f32_to_i16_sse41(flat: &[f32], out: &mut Vec<i16>) -> usize {
+    use std::arch::x86_64::*;
+
+    let neg_one = _mm_set1_ps(-1.0);
+    let pos_one = _mm_set1_ps(1.0);
+    let scale = _mm_set1_ps(32767.0);
+    let src = flat.as_ptr();
+    let dst = out.as_mut_ptr();
+    let mut i = 0;
+    while i + 4 <= flat.len() {
+        // SAFETY: `i + 4 <= flat.len()`, and `out` has capacity `>= flat.len()`.
+        unsafe {
+            let v = _mm_loadu_ps(src.add(i));
+            let ord = _mm_cmpeq_ps(v, v);
+            let clean = _mm_and_ps(v, ord);
+            let clamped = _mm_min_ps(_mm_max_ps(clean, neg_one), pos_one);
+            let i32v = _mm_cvttps_epi32(_mm_mul_ps(clamped, scale));
+            let packed = _mm_packs_epi32(i32v, i32v);
+            _mm_storel_epi64(dst.add(i).cast::<__m128i>(), packed);
+        }
+        i += 4;
+    }
+    // SAFETY: `0..i` were just initialized via `_mm_storel_epi64` and `i <= out.capacity()`.
+    unsafe { out.set_len(i) };
+    i
+}
+
+/// Convert stereo `f32` samples (`[-1.0, 1.0]`) into interleaved `i16` PCM in `out`.
+pub(crate) fn mix_f32_to_i16(samples: &[[f32; 2]], out: &mut Vec<i16>) {
+    let flat = samples.as_flattened();
+    out.clear();
+    out.reserve(flat.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if flat.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU supports AVX2 and `out` has capacity >= `flat.len()` and is empty.
+            i = unsafe { mix_f32_to_i16_avx2(flat, out) };
+        } else if flat.len() >= 4 && std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: CPU supports SSE4.1 and `out` has capacity >= `flat.len()` and is empty.
+            i = unsafe { mix_f32_to_i16_sse41(flat, out) };
+        }
+    }
+    for &s in &flat[i..] {
+        out.push(mix_sample(s));
+    }
+}
+
 /// Hand an update to the device, and wait for it as the device's clock says.
 fn output(samples: &[[f32; 2]]) {
-    let pcm: Vec<i16> = samples
-        .iter()
-        .flatten()
-        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-        .collect();
+    let mut pcm = Vec::new();
+    mix_f32_to_i16(samples, &mut pcm);
     let mut x = mixer();
     let Some(out) = x.output.clone() else {
         let now = Instant::now();
@@ -1359,5 +1446,52 @@ mod tests {
         v.decode(&frame[10..]);
         assert_eq!(v.frames.len(), 28);
         assert!(v.frames.iter().all(|f| f[0] == 0.0));
+    }
+
+    #[test]
+    fn mix_f32_to_i16_matches_scalar_edge_cases() {
+        let samples = vec![
+            [-2.0, -1.0],
+            [-0.5, -0.0],
+            [0.0, 0.5],
+            [1.0, 2.0],
+            [f32::INFINITY, f32::NEG_INFINITY],
+            [f32::NAN, 0.25],
+            [-0.75, 0.9999],
+            [0.1234, -0.4321],
+            [1.5, -1.5], // odd tail beyond 16 floats
+        ];
+        let expected: Vec<i16> = samples
+            .as_flattened()
+            .iter()
+            .map(|&s| mix_sample(s))
+            .collect();
+
+        let mut actual = Vec::new();
+        mix_f32_to_i16(&samples, &mut actual);
+        assert_eq!(actual, expected);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let flat = samples.as_flattened();
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut avx = Vec::with_capacity(flat.len());
+                // SAFETY: AVX2 checked above; `avx` is empty and has capacity >= `flat.len()`.
+                let n = unsafe { mix_f32_to_i16_avx2(flat, &mut avx) };
+                for &s in &flat[n..] {
+                    avx.push(mix_sample(s));
+                }
+                assert_eq!(avx, expected);
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                let mut sse = Vec::with_capacity(flat.len());
+                // SAFETY: SSE4.1 checked above; `sse` is empty and has capacity >= `flat.len()`.
+                let n = unsafe { mix_f32_to_i16_sse41(flat, &mut sse) };
+                for &s in &flat[n..] {
+                    sse.push(mix_sample(s));
+                }
+                assert_eq!(sse, expected);
+            }
+        }
     }
 }

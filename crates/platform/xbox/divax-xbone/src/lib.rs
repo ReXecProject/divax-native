@@ -28,6 +28,13 @@ pub const TARGET_TRIPLE: &str = "x86_64-uwp-windows-msvc";
 /// excludes AVX2 / FMA / BMI2 which are unsupported on Xbox One).
 pub const TARGET_CPU: &str = "btver2";
 
+/// Explicit LLVM CPU target features for Xbox One AMD Jaguar (`btver2`).
+pub const TARGET_FEATURES: &str = "+sse4.2,+avx,+f16c,+bmi1,+lzcnt,+movbe,+popcnt,-avx2,-fma";
+
+/// Worker thread budget for parallel shader/asset compilation on Xbox One (two 4-core Jaguar
+/// clusters with 6 cores available to UWP titles).
+pub const WORKER_THREADS: usize = 4;
+
 /// Target TV output width in physical pixels (1080p).
 pub const TARGET_WIDTH: u32 = 1920;
 

@@ -294,6 +294,7 @@ fn write(all: &mut Vec<Function>, out: &Path, game: GameId) -> std::io::Result<u
              [profile.release]\nopt-level = 2\ndebug = false\nlto = \"off\"\ncodegen-units = 4\n\n\
              [profile.release.package.divax-rt]\nopt-level = 3\n\n\
              [profile.release.package.divax-boot]\nopt-level = 3\n\n\
+             [profile.release.package.divax-native]\nopt-level = 3\n\n\
              [profile.release.package.divax-gfx]\nopt-level = 3\n\n\
              [profile.release.package.divax-metal]\nopt-level = 3\n\n\
              [profile.release.package.divax-vulkan]\nopt-level = 3\n\n\

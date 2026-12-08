@@ -177,14 +177,22 @@ pub fn half(h: u16) -> f32 {
     }
 }
 
+#[inline(always)]
+fn part1by1(mut v: u32) -> u32 {
+    v &= 0x0000_ffff;
+    v = (v | (v << 8)) & 0x00ff_00ff;
+    v = (v | (v << 4)) & 0x0f0f_0f0f;
+    v = (v | (v << 2)) & 0x3333_3333;
+    (v | (v << 1)) & 0x5555_5555
+}
+
 /// Position of (x, y) in a swizzled (Morton order) image of `w × h`: y takes the even bits; past
 /// the smaller side's bits, the larger side's follow in order.
+#[inline(always)]
 pub fn morton(x: u32, y: u32, w: u32, h: u32) -> u32 {
     let shared = w.min(h).trailing_zeros();
-    let mut out = 0;
-    for i in 0..shared {
-        out |= ((y >> i) & 1) << (2 * i) | ((x >> i) & 1) << (2 * i + 1);
-    }
+    let mask = if shared >= 16 { 0xFFFF } else { (1u32 << shared) - 1 };
+    let out = part1by1(y & mask) | (part1by1(x & mask) << 1);
     let rest = if w > h { x >> shared } else { y >> shared };
     out | rest << (2 * shared)
 }
@@ -836,5 +844,37 @@ mod tests {
         let rgba_p3 = decode_rgba8(&p3_tex, &p3).unwrap();
         assert!(rgba_p3[0] > rgba_p3[1] && rgba_p3[0] > rgba_p3[2]);
         assert_eq!(rgba_p3[3], 255);
+    }
+
+    #[test]
+    fn morton_branchless_matches_reference() {
+        fn ref_morton(x: u32, y: u32, w: u32, h: u32) -> u32 {
+            let shared = w.min(h).trailing_zeros();
+            let mut out = 0;
+            for i in 0..shared {
+                out |= ((y >> i) & 1) << (2 * i) | ((x >> i) & 1) << (2 * i + 1);
+            }
+            let rest = if w > h { x >> shared } else { y >> shared };
+            out | rest << (2 * shared)
+        }
+
+        for &(w, h) in &[
+            (1, 1),
+            (4, 4),
+            (16, 8),
+            (8, 32),
+            (64, 64),
+            (128, 32),
+            (256, 512),
+        ] {
+            let step_x = (w / 32).max(1);
+            let step_y = (h / 32).max(1);
+            for y in (0..h).step_by(step_y as usize) {
+                for x in (0..w).step_by(step_x as usize) {
+                    assert_eq!(morton(x, y, w, h), ref_morton(x, y, w, h), "({x}, {y}) in {w}x{h}");
+                }
+            }
+            assert_eq!(morton(w - 1, h - 1, w, h), ref_morton(w - 1, h - 1, w, h));
+        }
     }
 }
