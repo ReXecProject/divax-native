@@ -21,7 +21,8 @@ aspect fitter, and `divax_gpu` frontend trait:
 
 The PS Vita renders natively at `960 × 544`:
 
-- **Desktop / macOS / Linux:** Integer scales from `1×` (`960 × 544`) up to `6×` (`5760 × 3264`), with optional **Dynamic resolution** stepping scale to preserve target frame time and a **Low-end mode** for integrated GPUs.
+- **Desktop / macOS / Linux:** Integer scales from `1×` (`960 × 544`) up to `6×` (`5760 × 3264`), with optional **Dynamic resolution** stepping scale to preserve target frame time and a **Low-end mode** for integrated GPUs. With automatic resolution, the scale adapts in **menus and songs alike**: a slow GPU (an Intel UHD 630 at 1080p renders a menu frame in ~28 ms) drops to the largest quarter-step that holds 60 FPS and climbs back once frames are fast again (`DIVAX_FIXED_MENU_SCALE=1` keeps menus at the native ceiling, as before).
+- **Hairline wide-screen bars:** Under **Ambient**, bars thinner than 8 pixels are snapped away by growing the picture by a fraction of a percent (the 1088-row 2× frame on a 1080-row display), so no full-screen backdrop blur and no swapchain clear run every frame.
 - **Xbox One (UWP):** Configured for `2×` (`1920 × 1088` crisp pixel-matched inside `1920 × 1080` TV output) at 60 FPS.
 - **Android:** Renders cleanly at `1×` (configurable via `DIVAX_SCALE`) with fitted window buffers to maximize GPU thermal headroom.
 

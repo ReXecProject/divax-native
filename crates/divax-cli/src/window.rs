@@ -533,7 +533,8 @@ impl Pacer {
     /// Step quarter-step render scale (`4..=ceiling_q`) to hold target FPS during song gameplay.
     fn step_q(&mut self, seconds: f32, scale_q: u32, ceiling_q: u32) -> Option<u32> {
         let fps = match divax_boot::devices::target_fps() {
-            0 => 120,
+            // Menus and songs both pace against the game's own 60 Hz clock when unlimited.
+            0 => 60,
             f => f,
         };
         let budget = 1.0 / fps as f32;
@@ -928,12 +929,16 @@ pub(crate) fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Menus, characters, transitions, and movies always run at native window/PC resolution
-        // (`ceiling_q`). Only active song gameplay adapts dynamically to hold the FPS target.
+        // Menus, characters, transitions, and movies adapt the render scale too: on a slow GPU
+        // (an Intel UHD 630 at 1080p renders a menu frame in ~28 ms) holding the frame-rate
+        // target matters more than the last quarter-step of sharpness. The scale climbs back
+        // to `ceiling_q` once frames are comfortably fast again. `DIVAX_FIXED_MENU_SCALE=1`
+        // keeps menus at native resolution, as before.
         let movie = divax_boot::video::playing();
         let in_song = divax_rt::system::song_playing() && !movie;
+        let fixed_menu = std::env::var_os("DIVAX_FIXED_MENU_SCALE").is_some_and(|v| v != "0");
         if options.auto_scale {
-            if !in_song {
+            if !in_song && fixed_menu {
                 if renderer.scale_q() != ceiling_q {
                     eprintln!(
                         "[window] menu/transition resolution restored: {} → {}",
@@ -950,7 +955,8 @@ pub(crate) fn render_gpu(
                 ceiling_q,
             ) {
                 eprintln!(
-                    "[window] gameplay dynamic resolution: {} → {} (GPU {:.1} ms)",
+                    "[window] {}dynamic resolution: {} → {} (GPU {:.1} ms)",
+                    if in_song { "gameplay " } else { "" },
                     divax_core::resolution::format_scale_q(renderer.scale_q()),
                     divax_core::resolution::format_scale_q(next_q),
                     pacer.average * 1000.0,

@@ -506,6 +506,13 @@ fn blit_copies() -> bool {
     *ON.get_or_init(|| std::env::var_os("DIVAX_BLIT_COPIES").is_none_or(|v| v != "0"))
 }
 
+/// Attach the depth buffer only to passes whose draws test depth (`DIVAX_SKIP_DEPTH=0` always
+/// attaches it, as before).
+fn depth_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_SKIP_DEPTH").is_none_or(|v| v != "0"))
+}
+
 fn log_passes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DIVAX_LOG_PASSES").is_some_and(|v| v != "0"))
@@ -3534,6 +3541,14 @@ impl Renderer {
         PASSES.0.fetch_add(1, Ordering::Relaxed);
         let commands = self.commands();
         barrier(cx, commands);
+        // A pass whose draws never test depth leaves the buffer untouched: no load or store
+        // of it at 1080p. Only the scene's first pass must clear it for the passes that do.
+        // `DIVAX_SKIP_DEPTH=0` attaches depth to every pass, as before, for A/B runs.
+        let skip_depth = depth_skip();
+        let depth = match depth {
+            Some(d) if !skip_depth || first || batch.iter().any(|r| r.depth.is_some()) => Some(d),
+            _ => None,
+        };
         for r in batch {
             for (_, t, _) in &r.textures {
                 use_layout(cx, commands, t, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -3577,7 +3592,7 @@ impl Renderer {
         // shared with other passes keeps the whole surface, so its clear covers all of it.
         let area = match Self::reach(batch) {
             Some([x0, y0, x1, y1])
-                if (depth.is_none() || (first && last))
+                if (depth.is_none() || !first || last)
                     && x0 < x1.min(full.width as usize)
                     && y0 < y1.min(full.height as usize) =>
             {

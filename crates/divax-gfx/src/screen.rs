@@ -64,6 +64,11 @@ pub fn fit() -> Fit {
     }
 }
 
+/// Bars this thin (pixels) are not worth drawing: the picture is grown by a fraction of a
+/// percent to cover the window instead. The Vita's 544 rows at 2× are 1088, and a 1080p
+/// display would otherwise get a 7-pixel bar and a full-screen ambient blur every frame.
+const SNAP_PX: f64 = 8.0;
+
 /// Where a `picture`-sized image goes in a `window` (both in pixels) under `fit`:
 /// `[x, y, width, height]`, whole pixels. Under [`Fit::Zoom`] it reaches past the window.
 pub fn place(fit: Fit, picture: (f64, f64), window: (f64, f64)) -> [f64; 4] {
@@ -77,7 +82,19 @@ pub fn place(fit: Fit, picture: (f64, f64), window: (f64, f64)) -> [f64; 4] {
         Fit::Original | Fit::Ambient => (ww / w).min(wh / h),
     };
     let (fw, fh) = ((w * scale).floor(), (h * scale).floor());
-    [((ww - fw) / 2.0).floor(), ((wh - fh) / 2.0).floor(), fw, fh]
+    let placed = [((ww - fw) / 2.0).floor(), ((wh - fh) / 2.0).floor(), fw, fh];
+    // Under `Ambient`, hairline bars only buy a full-screen blur: cover them instead.
+    if fit == Fit::Ambient
+        && !w.is_nan()
+        && bars(placed, (ww, wh))
+            .iter()
+            .all(|b| b[2].min(b[3]) <= SNAP_PX)
+    {
+        let cover = (ww / w).max(wh / h);
+        let (cw, ch) = ((w * cover).ceil(), (h * cover).ceil());
+        return [((ww - cw) / 2.0).floor(), ((wh - ch) / 2.0).floor(), cw, ch];
+    }
+    placed
 }
 
 /// The bands of `window` the picture at `placed` leaves uncovered: `[x, y, width, height]`
@@ -120,5 +137,21 @@ mod tests {
         assert_eq!(Fit::parse("Zoom"), Some(Fit::Zoom));
         assert_eq!(scale_dim(960, 7), 1680);
         assert_eq!(scale_coord(544, 6), 816);
+    }
+
+    #[test]
+    fn hairline_bars_snap_to_cover() {
+        // 2× on a 1080p display: 1920 × 1088 would leave 7-pixel bars and an ambient blur.
+        let (game, screen) = ((1920.0, 1088.0), (1920.0, 1080.0));
+        assert_eq!(bars(place(Fit::Original, game, screen), screen).len(), 2);
+        let ambient = place(Fit::Ambient, game, screen);
+        assert!(bars(ambient, screen).is_empty());
+        assert!(ambient[2] >= 1920.0 && ambient[3] >= 1080.0);
+        // 1× on the same screen: the 7-pixel bars are hairlines too.
+        let (game, screen) = ((960.0, 544.0), (1920.0, 1080.0));
+        assert!(bars(place(Fit::Ambient, game, screen), screen).is_empty());
+        // A 4:3-ish window keeps the game's shape with real bars.
+        let (game, screen) = ((960.0, 544.0), (1600.0, 1080.0));
+        assert_eq!(bars(place(Fit::Ambient, game, screen), screen).len(), 2);
     }
 }

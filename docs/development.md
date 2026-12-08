@@ -61,13 +61,14 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `DIVAX_KEYS_FILE` | Path to user `keys.txt` |
 | `DIVAX_RUNTIME` | Override staged runtime workspace path during `install` / `--xbone` / `--android` |
 | `DIVAX_SAVES`, `DIVAX_MODULES` | Override save or bundled module folder for `run` |
-| `DIVAX_FPS`, `DIVAX_SCALE`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT`, `DIVAX_SCREEN` | Runtime video/input overrides |
+| `DIVAX_FPS`, `DIVAX_SCALE`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT`, `DIVAX_SCREEN`, `DIVAX_FIXED_MENU_SCALE` | Runtime video/input overrides (`DIVAX_FIXED_MENU_SCALE=1` keeps menus at the native scale instead of adapting) |
 | `DIVAX_RUN_SECONDS`, `DIVAX_PRESS` | Scripted run duration and timed button injections |
 | `DIVAX_LOG_FPS`, `DIVAX_GPU_TIME`, `DIVAX_TRACE_FRAMES` | FPS, GPU timing, and frame pipeline diagnostics |
 | `DIVAX_D3D=11\|12`, `DIVAX_GPU=<name>` | Windows adapter & Direct3D backend selection (`11` unavailable on Xbox One UWP) |
 | `DIVAX_D3D12_DEBUG=1`, `DIVAX_D3D11_DEBUG=1` | Enable Direct3D validation layers |
 | `DIVAX_VULKAN=1`, `DIVAX_GLES=1`, `DIVAX_MAILBOX=1`, `DIVAX_ZERO_COPY=1` | Vulkan/GLES renderer & swapchain selection |
 | `DIVAX_VULKAN_VALIDATION=1`, `DIVAX_LOG_PASSES=1`, `DIVAX_WARM_THREADS=<n>` | Vulkan diagnostics and shader-cache warming threads |
+| `DIVAX_GENERAL_LAYOUT=1`, `DIVAX_SKIP_DEPTH=0`, `DIVAX_BLIT_COPIES=0`, `DIVAX_FULL_BARRIERS=1` | Vulkan A/B switches: general image layouts, depth in every pass, `vkCmdCopyImage` copies, full pipeline barriers |
 | `DIVAX_DUMP_MSL`, `DIVAX_DUMP_WGSL`, `DIVAX_DUMP_HLSL` | Dump translated shaders per backend |
 | `DIVAX_SHADER_CACHE=0`, `DIVAX_PREFETCH=0` | Disable shader cache or background read-ahead |
 | `DIVAX_TOUCH_CONTROLS=0`, `DIVAX_FAST_CORES=0` | Android touch overlay & CPU affinity toggles |
