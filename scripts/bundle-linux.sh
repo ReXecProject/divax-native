@@ -16,7 +16,9 @@
 #
 # Needs: a C compiler and make (for FFmpeg), curl, and network access the first time (FFmpeg's
 # source, the crates to vendor, appimagetool). nasm makes FFmpeg's decoder faster; without it
-# the decoder is built in plain C.
+# the decoder is built in plain C. libva's development files (and a pkg-config that can run)
+# add FFmpeg's VA-API H.264 decoder in usr/lib/ffmpeg-hw; without them the AppImage decodes on
+# the CPU only.
 #
 # The programs need at least the glibc of the system they are built on. Build on the oldest
 # distribution to support (for example in an Ubuntu 22.04 container: glibc 2.35).
@@ -107,6 +109,9 @@ done
 # 5. FFmpeg: libavcodec with the H.264 decoder only (LGPL, no GPL parts), and libavutil.
 say "FFmpeg $ffmpeg_version (H.264 decoder)"
 ffbuild="$cache/ffmpeg-$ffmpeg_version-build"
+# Needed by both builds below, also when the software one is already in the cache.
+asm=""
+command -v nasm >/dev/null || { asm="--disable-x86asm"; echo "nasm not found: FFmpeg's decoder is built in plain C" >&2; }
 if [ ! -f "$ffbuild/.done" ]; then
   tarball="$cache/ffmpeg-$ffmpeg_version.tar.xz"
   [ -f "$tarball" ] || curl -fL --retry 3 -o "$tarball" "https://ffmpeg.org/releases/ffmpeg-$ffmpeg_version.tar.xz"
@@ -119,8 +124,6 @@ if [ ! -f "$ffbuild/.done" ]; then
   # for HEVC: with H.264 alone libavcodec would be left with an undefined symbol and not load.
   sed -i 's/^\(OBJS-$(CONFIG_H264_SEI) *+= h264_sei.o h2645_sei.o\)$/\1 aom_film_grain.o/' \
     "$cache/ffmpeg-$ffmpeg_version/libavcodec/Makefile"
-  asm=""
-  command -v nasm >/dev/null || { asm="--disable-x86asm"; echo "nasm not found: FFmpeg's decoder is built in plain C" >&2; }
   (
     cd "$cache/ffmpeg-$ffmpeg_version"
     ./configure --prefix="$ffbuild" --enable-shared --disable-static --enable-pic \
@@ -195,6 +198,9 @@ cat > "$appdir/AppRun" <<'APPRUN'
 # best processor level this computer has: x86-64-v3 (AVX2) or x86-64-v2 (SSE4.2).
 here=$(dirname "$(readlink -f "$0")")
 export APPDIR="${APPDIR:-$here}"
+# Where FFmpeg lives: `usr/lib/ffmpeg-hw` (GPU decoding) is tried before `usr/lib`, and a
+# machine whose driver cannot load it uses the software pair beside it.
+export DIVAX_LIB_DIR="${DIVAX_LIB_DIR:-$APPDIR/usr/lib}"
 level=${DIVAX_CPU_LEVEL:-}
 if [ -z "$level" ]; then
   flags=$(grep -m1 '^flags' /proc/cpuinfo)
