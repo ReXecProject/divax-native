@@ -30,7 +30,7 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 #[cfg(not(target_vendor = "uwp"))]
 use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
 #[cfg(not(target_vendor = "uwp"))]
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::PhysicalKey;
 #[cfg(not(target_vendor = "uwp"))]
 use winit::window::{Window, WindowId};
 
@@ -482,26 +482,16 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
-                    // F11 everywhere; ⌃⌘F on macOS, Alt+Enter elsewhere.
-                    let toggle = key == KeyCode::F11
-                        || (cfg!(target_os = "macos")
-                            && key == KeyCode::KeyF
-                            && self.modifiers.super_key()
-                            && self.modifiers.control_key())
-                        || (!cfg!(target_os = "macos")
-                            && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
-                            && self.modifiers.alt_key());
-                    if toggle {
-                        if down && let Some((window, _)) = &self.screen {
-                            self.fullscreen = window.fullscreen().is_none();
-                            window.set_fullscreen(
-                                self.fullscreen
-                                    .then_some(winit::window::Fullscreen::Borderless(None)),
-                            );
-                        }
-                        return;
-                    }
                     match self.keys.get(&format!("{key:?}")).copied() {
+                        Some("fullscreen") => {
+                            if down && let Some((window, _)) = &self.screen {
+                                self.fullscreen = window.fullscreen().is_none();
+                                window.set_fullscreen(
+                                    self.fullscreen
+                                        .then_some(winit::window::Fullscreen::Borderless(None)),
+                                );
+                            }
+                        }
                         Some("star") => devices::set_star_input(false, down),
                         Some("star-double") => devices::set_star_input(true, down),
                         Some("stick-up") => self.update_key_stick(1, down),
@@ -1164,6 +1154,8 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use winit::keyboard::KeyCode;
+
     #[test]
     fn buffers_fit_the_game_on_any_screen_shape() {
         let game = (960, 544);
@@ -1210,9 +1202,13 @@ mod tests {
         assert_eq!(keys[&format!("{:?}", KeyCode::Enter)], "start");
         assert_eq!(keys[&format!("{:?}", KeyCode::Space)], "star");
         assert!(!keys.contains_key(&format!("{:?}", KeyCode::F1)));
+        assert_eq!(keys[&format!("{:?}", KeyCode::F11)], "fullscreen");
         for action in keys.values() {
             let special = action.starts_with("st") && *action != "start";
-            assert!(special || devices::button(action) != 0, "{action}");
+            assert!(
+                special || *action == "fullscreen" || devices::button(action) != 0,
+                "{action}"
+            );
         }
         let mut changed = BTreeMap::new();
         divax_core::bindings::rebind(&mut changed, false, "cross", "KeyM");

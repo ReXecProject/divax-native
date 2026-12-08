@@ -220,33 +220,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    ui.on_preset_selected({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move |idx| {
-            let Some(&(_, w, h, scale)) = resolution::PRESETS.get(idx.max(0) as usize) else {
-                return;
-            };
-            let ui = weak.unwrap();
-            let mut settings = launcher.settings.lock().unwrap();
-            settings.graphics.target_width = w;
-            settings.graphics.target_height = h;
-            settings.graphics.scale = scale;
-            ui.set_scale(scale as i32);
-            ui.set_res_preset(idx);
-            let mode_idx = launcher
-                .monitor_modes
-                .iter()
-                .position(|&(mw, mh)| mw == w && mh == h)
-                .map(|i| i as i32)
-                .unwrap_or(-1);
-            ui.set_monitor_mode_index(mode_idx);
-            refresh_display(&ui, &settings, &launcher.monitor_modes);
-            if let Err(e) = settings.save(&launcher.paths.config) {
-                toast(&ui, format!("Could not save the settings: {e}"));
-            }
-        }
-    });
     ui.on_monitor_mode_selected({
         let weak = ui.as_weak();
         let launcher = launcher.clone();
@@ -262,11 +235,6 @@ fn main() -> Result<(), slint::PlatformError> {
             settings.graphics.scale = scale;
             ui.set_scale(scale as i32);
             ui.set_monitor_mode_index(idx);
-            ui.set_res_preset(
-                resolution::preset_index(w, h)
-                    .map(|p| p as i32)
-                    .unwrap_or(-1),
-            );
             refresh_display(&ui, &settings, &launcher.monitor_modes);
             if let Err(e) = settings.save(&launcher.paths.config) {
                 toast(&ui, format!("Could not save the settings: {e}"));
@@ -364,8 +332,8 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let ui = weak.unwrap();
             let build = Build::Android {
-                data: ui.get_android_data(),
-                phone: ui.get_android_mode() == 0,
+                data: true,
+                phone: false,
             };
             start_install(&ui, &launcher, build);
         }
@@ -375,9 +343,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let launcher = launcher.clone();
         move || {
             let ui = weak.unwrap();
-            let build = Build::Xbone {
-                data: ui.get_xbone_data(),
-            };
+            let build = Build::Xbone { data: true };
             start_install(&ui, &launcher, build);
         }
     });
@@ -706,11 +672,6 @@ fn load_settings_into(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {
     );
     let mode_labels: Vec<SharedString> = modes.iter().map(|&(w, h)| format!("{w} × {h}").into()).collect();
     ui.set_monitor_modes(ModelRc::new(VecModel::from(mode_labels)));
-    ui.set_res_preset(
-        resolution::preset_index(g.target_width, g.target_height)
-            .map(|i| i as i32)
-            .unwrap_or(-1),
-    );
     ui.set_monitor_mode_index(
         modes
             .iter()
@@ -724,13 +685,6 @@ fn load_settings_into(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {
         _ => 0,
     });
     ui.set_vsync(g.vsync);
-    ui.set_fullscreen(g.fullscreen);
-    ui.set_layout_choice(match s.input.gamepad_layout {
-        GamepadLayout::Auto => 0,
-        GamepadLayout::PlayStation => 1,
-        GamepadLayout::Xbox => 2,
-        GamepadLayout::Switch => 3,
-    });
     ui.set_screen_fit(match s.graphics.screen_fit {
         divax_core::config::ScreenFit::Ambient => 0,
         divax_core::config::ScreenFit::Original => 1,
@@ -740,7 +694,6 @@ fn load_settings_into(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {
     ui.set_deadzone(s.input.deadzone);
     ui.set_rumble(s.input.rumble);
     ui.set_rumble_strength(s.input.rumble_strength);
-    ui.set_mouse_touch(s.input.touch_enabled);
 }
 
 fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
@@ -762,23 +715,17 @@ fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
         _ => 60,
     };
     g.vsync = ui.get_vsync();
-    g.fullscreen = ui.get_fullscreen();
     g.screen_fit = match ui.get_screen_fit() {
         1 => divax_core::config::ScreenFit::Original,
         2 => divax_core::config::ScreenFit::Zoom,
         3 => divax_core::config::ScreenFit::Stretch,
         _ => divax_core::config::ScreenFit::Ambient,
     };
-    s.input.gamepad_layout = match ui.get_layout_choice() {
-        1 => GamepadLayout::PlayStation,
-        2 => GamepadLayout::Xbox,
-        3 => GamepadLayout::Switch,
-        _ => GamepadLayout::Auto,
-    };
     s.input.deadzone = ui.get_deadzone().clamp(0.0, 0.5);
     s.input.rumble = ui.get_rumble();
     s.input.rumble_strength = ui.get_rumble_strength().clamp(0.1, 1.0);
-    s.input.touch_enabled = ui.get_mouse_touch();
+    // The pointer is always a touch screen: left click taps, right click two fingers.
+    s.input.touch_enabled = true;
 }
 
 fn refresh_display(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {

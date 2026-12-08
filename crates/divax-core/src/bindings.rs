@@ -58,6 +58,8 @@ pub const ACTIONS: &[Action] = &[
     action("stick-down", "Left stick down", "KeyK", None),
     action("stick-left", "Left stick left", "KeyJ", None),
     action("stick-right", "Left stick right", "KeyL", None),
+    // Not a game input: it toggles the window, and the game never sees the key.
+    action("fullscreen", "Full screen", "F11", None),
 ];
 
 /// The gamepad inputs a binding can use, by position.
@@ -203,7 +205,8 @@ pub fn key_label(code: &str) -> String {
 
 /// Keys the game keeps for itself: they cannot be bound.
 pub fn key_reserved(code: &str) -> bool {
-    matches!(code, "Escape" | "F11")
+    // Escape cancels a capture; F11 is the full screen binding's own default.
+    matches!(code, "Escape")
 }
 
 /// Look up the binding of `action` in `changed`, else its default.

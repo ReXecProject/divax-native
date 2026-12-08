@@ -190,35 +190,6 @@ component Divider inherits Rectangle {
     background: Theme.line;
 }
 
-component Key inherits HorizontalLayout {
-    in property <string> label;
-    in property <string> keys;
-    spacing: 16px;
-    height: 26px;
-    Text {
-        text: label;
-        color: Theme.muted;
-        font-size: 13px;
-        vertical-alignment: center;
-        horizontal-stretch: 1;
-    }
-    Rectangle {
-        border-radius: 6px;
-        background: Theme.raised;
-        border-width: 1px;
-        border-color: Theme.line;
-        width: k.preferred-width + 16px;
-        k := Text {
-            text: root.keys;
-            color: Theme.text;
-            font-size: 12px;
-            font-weight: 600;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-        }
-    }
-}
-
 // A binding: shows what is bound, or asks for the next press while it waits.
 component BindChip inherits Rectangle {
     in property <string> text;
@@ -523,24 +494,19 @@ export component MainWindow inherits Window {
     in-out property <bool> auto-resolution: true;
     in-out property <int> scale: 2;
     in-out property <int> max-scale: 8;
-    in-out property <int> res-preset: 1; // 0: 720p, 1: 1080p, 2: 2K, 3: 4K, 4: 8K, -1: custom monitor mode
     in property <[string]> monitor-modes;
     in-out property <int> monitor-mode-index: -1;
     in property <string> scale-description;
     in property <string> display-description;
     in-out property <int> fps-choice: 0; // 0: 60, 1: 120, 2: unlimited
     in-out property <bool> vsync: true;
-    in-out property <bool> fullscreen;
     in-out property <int> screen-fit: 0; // 0 ambient, 1 original, 2 zoom, 3 stretch
-    callback preset-selected(int);
     callback monitor-mode-selected(int);
 
     // Controls
-    in-out property <int> layout-choice: 0;
     in-out property <float> deadzone: 0.15;
     in-out property <bool> rumble: true;
     in-out property <float> rumble-strength: 1.0;
-    in-out property <bool> mouse-touch: true;
     in property <[BindingRow]> bindings;
     in property <string> pad-name;
     in property <string> pad-family;
@@ -570,12 +536,8 @@ export component MainWindow inherits Window {
     callback cancel-install();
     callback rebuild();
     callback build-android();
-    // Android install mode: 0 install on phone over USB (adb), 1 build APK only.
-    in-out property <int> android-mode: 0;
-    in-out property <bool> android-data: true;
     in property <string> android-apk-path;
     callback build-xbone();
-    in-out property <bool> xbone-data: true;
     in property <string> xbone-msix-path;
     callback play();
     callback open-saves();
@@ -673,12 +635,6 @@ export component MainWindow inherits Window {
                                 text: "Rebuild";
                                 enabled: !root.running && !root.installing;
                                 clicked => { root.rebuild(); }
-                            }
-                            Action {
-                                text: root.installed ? "Build / Android & Xbox…" : "Install / Build…";
-                                primary: !root.installed;
-                                enabled: !root.running;
-                                clicked => { root.nav(1); }
                             }
                         }
                     }
@@ -887,8 +843,8 @@ export component MainWindow inherits Window {
 
                     // Install
                     if root.page == 1: PageTitle {
-                        title: "Install & Build";
-                        subtitle: root.selected-game-subtitle;
+                        title: root.platform;
+                        subtitle: "Install & Build";
                     }
                     if root.page == 1: HorizontalLayout {
                         alignment: start;
@@ -899,6 +855,54 @@ export component MainWindow inherits Window {
                                 if !root.installing && !root.running {
                                     root.select-game(i);
                                 }
+                            }
+                        }
+                    }
+                    if root.page == 1: Section {
+                        title: "Game files";
+                        FileRow {
+                            label: "Game package";
+                            hint: "A .pkg file";
+                            path: root.pkg-path;
+                            message: root.pkg-message;
+                            state: root.pkg-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-pkg(); }
+                        }
+                        FileRow {
+                            label: "Licence";
+                            hint: "work.bin or a .rif file";
+                            path: root.license-path;
+                            message: root.license-message;
+                            state: root.license-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-license(); }
+                        }
+                        Divider { }
+                        Check { state: root.keys-state; text: root.keys-message; }
+                        if root.keys-state != 1: HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                text: "Choose keys.txt…";
+                                quiet: true;
+                                enabled: !root.installing;
+                                clicked => { root.pick-keys(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            padding-top: 4px;
+                            Action {
+                                text: root.installed ? "Reinstall" : "Install";
+                                primary: true;
+                                min-width: 120px;
+                                enabled: !root.installing && !root.setting-up && !root.running && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1 && root.cargo-state == 1;
+                                clicked => { root.start-install(); }
+                            }
+                            if root.installing: Action {
+                                text: "Cancel";
+                                clicked => { root.cancel-install(); }
                             }
                         }
                     }
@@ -965,71 +969,12 @@ export component MainWindow inherits Window {
                         }
                     }
                     if root.page == 1: Section {
-                        title: "Game files";
-                        FileRow {
-                            label: "Game package";
-                            hint: "A .pkg file";
-                            path: root.pkg-path;
-                            message: root.pkg-message;
-                            state: root.pkg-state;
-                            enabled: !root.installing;
-                            pick => { root.pick-pkg(); }
-                        }
-                        FileRow {
-                            label: "Licence";
-                            hint: "work.bin or a .rif file";
-                            path: root.license-path;
-                            message: root.license-message;
-                            state: root.license-state;
-                            enabled: !root.installing;
-                            pick => { root.pick-license(); }
-                        }
-                        Divider { }
-                        Check { state: root.keys-state; text: root.keys-message; }
-                        if root.keys-state != 1: HorizontalLayout {
-                            alignment: start;
-                            Action {
-                                text: "Choose keys.txt…";
-                                quiet: true;
-                                enabled: !root.installing;
-                                clicked => { root.pick-keys(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            alignment: start;
-                            padding-top: 4px;
-                            Action {
-                                text: root.installed ? "Reinstall" : "Install";
-                                primary: true;
-                                min-width: 120px;
-                                enabled: !root.installing && !root.setting-up && !root.running && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1 && root.cargo-state == 1;
-                                clicked => { root.start-install(); }
-                            }
-                            if root.installing: Action {
-                                text: "Cancel";
-                                clicked => { root.cancel-install(); }
-                            }
-                        }
-                    }
-                    if root.page == 1: Section {
                         title: "Android";
                         subtitle: root.installed
                             ? "Build " + root.selected-game-title + " for an arm64 Android phone (Android 9 or later). If the Android NDK is not installed yet, DivaX downloads and sets it up automatically."
                             : "Install " + root.selected-game-title + " on this computer first, then build it for an arm64 Android phone here.";
-                        HorizontalLayout {
-                            alignment: start;
-                            Segmented {
-                                options: ["Install over USB (adb)", "Build APK only"];
-                                selected <=> root.android-mode;
-                            }
-                        }
-                        if root.android-mode == 0: CheckBox {
-                            text: "Copy the game's files to the phone (needed the first time)";
-                            checked <=> root.android-data;
-                        }
-                        if root.android-mode == 1: Text {
-                            text: "Creates a signed APK without connecting a phone. Copy the APK to your phone and install it there.";
+                        Text {
+                            text: "Creates a signed APK. Copy it to your phone and install it there.";
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -1038,7 +983,7 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             alignment: start;
                             Action {
-                                text: root.android-mode == 0 ? "Build and install on the phone" : "Build APK";
+                                text: "Build APK";
                                 primary: root.installed;
                                 enabled: root.installed && !root.installing && !root.setting-up && !root.running && root.cargo-state == 1;
                                 clicked => { root.build-android(); }
@@ -1059,10 +1004,6 @@ export component MainWindow inherits Window {
                         subtitle: root.installed
                             ? "Build " + root.selected-game-title + " for Xbox One Dev Mode (AMD Jaguar btver2, pure Direct3D 12, 1080p @ 60 FPS) as a signed .msix package. Required UWP tools are set up automatically."
                             : "Install " + root.selected-game-title + " on this computer first, then build a signed Xbox One UWP .msix package here.";
-                        CheckBox {
-                            text: "Include game files & precompiled DXBC shaders in the MSIX (self-contained)";
-                            checked <=> root.xbone-data;
-                        }
                         if root.platform != "Windows": Text {
                             text: "Xbox One UWP MSIX builds require Windows (MSVC + Windows SDK).";
                             color: Theme.muted;
@@ -1178,11 +1119,6 @@ export component MainWindow inherits Window {
                         }
                         if !root.auto-resolution: VerticalLayout {
                             spacing: 10px;
-                            Segmented {
-                                options: ["720p", "1080p", "2K", "4K", "8K"];
-                                selected <=> root.res-preset;
-                                changed(i) => { root.preset-selected(i); }
-                            }
                             HorizontalLayout {
                                 spacing: 16px;
                                 Text {
@@ -1204,13 +1140,6 @@ export component MainWindow inherits Window {
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
-                        }
-                        Divider { }
-                        SwitchRow {
-                            label: "Full screen";
-                            hint: root.platform == "macOS" ? "Toggle in game with F11 or ⌃⌘F." : "Toggle in game with F11 or Alt+Enter.";
-                            checked <=> root.fullscreen;
-                            toggled => { root.settings-changed(); }
                         }
                     }
                     if root.page == 2: Section {
@@ -1285,16 +1214,6 @@ export component MainWindow inherits Window {
                             }
                         }
                         Divider { }
-                        Text {
-                            text: "Face buttons";
-                            color: Theme.muted;
-                            font-size: 12px;
-                        }
-                        Segmented {
-                            options: ["Auto", "PlayStation", "Xbox", "Switch"];
-                            selected <=> root.layout-choice;
-                            changed => { root.settings-changed(); }
-                        }
                         HorizontalLayout {
                             spacing: 16px;
                             Text {
@@ -1420,18 +1339,6 @@ export component MainWindow inherits Window {
                                 clicked => { root.reset-bindings(); }
                             }
                         }
-                    }
-                    if root.page == 3: Section {
-                        title: "Keyboard and mouse";
-                        SwitchRow {
-                            label: "Mouse as touch screen";
-                            hint: "Left click taps; right click taps with two fingers.";
-                            checked <=> root.mouse-touch;
-                            toggled => { root.settings-changed(); }
-                        }
-                        Divider { }
-                        Key { label: "Full screen"; keys: root.platform == "macOS" ? "F11  ·  ⌃⌘F" : "F11  ·  Alt+Enter"; }
-                        Key { label: "Star notes"; keys: "Flick a stick, or L3 / R3"; }
                     }
 
                     // About
