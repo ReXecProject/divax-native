@@ -48,6 +48,7 @@ pub struct Context {
     /// Detected GPU hardware vendor.
     pub vendor: GpuVendor,
     /// Running on a Steam Deck APU (VanGogh/Galileo) or under SteamOS Game Mode.
+    #[allow(dead_code)]
     pub is_steam_deck: bool,
     /// Unified Memory Architecture (iGPU) or Resizable BAR (>= 512 MiB host-visible VRAM).
     pub rebar_or_uma: bool,
@@ -311,6 +312,10 @@ impl Context {
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let vendor = GpuVendor::from_id(properties.vendor_id);
+        let intel_fp16 = vendor == GpuVendor::Intel && float16;
+        if intel_fp16 {
+            crate::shader::set_default_half_math(true);
+        }
         let lower_name = name.to_ascii_lowercase();
         let is_steam_deck = vendor == GpuVendor::Amd
             && (matches!(properties.device_id, 0x163F | 0x1435)
@@ -330,11 +335,12 @@ impl Context {
         let timeline_khr =
             timeline_ext.then(|| khr::timeline_semaphore::Device::new(&instance, &device));
         eprintln!(
-            "[vulkan] {name}: {} · Vulkan {}.{}{}{}{}",
+            "[vulkan] {name}: {} · Vulkan {}.{}{}{}{}{}",
             vendor.label(),
             vk::api_version_major(version),
             vk::api_version_minor(version),
             if rebar_or_uma { " · UMA/ReBAR" } else { "" },
+            if intel_fp16 { " · FP16 EU" } else { "" },
             if is_steam_deck { " · Steam Deck" } else { "" },
             if dynamic {
                 ""
@@ -390,6 +396,19 @@ impl Context {
                 && self.memory.memory_types[i as usize]
                     .property_flags
                     .contains(flags)
+        })
+    }
+
+    /// A memory type allowed by `bits` that has `required` flags and none of `excluded`.
+    pub fn memory_type_without(
+        &self,
+        bits: u32,
+        required: vk::MemoryPropertyFlags,
+        excluded: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|&i| {
+            let flags = self.memory.memory_types[i as usize].property_flags;
+            bits >> i & 1 != 0 && flags.contains(required) && !flags.intersects(excluded)
         })
     }
 

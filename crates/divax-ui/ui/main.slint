@@ -3,7 +3,7 @@
 // Every decision lives in Rust (`src/main.rs`, `divax-core`, `divaxctl install`); this file only
 // lays the state out and reports what the user clicked.
 
-import { Button, CheckBox, Slider, Switch, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, Slider, Switch, ScrollView } from "std-widgets.slint";
 
 export struct StageRow {
     name: string,
@@ -522,14 +522,18 @@ export component MainWindow inherits Window {
     // Graphics
     in-out property <bool> auto-resolution: true;
     in-out property <int> scale: 2;
-    in-out property <int> max-scale: 4;
+    in-out property <int> max-scale: 8;
+    in-out property <int> res-preset: 1; // 0: 720p, 1: 1080p, 2: 2K, 3: 4K, 4: 8K, -1: custom monitor mode
+    in property <[string]> monitor-modes;
+    in-out property <int> monitor-mode-index: -1;
     in property <string> scale-description;
     in property <string> display-description;
     in-out property <int> fps-choice: 0; // 0: 60, 1: 120, 2: unlimited
     in-out property <bool> vsync: true;
     in-out property <bool> fullscreen;
-    in-out property <bool> low-end;
     in-out property <int> screen-fit: 0; // 0 ambient, 1 original, 2 zoom, 3 stretch
+    callback preset-selected(int);
+    callback monitor-mode-selected(int);
 
     // Controls
     in-out property <int> layout-choice: 0;
@@ -1167,37 +1171,32 @@ export component MainWindow inherits Window {
                         title: "Resolution";
                         subtitle: root.display-description;
                         SwitchRow {
-                            label: "Automatic";
-                            hint: "Matches the window and the screen.";
+                            label: "Automatic (Dynamic)";
+                            hint: "Full window / full-screen resolution in menus and transitions; dynamic internal resolution during song gameplay for 60 FPS.";
                             checked <=> root.auto-resolution;
                             toggled => { root.settings-changed(); }
                         }
-                        HorizontalLayout {
-                            spacing: 16px;
-                            Text {
-                                text: root.auto-resolution ? "Upper limit" : "Fixed scale";
-                                color: Theme.text;
-                                width: 110px;
-                                vertical-alignment: center;
+                        if !root.auto-resolution: VerticalLayout {
+                            spacing: 10px;
+                            Segmented {
+                                options: ["720p", "1080p", "2K", "4K", "8K"];
+                                selected <=> root.res-preset;
+                                changed(i) => { root.preset-selected(i); }
                             }
-                            Slider {
-                                horizontal-stretch: 1;
-                                minimum: 1;
-                                maximum: 6;
-                                step: 1;
-                                value: root.auto-resolution ? root.max-scale : root.scale;
-                                changed(v) => {
-                                    if (root.auto-resolution) { root.max-scale = round(v); } else { root.scale = round(v); }
-                                    root.settings-changed();
+                            HorizontalLayout {
+                                spacing: 16px;
+                                Text {
+                                    text: "Monitor modes";
+                                    color: Theme.text;
+                                    width: 110px;
+                                    vertical-alignment: center;
                                 }
-                            }
-                            Text {
-                                text: (root.auto-resolution ? root.max-scale : root.scale) + "×";
-                                color: Theme.accent;
-                                font-weight: 700;
-                                width: 30px;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: root.monitor-modes;
+                                    current-index <=> root.monitor-mode-index;
+                                    selected => { root.monitor-mode-selected(self.current-index); }
+                                }
                             }
                         }
                         Text {
@@ -1232,12 +1231,6 @@ export component MainWindow inherits Window {
                             label: "VSync";
                             hint: "Prevents tearing. 120 FPS needs a 120 Hz display.";
                             checked <=> root.vsync;
-                            toggled => { root.settings-changed(); }
-                        }
-                        SwitchRow {
-                            label: "Low-end mode";
-                            hint: root.platform == "macOS" ? "Lower resolution for slower Macs." : "Lower resolution for slower computers.";
-                            checked <=> root.low-end;
                             toggled => { root.settings-changed(); }
                         }
                         Divider { }

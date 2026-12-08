@@ -10,6 +10,7 @@ use crate::layer::WindowLayer as VkLayer;
 use crate::renderer::{Completed, Outcome, Overlay, visible_rects};
 use divax_gfx::gxp::{Category, Kind, Program};
 use divax_gfx::raster::{Store, secondary_attributes, surface_life};
+use divax_gfx::screen::{scale_coord, scale_dim};
 use divax_gfx::shader_cache::{ShaderCache, Variant};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
 use divax_gfx::texture;
@@ -23,7 +24,6 @@ use std::sync::{Arc, OnceLock};
 
 const CACHED_TEXTURES: usize = 1024;
 const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
-const LOW_END_MAX_TEXTURE_BYTES: usize = 128 << 20;
 const RAW_ALIGN: usize = 16;
 
 fn note(outcome: &mut Outcome, text: String) {
@@ -368,7 +368,7 @@ pub struct RendererGles {
     mem_tex: GLuint,
     mem_tex_rows: u32,
     idx_buf: GLuint,
-    scale: u32,
+    scale_q: u32,
     front_face: GLenum,
     frame: usize,
     device: String,
@@ -520,7 +520,7 @@ impl RendererGles {
             mem_tex,
             mem_tex_rows: 0,
             idx_buf,
-            scale: 1,
+            scale_q: 4,
             front_face,
             frame: 0,
             device,
@@ -579,24 +579,24 @@ impl RendererGles {
         self.completed = Some(f);
     }
 
-    pub fn set_low_end(&mut self, low_end: bool) {
-        self.max_texture_bytes = if low_end {
-            LOW_END_MAX_TEXTURE_BYTES
-        } else {
-            DEFAULT_MAX_TEXTURE_BYTES
-        };
+    pub fn scale(&self) -> u32 {
+        (self.scale_q / 4).max(1)
     }
 
-    pub fn scale(&self) -> u32 {
-        self.scale
+    pub fn scale_q(&self) -> u32 {
+        self.scale_q
     }
 
     pub fn set_scale(&mut self, scale: u32) {
-        let scale = scale.clamp(1, 6);
-        if scale != self.scale {
+        self.set_scale_q(scale.clamp(1, 8) * 4);
+    }
+
+    pub fn set_scale_q(&mut self, scale_q: u32) {
+        let scale_q = scale_q.clamp(4, 32);
+        if scale_q != self.scale_q {
             self.finish();
             self.destroy_surfaces();
-            self.scale = scale;
+            self.scale_q = scale_q;
         }
     }
 
@@ -1029,7 +1029,10 @@ impl RendererGles {
             Some(c) => (c.tex, c.fbo),
             None => {
                 self.stale.insert(full, Some(EVERYWHERE));
-                let (cw, ch) = (t.width * self.scale, t.height * self.scale);
+                let (cw, ch) = (
+                    scale_dim(t.width, self.scale_q),
+                    scale_dim(t.height, self.scale_q),
+                );
                 let (tex, fbo, h) = self.create_target_fbo(cw, ch, half)?;
                 self.copies.insert(
                     full,
@@ -1047,8 +1050,8 @@ impl RendererGles {
             }
         };
         let (width, height) = (
-            (t.width.min(desc.width) * self.scale) as usize,
-            (t.height.min(desc.height) * self.scale) as usize,
+            scale_dim(t.width.min(desc.width), self.scale_q) as usize,
+            scale_dim(t.height.min(desc.height), self.scale_q) as usize,
         );
         let Some([x0, y0, x1, y1]) = self.stale.get(&full).copied().unwrap_or(Some(EVERYWHERE))
         else {
@@ -1099,7 +1102,10 @@ impl RendererGles {
                 (gl.delete_textures)(1, &old.tex);
             }
         }
-        let (w, h) = (desc.width * self.scale, desc.height * self.scale);
+        let (w, h) = (
+            scale_dim(desc.width, self.scale_q),
+            scale_dim(desc.height, self.scale_q),
+        );
         let (tex, fbo, half) = self.create_target_fbo(w, h, desc.format != 0)?;
         self.touched(desc.data, EVERYWHERE);
         self.surfaces.insert(
@@ -1318,12 +1324,15 @@ impl RendererGles {
         }
         let mut finfo = [0u32; fragment_info::LEN];
         finfo[fragment_info::WORDS] = fwords;
-        finfo[fragment_info::INV_SCALE] = (1.0 / self.scale as f32).to_bits();
+        finfo[fragment_info::INV_SCALE] = (4.0 / self.scale_q as f32).to_bits();
         finfo[fragment_info::UB_BASE] = (fat / 4) as u32;
         let sa_vlen = (v_sa_words.max(4) as usize).min(SA_UBO_VEC4S * 4);
         let sa_flen = (f_sa_words.max(4) as usize).min(SA_UBO_VEC4S * 4);
         let (index_offset, index_type, index_count) = self.stage_indices(data)?;
-        let s = self.scale as i32;
+        let sx0 = scale_coord(left, self.scale_q) as i32;
+        let sy0 = scale_coord(top, self.scale_q) as i32;
+        let sx1 = scale_dim(right, self.scale_q) as i32;
+        let sy1 = scale_dim(bottom, self.scale_q) as i32;
         Ok(Some(Ready {
             program,
             vsa: vertex_sa[..sa_vlen].to_vec(),
@@ -1334,12 +1343,7 @@ impl RendererGles {
             blend: fp.blend,
             cull: draw.state.cull_mode.min(3),
             depth: depth.then_some((draw.state.depth_func, draw.state.depth_write)),
-            scissor: [
-                left as i32 * s,
-                top as i32 * s,
-                (right - left) as i32 * s,
-                (bottom - top) as i32 * s,
-            ],
+            scissor: [sx0, sy0, sx1 - sx0, sy1 - sy0],
             index_offset,
             index_type,
             index_count,
@@ -1542,10 +1546,12 @@ impl RendererGles {
             return Err("no colour surface".into());
         }
         let (fbo, tw, th) = self.target(desc, frame.index)?;
-        let depth_tex = scene
-            .depth
-            .is_some()
-            .then(|| self.depth_texture(desc.width * self.scale, desc.height * self.scale));
+        let depth_tex = scene.depth.is_some().then(|| {
+            self.depth_texture(
+                scale_dim(desc.width, self.scale_q),
+                scale_dim(desc.height, self.scale_q),
+            )
+        });
         let mut copied = HashMap::new();
         let mut batch = Vec::new();
         let mut first = true;

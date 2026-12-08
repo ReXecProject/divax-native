@@ -1366,16 +1366,16 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
 @fragment fn fover(i: O) -> @location(0) vec4<f32> {
   return textureSampleLevel(shown, lin, i.t, 0.0);
 }
-// The ambient backdrop (`screen::Fit::Ambient`): the picture blurred wide and darkened.
+// The ambient backdrop (`screen::Fit::Ambient`): 9-tap bilinear blur and darkened.
 @fragment fn fback(i: O) -> @location(0) vec4<f32> {
   var c = vec3<f32>(0.0);
-  for (var y = -2; y <= 2; y = y + 1) {
-    for (var x = -2; x <= 2; x = x + 1) {
-      let o = vec2<f32>(f32(x), f32(y)) * vec2<f32>(0.018, 0.032);
+  for (var y = -1; y <= 1; y = y + 1) {
+    for (var x = -1; x <= 1; x = x + 1) {
+      let o = vec2<f32>(f32(x), f32(y)) * vec2<f32>(0.024, 0.042);
       c = c + textureSampleLevel(shown, lin, clamp(i.t + o, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
     }
   }
-  return vec4<f32>(c / 25.0 * 0.35, 1.0);
+  return vec4<f32>(c / 9.0 * 0.35, 1.0);
 }
 ";
 

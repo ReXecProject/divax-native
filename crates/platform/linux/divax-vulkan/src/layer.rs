@@ -214,29 +214,19 @@ impl WindowLayer {
         // `VK_KHR_present_wait`) every refresh showed a new frame, where MAILBOX repeated or
         // replaced one every ~1.5 s. `DIVAX_MAILBOX=1` uses MAILBOX.
         let mailbox = std::env::var_os("DIVAX_MAILBOX").is_some_and(|v| v != "0");
-        let wanted: &[vk::PresentModeKHR] = match (vsync, mailbox, cx.is_steam_deck) {
-            (true, false, _) => &[],
-            (true, true, _) => &[vk::PresentModeKHR::MAILBOX],
-            (false, _, true) => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
-            (false, _, false) => &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE],
+        let wanted: &[vk::PresentModeKHR] = match (vsync, mailbox) {
+            (true, false) => &[],
+            (true, true) => &[vk::PresentModeKHR::MAILBOX],
+            (false, _) => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
         };
         let mode = wanted
             .iter()
             .copied()
             .find(|m| modes.contains(m))
             .unwrap_or(vk::PresentModeKHR::FIFO);
-        // On discrete non-ReBAR NVIDIA under VSync, 3 images reduce present queue latency; on
-        // Wayland/Mesa/Intel/AMD/Steam Deck, 4 images give the compositor headroom past its
-        // frame; 2 without VSync.
-        let desired = if vsync {
-            if cx.vendor == context::GpuVendor::Nvidia && !cx.rebar_or_uma {
-                3
-            } else {
-                4
-            }
-        } else {
-            2
-        };
+        // 4 images under VSync prevent FIFO acquire stalls on XWayland/DRM while keeping
+        // 2 images when VSync is off for minimal frame latency.
+        let desired = if vsync { 4 } else { 2 };
         let mut count = caps.min_image_count.max(desired);
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);

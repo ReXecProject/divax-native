@@ -57,14 +57,22 @@ fn function_names(module: &naga::Module, info: &naga::valid::ModuleInfo, entry: 
         .collect()
 }
 
+static DEFAULT_HALF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set the process default for FP16 (`RelaxedPrecision`) fragment math when `DIVAX_SHADER_HALF`
+/// is unset (enabled automatically on Intel Gen9+ UHD/HD/Xe GPUs).
+pub(crate) fn set_default_half_math(on: bool) {
+    DEFAULT_HALF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the game's fragment shaders may do their half-precision math at 16 bits
-/// (`DIVAX_SHADER_HALF=1`). Off by default: the Mali-G72 ran the 3D scene no faster with it.
+/// (`DIVAX_SHADER_HALF=1`/`0`). Automatically enabled on Intel Gen9+ UHD/HD/Xe unless overridden.
 fn half_math() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("DIVAX_SHADER_HALF") {
-        Ok(v) => v == "1",
-        Err(_) => false,
-    })
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *ENV.get_or_init(|| std::env::var("DIVAX_SHADER_HALF").ok().map(|v| v == "1")) {
+        Some(v) => v,
+        None => DEFAULT_HALF.load(std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
 // SPIR-V opcodes the pass reads.

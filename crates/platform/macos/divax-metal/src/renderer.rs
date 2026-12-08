@@ -5,6 +5,7 @@ use crate::shader_cache::{ShaderCache, Variant};
 use divax_gfx::gxp::{Category, Kind, Program};
 use divax_gfx::msl::{self, Function};
 use divax_gfx::raster::{Store, secondary_attributes, surface_life};
+use divax_gfx::screen::{scale_coord, scale_dim};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
 use divax_gfx::texture;
 use divax_gfx::usse::exec::Code;
@@ -126,8 +127,6 @@ const IN_FLIGHT: usize = 3;
 const CACHED_TEXTURES: usize = 1024;
 const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
 const DEFAULT_MAX_STATIC_BYTES: usize = 64 << 20;
-const LOW_END_MAX_TEXTURE_BYTES: usize = 128 << 20;
-const LOW_END_MAX_STATIC_BYTES: usize = 32 << 20;
 const STATIC_BUFFER_THRESHOLD: usize = 4096;
 
 struct CachedTex {
@@ -271,7 +270,7 @@ pub struct Renderer {
     surfaces: BTreeMap<u32, Target>,
     arenas: [Arena; IN_FLIGHT],
     frame: usize,
-    scale: u32,
+    scale_q: u32,
     show: Option<Object<dyn MTLRenderPipelineState>>,
 }
 
@@ -486,7 +485,7 @@ impl Renderer {
             surfaces: BTreeMap::new(),
             arenas: Default::default(),
             frame: 0,
-            scale: 1,
+            scale_q: 4,
             show: None,
         })
     }
@@ -574,27 +573,26 @@ impl Renderer {
         unsafe { commands.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
     }
 
-    /// Tune GPU cache budgets for low-memory / entry-level Macs.
-    pub fn set_low_end(&mut self, low_end: bool) {
-        if low_end {
-            self.max_texture_bytes = LOW_END_MAX_TEXTURE_BYTES;
-            self.max_static_bytes = LOW_END_MAX_STATIC_BYTES;
-        } else {
-            self.max_texture_bytes = DEFAULT_MAX_TEXTURE_BYTES;
-            self.max_static_bytes = DEFAULT_MAX_STATIC_BYTES;
-        }
-    }
-
-    /// Current internal render scale (`1..=6`).
+    /// Current internal render scale (`1..=8`).
     pub fn scale(&self) -> u32 {
-        self.scale
+        (self.scale_q / 4).max(1)
     }
 
-    /// Set the internal render scale (`1..=6`), reallocating render targets on change.
+    /// Current internal render scale in quarter-steps (`4..=32`).
+    pub fn scale_q(&self) -> u32 {
+        self.scale_q
+    }
+
+    /// Set the internal render scale (`1..=8`), reallocating render targets on change.
     pub fn set_scale(&mut self, scale: u32) {
-        let scale = scale.clamp(1, 6);
-        if self.scale != scale {
-            self.scale = scale;
+        self.set_scale_q(scale.clamp(1, 8) * 4);
+    }
+
+    /// Set the internal render scale in quarter-steps (`4..=32`), reallocating render targets on change.
+    pub fn set_scale_q(&mut self, scale_q: u32) {
+        let scale_q = scale_q.clamp(4, 32);
+        if self.scale_q != scale_q {
+            self.scale_q = scale_q;
             self.surfaces.clear();
             self.depths.clear();
             self.copies.clear();
@@ -866,8 +864,8 @@ impl Renderer {
                 self.stale.insert(full, Some(EVERYWHERE));
                 let c = self.texture(
                     source.pixelFormat(),
-                    t.width * self.scale,
-                    t.height * self.scale,
+                    scale_dim(t.width, self.scale_q),
+                    scale_dim(t.height, self.scale_q),
                     MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
                     MTLStorageMode::Private,
                 )?;
@@ -879,8 +877,8 @@ impl Renderer {
         };
         // Only what was drawn since the copy was last taken.
         let (width, height) = (
-            (t.width.min(desc.width) * self.scale) as usize,
-            (t.height.min(desc.height) * self.scale) as usize,
+            scale_dim(t.width.min(desc.width), self.scale_q) as usize,
+            scale_dim(t.height.min(desc.height), self.scale_q) as usize,
         );
         let Some([x0, y0, x1, y1]) = self.stale.get(&full).copied().unwrap_or(Some(EVERYWHERE))
         else {
@@ -1495,10 +1493,12 @@ impl Renderer {
                 _ => MTLCullMode::None,
             },
             scissor: MTLScissorRect {
-                x: (left * self.scale) as usize,
-                y: (top * self.scale) as usize,
-                width: ((right - left) * self.scale) as usize,
-                height: ((bottom - top) * self.scale) as usize,
+                x: scale_coord(left, self.scale_q) as usize,
+                y: scale_coord(top, self.scale_q) as usize,
+                width: scale_dim(right, self.scale_q)
+                    .saturating_sub(scale_coord(left, self.scale_q)) as usize,
+                height: scale_dim(bottom, self.scale_q)
+                    .saturating_sub(scale_coord(top, self.scale_q)) as usize,
             },
             indices,
         }))
@@ -1522,8 +1522,8 @@ impl Renderer {
         }
         let texture = self.texture(
             format,
-            desc.width * self.scale,
-            desc.height * self.scale,
+            scale_dim(desc.width, self.scale_q),
+            scale_dim(desc.height, self.scale_q),
             MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
             MTLStorageMode::Private,
         )?;
@@ -1740,14 +1740,17 @@ impl Renderer {
         }
         let target = self.target(desc, frame.index, commands)?;
         let depth = if scene.depth.is_some() {
-            let key = (desc.width * self.scale, desc.height * self.scale);
+            let key = (
+                scale_dim(desc.width, self.scale_q),
+                scale_dim(desc.height, self.scale_q),
+            );
             let texture = match self.depths.get(&key) {
                 Some(d) => d.clone(),
                 None => {
                     let d = self.texture(
                         MTLPixelFormat::Depth32Float,
-                        desc.width * self.scale,
-                        desc.height * self.scale,
+                        key.0,
+                        key.1,
                         MTLTextureUsage::RenderTarget,
                         MTLStorageMode::Private,
                     )?;
@@ -1759,7 +1762,7 @@ impl Renderer {
         } else {
             None
         };
-        let inv_scale = 1.0 / self.scale as f32;
+        let inv_scale = 4.0 / self.scale_q as f32;
         let mut copied = HashMap::new();
         let mut batch = Vec::new();
         let mut first = true;
@@ -1829,7 +1832,10 @@ impl Renderer {
     /// A surface's visible part as 8-bit RGB: width, height, rows.
     pub fn read(&self, address: u32) -> Result<(u32, u32, Vec<u8>), String> {
         let s = self.surfaces.get(&address).ok_or("no surface")?;
-        let (w, h) = (s.desc.width * self.scale, s.desc.height * self.scale);
+        let (w, h) = (
+            scale_dim(s.desc.width, self.scale_q),
+            scale_dim(s.desc.height, self.scale_q),
+        );
         let half = s.desc.format != 0;
         let row = w as usize * if half { 8 } else { 4 };
         let buffer = self

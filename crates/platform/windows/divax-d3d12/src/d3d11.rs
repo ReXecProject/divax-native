@@ -10,6 +10,7 @@
 use crate::renderer::{Completed, Outcome};
 use divax_gfx::gxp::{Category, Kind, Program};
 use divax_gfx::raster::{Store, secondary_attributes, surface_life};
+use divax_gfx::screen::{scale_coord, scale_dim};
 use divax_gfx::shader_cache::{ShaderCache, Variant};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
 use divax_gfx::texture;
@@ -47,7 +48,6 @@ fn note(outcome: &mut Outcome, text: String) {
 const RAW_ALIGN: usize = 16;
 const CACHED_TEXTURES: usize = 1024;
 const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
-const LOW_END_MAX_TEXTURE_BYTES: usize = 128 << 20;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 const SRV_SLOTS: usize = (TEXTURE_BINDINGS + MAX_UNITS) as usize;
 
@@ -591,7 +591,7 @@ struct ShowShaders {
 
 pub struct Renderer11 {
     cx: &'static Context11,
-    scale: u32,
+    scale_q: u32,
     front_ccw: bool,
     frame: usize,
     surfaces: HashMap<u32, Target>,
@@ -698,7 +698,7 @@ impl Renderer11 {
         let front_ccw = std::env::var_os("DIVAX_FRONT_CW").is_none_or(|v| v == "0");
         Ok(Self {
             cx,
-            scale: 1,
+            scale_q: 4,
             front_ccw,
             frame: 0,
             surfaces: HashMap::new(),
@@ -750,27 +750,27 @@ impl Renderer11 {
         self.completed = Some(f);
     }
 
-    pub fn set_low_end(&mut self, low_end: bool) {
-        self.max_texture_bytes = if low_end {
-            LOW_END_MAX_TEXTURE_BYTES
-        } else {
-            DEFAULT_MAX_TEXTURE_BYTES
-        };
+    pub fn scale(&self) -> u32 {
+        (self.scale_q / 4).max(1)
     }
 
-    pub fn scale(&self) -> u32 {
-        self.scale
+    pub fn scale_q(&self) -> u32 {
+        self.scale_q
     }
 
     pub fn set_scale(&mut self, scale: u32) {
-        let scale = scale.clamp(1, 6);
-        if scale != self.scale {
+        self.set_scale_q(scale.clamp(1, 8) * 4);
+    }
+
+    pub fn set_scale_q(&mut self, scale_q: u32) {
+        let scale_q = scale_q.clamp(4, 32);
+        if scale_q != self.scale_q {
             self.finish();
             self.surfaces.clear();
             self.depths.clear();
             self.copies.clear();
             self.stale.clear();
-            self.scale = scale;
+            self.scale_q = scale_q;
         }
     }
 
@@ -1305,14 +1305,18 @@ impl Renderer11 {
             Some(c) => c.clone(),
             None => {
                 self.stale.insert(full, Some(EVERYWHERE));
-                let c = self.target_image(source.format, t.width * self.scale, t.height * self.scale)?;
+                let c = self.target_image(
+                    source.format,
+                    scale_dim(t.width, self.scale_q),
+                    scale_dim(t.height, self.scale_q),
+                )?;
                 self.copies.insert(full, c.clone());
                 c
             }
         };
         let (width, height) = (
-            (t.width.min(desc.width) * self.scale) as usize,
-            (t.height.min(desc.height) * self.scale) as usize,
+            scale_dim(t.width.min(desc.width), self.scale_q) as usize,
+            scale_dim(t.height.min(desc.height), self.scale_q) as usize,
         );
         let Some([x0, y0, x1, y1]) = self.stale.get(&full).copied().unwrap_or(Some(EVERYWHERE))
         else {
@@ -1359,7 +1363,11 @@ impl Renderer11 {
             s.desc = desc;
             return Ok(s.texture.clone());
         }
-        let texture = self.target_image(format, desc.width * self.scale, desc.height * self.scale)?;
+        let texture = self.target_image(
+            format,
+            scale_dim(desc.width, self.scale_q),
+            scale_dim(desc.height, self.scale_q),
+        )?;
         self.touched(desc.data, EVERYWHERE);
         self.surfaces.insert(
             desc.data,
@@ -1577,7 +1585,7 @@ impl Renderer11 {
         }
         let mut finfo = [0u32; fragment_info::LEN];
         finfo[fragment_info::WORDS] = fwords;
-        finfo[fragment_info::INV_SCALE] = (1.0 / self.scale as f32).to_bits();
+        finfo[fragment_info::INV_SCALE] = (4.0 / self.scale_q as f32).to_bits();
         finfo[fragment_info::UB_BASE] = fragment_uniforms.rest / 4;
         let sa_vlen = (vertex.info.sa_words.max(4) as usize).min(256);
         let sa_flen = (fragment.info.sa_words.max(4) as usize).min(256);
@@ -1586,7 +1594,7 @@ impl Renderer11 {
         let vertex_info = self.batch_data.alloc_raw(&words_bytes(&vinfo));
         let fragment_info = self.batch_data.alloc_raw(&words_bytes(&finfo));
         let (index_offset, index_format, index_count) = self.stage_indices(data)?;
-        let s = self.scale;
+        let q = self.scale_q;
         Ok(Some(Ready {
             vs: vertex.shader.clone(),
             ps: fragment.shader.clone(),
@@ -1602,10 +1610,10 @@ impl Renderer11 {
             streams,
             textures,
             scissor: RECT {
-                left: (left * s) as i32,
-                top: (top * s) as i32,
-                right: (right * s) as i32,
-                bottom: (bottom * s) as i32,
+                left: scale_coord(left, q) as i32,
+                top: scale_coord(top, q) as i32,
+                right: scale_dim(right, q) as i32,
+                bottom: scale_dim(bottom, q) as i32,
             },
             index_offset,
             index_format,
@@ -1816,7 +1824,10 @@ impl Renderer11 {
         }
         let target = self.target(desc, frame.index)?;
         let depth = if scene.depth.is_some() {
-            let key = (desc.width * self.scale, desc.height * self.scale);
+            let key = (
+                scale_dim(desc.width, self.scale_q),
+                scale_dim(desc.height, self.scale_q),
+            );
             let d = match self.depths.get(&key) {
                 Some(d) => d.clone(),
                 None => {

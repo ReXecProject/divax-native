@@ -101,16 +101,20 @@ mod dispatch {
             self.0.on_completed(f);
         }
 
-        pub fn set_low_end(&mut self, low_end: bool) {
-            self.0.set_low_end(low_end);
-        }
-
         pub fn scale(&self) -> u32 {
             self.0.scale()
         }
 
+        pub fn scale_q(&self) -> u32 {
+            self.0.scale_q()
+        }
+
         pub fn set_scale(&mut self, scale: u32) {
             self.0.set_scale(scale);
+        }
+
+        pub fn set_scale_q(&mut self, scale_q: u32) {
+            self.0.set_scale_q(scale_q);
         }
 
         pub fn device_name(&self) -> String {
@@ -325,13 +329,6 @@ mod dispatch {
             }
         }
 
-        pub fn set_low_end(&mut self, low_end: bool) {
-            match self {
-                Self::D3d12(r) => r.set_low_end(low_end),
-                Self::D3d11(r) => r.set_low_end(low_end),
-            }
-        }
-
         pub fn scale(&self) -> u32 {
             match self {
                 Self::D3d12(r) => r.scale(),
@@ -339,10 +336,24 @@ mod dispatch {
             }
         }
 
+        pub fn scale_q(&self) -> u32 {
+            match self {
+                Self::D3d12(r) => r.scale_q(),
+                Self::D3d11(r) => r.scale_q(),
+            }
+        }
+
         pub fn set_scale(&mut self, scale: u32) {
             match self {
                 Self::D3d12(r) => r.set_scale(scale),
                 Self::D3d11(r) => r.set_scale(scale),
+            }
+        }
+
+        pub fn set_scale_q(&mut self, scale_q: u32) {
+            match self {
+                Self::D3d12(r) => r.set_scale_q(scale_q),
+                Self::D3d11(r) => r.set_scale_q(scale_q),
             }
         }
 

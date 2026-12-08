@@ -271,6 +271,7 @@ fn stick_flicks(sticks: [u8; 4]) -> [bool; 2] {
 }
 
 fn run(layout: GamepadLayout, deadzone: f32, mapping: &Mapping, rumble: Option<f32>) {
+    devices::boost_realtime_thread();
     divax_input::monitor_background();
     let mut had = false;
     let mut held: HashMap<(u64, bool), Held> = HashMap::new();
@@ -339,8 +340,12 @@ fn run(layout: GamepadLayout, deadzone: f32, mapping: &Mapping, rumble: Option<f
         }
         held.retain(|key, _| pads.iter().any(|p| (p.id, p.touch) == *key));
         had = !pads.is_empty();
-        // 500 Hz: under half a frame even at 120 FPS, at half the wake-ups of 1 kHz.
-        std::thread::sleep(Duration::from_millis(if had { 2 } else { 100 }));
+        // 2000 Hz during songs (< 0.5 ms input latency), 1000 Hz in menus, 10 Hz when idle.
+        if had {
+            devices::sleep_precise(Duration::from_micros(if song { 500 } else { 1000 }));
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 

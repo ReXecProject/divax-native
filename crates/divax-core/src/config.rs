@@ -53,10 +53,14 @@ pub enum ResolutionMode {
 #[serde(default, rename_all = "kebab-case")]
 pub struct GraphicsSettings {
     pub resolution: ResolutionMode,
-    /// Manual render scale, used when `resolution` is `Fixed`.
+    /// Manual render scale fallback, used when `resolution` is `Fixed` and no explicit resolution is set.
     pub scale: u32,
     /// Upper bound for the automatic scale.
     pub max_scale: u32,
+    /// Target window/render width when `resolution` is `Fixed`.
+    pub target_width: u32,
+    /// Target window/render height when `resolution` is `Fixed`.
+    pub target_height: u32,
     /// Frame rate during songs: 60, 120 or 0 (unlimited). Menus and movies always run at 60.
     pub target_fps: u32,
     pub vsync: bool,
@@ -66,8 +70,6 @@ pub struct GraphicsSettings {
     pub fps_overlay: bool,
     /// Open the game window full screen (F11 / ⌘F toggles it while playing).
     pub fullscreen: bool,
-    /// Fewer render passes and a 1× ceiling for weak GPUs.
-    pub low_end: bool,
     /// How the picture fills a screen of another shape (a phone, an ultrawide monitor).
     pub screen_fit: ScreenFit,
 }
@@ -76,15 +78,16 @@ impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
             resolution: ResolutionMode::Auto,
-            scale: 3,
-            max_scale: 4,
+            scale: 2,
+            max_scale: 8,
+            target_width: 1920,
+            target_height: 1080,
             target_fps: 60,
             vsync: true,
             shader_precompile: true,
             anisotropy: true,
             fps_overlay: false,
             fullscreen: false,
-            low_end: false,
             screen_fit: ScreenFit::Ambient,
         }
     }
@@ -322,16 +325,24 @@ impl Settings {
         Ok(())
     }
 
-    /// Render scale in effect for `display`, honouring the mode and the ceiling.
+    /// Render scale in effect for `display`.
     pub fn effective_scale(&self, display: &DisplayInfo) -> u32 {
         match self.graphics.resolution {
             ResolutionMode::Auto => {
                 resolution::auto_scale(display, self.graphics.max_scale.min(resolution::MAX_SCALE))
             }
-            ResolutionMode::Fixed => self
-                .graphics
-                .scale
-                .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE),
+            ResolutionMode::Fixed => {
+                if self.graphics.target_width > 0 && self.graphics.target_height > 0 {
+                    resolution::scale_for_resolution(
+                        self.graphics.target_width,
+                        self.graphics.target_height,
+                    )
+                } else {
+                    self.graphics
+                        .scale
+                        .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE)
+                }
+            }
         }
     }
 }
@@ -397,6 +408,8 @@ mod tests {
     fn fixed_scale_ignores_the_display_and_is_clamped() {
         let mut settings = Settings::default();
         settings.graphics.resolution = ResolutionMode::Fixed;
+        settings.graphics.target_width = 0;
+        settings.graphics.target_height = 0;
         settings.graphics.scale = 42;
         assert_eq!(
             settings.effective_scale(&display(1280, 720)),
@@ -405,6 +418,18 @@ mod tests {
 
         settings.graphics.scale = 2;
         assert_eq!(settings.effective_scale(&display(1280, 720)), 2);
+
+        settings.graphics.target_width = 3840;
+        settings.graphics.target_height = 2160;
+        assert_eq!(settings.effective_scale(&display(1280, 720)), 4);
+    }
+
+    #[test]
+    fn legacy_low_end_and_fsr_keys_are_ignored_cleanly() {
+        let parsed: Settings =
+            toml::from_str("[graphics]\nlow-end = true\nfsr = true\ntarget-fps = 120\n")
+                .expect("parse");
+        assert_eq!(parsed.graphics.target_fps, 120);
     }
 
     #[test]

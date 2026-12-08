@@ -197,13 +197,6 @@ mod dispatch {
             }
         }
 
-        pub fn set_low_end(&mut self, low_end: bool) {
-            match self {
-                Self::Vulkan(r) => r.set_low_end(low_end),
-                Self::Gles(r) => r.set_low_end(low_end),
-            }
-        }
-
         pub fn scale(&self) -> u32 {
             match self {
                 Self::Vulkan(r) => r.scale(),
@@ -211,10 +204,24 @@ mod dispatch {
             }
         }
 
+        pub fn scale_q(&self) -> u32 {
+            match self {
+                Self::Vulkan(r) => r.scale_q(),
+                Self::Gles(r) => r.scale_q(),
+            }
+        }
+
         pub fn set_scale(&mut self, scale: u32) {
             match self {
                 Self::Vulkan(r) => r.set_scale(scale),
                 Self::Gles(r) => r.set_scale(scale),
+            }
+        }
+
+        pub fn set_scale_q(&mut self, scale_q: u32) {
+            match self {
+                Self::Vulkan(r) => r.set_scale_q(scale_q),
+                Self::Gles(r) => r.set_scale_q(scale_q),
             }
         }
 

@@ -76,8 +76,9 @@ pub struct WindowOptions {
     pub scale: u32,
     pub auto_scale: bool,
     pub max_scale: u32,
+    pub target_width: u32,
+    pub target_height: u32,
     pub vsync: bool,
-    pub low_end: bool,
     pub gamepad_layout: divax_core::GamepadLayout,
     pub deadzone: f32,
     /// Open full screen (borderless, on the current display).
@@ -90,8 +91,13 @@ pub(crate) struct Shown {
     pub(crate) frame: u64,
     /// Seconds it took to render, on the renderer's thread.
     pub(crate) seconds: f32,
-    /// Active internal render scale.
+    /// Active integer render scale (for legacy telemetry callers).
+    #[cfg_attr(not(any(target_os = "android", target_vendor = "uwp")), allow(dead_code))]
     pub(crate) scale: u32,
+    /// Active quarter-step internal render scale (`4..=32`).
+    pub(crate) scale_q: u32,
+    /// Whether the game was actively playing a song during this frame.
+    pub(crate) in_song: bool,
     /// What to show, unless the renderer draws into the window itself.
     picture: Option<Picture>,
 }
@@ -214,6 +220,8 @@ struct App {
     key_stick_dirs: u8,
     keys: HashMap<String, &'static str>,
     fullscreen: bool,
+    target_width: u32,
+    target_height: u32,
     mouse_touch: bool,
     modifiers: winit::keyboard::ModifiersState,
 }
@@ -301,14 +309,33 @@ impl ApplicationHandler<Event> for App {
         if self.screen.is_some() {
             return;
         }
-        // Sized from the screen, not a fixed 960 × 544: most of the display with the Vita's aspect.
-        let (width, height) = events
-            .primary_monitor()
-            .map(|m| {
-                let logical = m.size().to_logical::<f64>(m.scale_factor());
-                divax_core::resolution::window_size((logical.width, logical.height), 0.8)
-            })
-            .unwrap_or((960.0, 544.0));
+        // Sized from explicit resolution when fixed, else from the screen with the Vita's aspect.
+        let (width, height) = if !self.fullscreen && self.target_width > 0 && self.target_height > 0 {
+            if let Some(m) = events.primary_monitor() {
+                let sf = m.scale_factor();
+                let mon = m.size().to_logical::<f64>(sf);
+                let mut lw = f64::from(self.target_width) / sf;
+                let mut lh = f64::from(self.target_height) / sf;
+                let max_w = mon.width * 0.95;
+                let max_h = mon.height * 0.95;
+                if lw > max_w || lh > max_h {
+                    let k = (max_w / lw).min(max_h / lh);
+                    lw = (lw * k).round();
+                    lh = (lh * k).round();
+                }
+                (lw.max(480.0), lh.max(272.0))
+            } else {
+                (f64::from(self.target_width), f64::from(self.target_height))
+            }
+        } else {
+            events
+                .primary_monitor()
+                .map(|m| {
+                    let logical = m.size().to_logical::<f64>(m.scale_factor());
+                    divax_core::resolution::window_size((logical.width, logical.height), 0.8)
+                })
+                .unwrap_or((960.0, 544.0))
+        };
         let mut attributes = Window::default_attributes()
             .with_title(crate::active_game().spec().short_title)
             .with_inner_size(winit::dpi::LogicalSize::new(width, height))
@@ -366,8 +393,9 @@ impl ApplicationHandler<Event> for App {
                     {
                         self.last_title = Some(now);
                         window.set_title(&format!(
-                            "DivaX · {fps:.0} FPS · {:.1} ms",
-                            self.pace * 1000.0
+                            "DivaX · {fps:.0} FPS · {:.1} ms · {}",
+                            self.pace * 1000.0,
+                            divax_core::resolution::format_scale_q(shown.scale_q),
                         ));
                     }
                     if self.log_fps
@@ -376,12 +404,22 @@ impl ApplicationHandler<Event> for App {
                             .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
                     {
                         self.last_fps_log = Some(now);
+                        let (w, h) = divax_core::resolution::render_size_q(shown.scale_q);
+                        let scale_str = divax_core::resolution::format_scale_q(shown.scale_q);
+                        let state = if shown.in_song { "song" } else { "menu" };
+                        let (wgpu, wimg) = divax_gpu::last_waits().unwrap_or((0.0, 0.0));
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        let (gpu_ms, passes, copied) = divax_gpu::frame_stats();
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        let (gpu_ms, passes, copied) = (None::<f32>, 0u32, 0u64);
                         eprintln!(
-                            "[window] frame {} · {:.1} fps · {}x · render {:.1} ms",
+                            "[perf] frame {} · state={state} · scale={scale_str} ({w}x{h}) · {:.1} fps ({:.1} ms) · cpu={:.1} ms · gpu={} · waits(gpu={wgpu:.1} img={wimg:.1}) · passes={passes} · copies={:.2} Mpx",
                             shown.frame,
                             fps,
-                            shown.scale,
-                            shown.seconds * 1000.0
+                            self.pace * 1000.0,
+                            shown.seconds * 1000.0,
+                            gpu_ms.map_or_else(|| "?".into(), |ms| format!("{ms:.1} ms")),
+                            copied as f64 / 1e6
                         );
                     }
                     if shown.picture.is_some() {
@@ -492,9 +530,8 @@ struct Pacer {
 }
 
 impl Pacer {
-    /// Judged in time, not frames: a GPU that manages a few frames a second steps down within
-    /// seconds too.
-    fn step(&mut self, seconds: f32, scale: u32, ceiling: u32) -> Option<u32> {
+    /// Step quarter-step render scale (`4..=ceiling_q`) to hold target FPS during song gameplay.
+    fn step_q(&mut self, seconds: f32, scale_q: u32, ceiling_q: u32) -> Option<u32> {
         let fps = match divax_boot::devices::target_fps() {
             0 => 120,
             f => f,
@@ -503,24 +540,24 @@ impl Pacer {
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
-        self.average += (seconds - self.average) * if self.frames < 10 { 0.5 } else { 0.05 };
-        // Shader compilation and scene loads spike; judge only after things settle.
-        if self.frames < 20 || now - started < Duration::from_secs(2) {
+        self.average += (seconds - self.average) * if self.frames < 10 { 0.35 } else { 0.08 };
+        // Shader compilation and scene loads spike; judge only after things settle briefly.
+        if self.frames < 12 || now - started < Duration::from_millis(500) {
             return None;
         }
-        let slow = self.average > budget * 1.25;
-        let fast = self.average < budget * 0.45;
+        let slow = self.average > budget * 0.96;
+        let fast = self.average < budget * 0.72;
         self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
         self.fast_since = if fast { self.fast_since.or(Some(now)) } else { None };
-        // Far too slow: no need to wait as long.
-        let patience = if self.average > budget * 3.0 { 0.5 } else { 1.0 };
+        let patience = if self.average > budget * 1.4 { 0.25 } else { 0.6 };
         if self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
-            && scale > divax_core::resolution::MIN_SCALE
+            && scale_q > divax_core::resolution::MIN_SCALE_Q
         {
-            Some(scale - 1)
-        } else if self.fast_since.is_some_and(|t| now - t >= Duration::from_secs(10)) && scale < ceiling
+            Some(scale_q - 1)
+        } else if self.fast_since.is_some_and(|t| now - t >= Duration::from_secs(4))
+            && scale_q < ceiling_q
         {
-            Some(scale + 1)
+            Some(scale_q + 1)
         } else {
             None
         }
@@ -585,6 +622,8 @@ fn render(frames: &Receiver<LiveFrame>, send: impl Fn(Shown), dir: Option<&Path>
             frame: live.frame.index,
             seconds: started.elapsed().as_secs_f32(),
             scale: 1,
+            scale_q: 4,
+            in_song: false,
             picture: Some(Picture {
                 width,
                 height,
@@ -594,9 +633,9 @@ fn render(frames: &Receiver<LiveFrame>, send: impl Fn(Shown), dir: Option<&Path>
     }
 }
 
-/// The most frames drawn without being shown before the newest: past that the renderer is
-/// too far behind to catch up, and the oldest are left out.
-const MAX_BEHIND: usize = 6;
+/// The most frames drawn without being shown before the newest: capped at 1 to prevent
+/// multi-frame input/display latency backlogs.
+const MAX_BEHIND: usize = 1;
 
 /// How many frames behind the newest are drawn, from the GPU's time for a frame: as many as
 /// fit in a 60 Hz display's frame with the newest, at most [`MAX_BEHIND`]. A GPU that needs
@@ -625,6 +664,7 @@ pub(crate) fn render_gpu(
     dir: Option<&Path>,
     options: WindowOptions,
 ) -> Result<(), String> {
+    divax_boot::devices::boost_realtime_thread();
     let mut renderer = divax_gpu::Renderer::new()?;
     // The GPU reads the game's memory in place where the backend can (Metal; Vulkan with
     // `VK_EXT_external_memory_host`): no frame data is copied. `DIVAX_COPY_FRAMES=1` copies each
@@ -635,8 +675,18 @@ pub(crate) fn render_gpu(
         divax_boot::capture::enable_direct();
         renderer.on_completed(divax_boot::capture::frame_done);
     }
-    renderer.set_low_end(options.low_end);
-    renderer.set_scale(options.scale);
+    let initial_scale_q = if options.auto_scale {
+        divax_core::resolution::auto_scale_q(
+            &divax_core::display::DisplayInfo::primary_or_fallback(),
+            options.max_scale,
+        )
+    } else {
+        (options.scale * divax_core::resolution::SCALE_SUBSTEPS).clamp(
+            divax_core::resolution::MIN_SCALE_Q,
+            divax_core::resolution::MAX_SCALE_Q,
+        )
+    };
+    renderer.set_scale_q(initial_scale_q);
     // The window, when it comes while the shaders are built (a phone shows a loading screen in
     // it), and the sizes it was given meanwhile.
     #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
@@ -672,16 +722,11 @@ pub(crate) fn render_gpu(
     }
     shaders_ready();
     let gpu_msg = format!(
-        "[window] GPU: {} ({}) · scale {}x · vsync {}{}",
+        "[window] GPU: {} ({}) · scale {} · vsync {}",
         renderer.device_name(),
         divax_gpu::api_name(),
-        renderer.scale(),
-        if options.vsync { "on" } else { "off" },
-        if options.low_end {
-            " · low-end mode"
-        } else {
-            ""
-        }
+        divax_core::resolution::format_scale_q(renderer.scale_q()),
+        if options.vsync { "on" } else { "off" }
     );
     eprintln!("{gpu_msg}");
     #[cfg(target_vendor = "uwp")]
@@ -711,7 +756,7 @@ pub(crate) fn render_gpu(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(1);
-    let mut ceiling = options.scale;
+    let mut ceiling_q = initial_scale_q;
     let mut pacer = Pacer::default();
     let mut last_made: Option<Instant> = None;
     // Keep 2 requested frames ahead so the guest records frame N+1 while frame N renders,
@@ -778,9 +823,13 @@ pub(crate) fn render_gpu(
                         height_px: height,
                         scale_factor: 1.0,
                     };
-                    ceiling = divax_core::resolution::auto_scale(&info, options.max_scale);
-                    renderer.set_scale(ceiling);
-                    pacer = Pacer::default();
+                    ceiling_q = divax_core::resolution::auto_scale_q(&info, options.max_scale);
+                    let in_song_now =
+                        divax_rt::system::song_playing() && !divax_boot::video::playing();
+                    if !in_song_now || renderer.scale_q() > ceiling_q {
+                        renderer.set_scale_q(ceiling_q);
+                        pacer = Pacer::default();
+                    }
                 }
             }
         }
@@ -839,6 +888,10 @@ pub(crate) fn render_gpu(
             outcome
         };
         let seconds = started.elapsed().as_secs_f32();
+        let (wgpu, wimg) = divax_gpu::last_waits().unwrap_or((0.0, 0.0));
+        let cpu_work = (seconds - (wgpu + wimg) * 0.001).max(0.0);
+        let work_secs = renderer.gpu_seconds().unwrap_or(cpu_work).max(cpu_work);
+        divax_boot::devices::note_render_time((work_secs * 1e9) as u64);
         // With `DIVAX_TRACE_FRAMES=1`, each frame's timeline: how long after the last one the game
         // handed it over, how long it waited for this thread, how long drawing and presenting it
         // took here, and the GPU's time for a frame. A frame missed on screen shows which of them
@@ -875,33 +928,43 @@ pub(crate) fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // A movie's pictures are decoded and uploaded each frame whatever the scale: not a
-        // reason to draw the game smaller.
+        // Menus, characters, transitions, and movies always run at native window/PC resolution
+        // (`ceiling_q`). Only active song gameplay adapts dynamically to hold the FPS target.
         let movie = divax_boot::video::playing();
-        if movie {
-            pacer = Pacer::default();
-        }
-        if options.auto_scale
-            && !movie
-            && let Some(next) = pacer.step(
+        let in_song = divax_rt::system::song_playing() && !movie;
+        if options.auto_scale {
+            if !in_song {
+                if renderer.scale_q() != ceiling_q {
+                    eprintln!(
+                        "[window] menu/transition resolution restored: {} → {}",
+                        divax_core::resolution::format_scale_q(renderer.scale_q()),
+                        divax_core::resolution::format_scale_q(ceiling_q),
+                    );
+                    renderer.set_scale_q(ceiling_q);
+                }
+                pacer = Pacer::default();
+            } else if let Some(next_q) = pacer.step_q(
                 // The scale is what the GPU pays for: judged on its time when there is one.
                 renderer.gpu_seconds().unwrap_or(seconds),
-                renderer.scale(),
-                ceiling,
-            )
-        {
-            eprintln!(
-                "[window] dynamic resolution: {}x → {next}x (GPU {:.1} ms)",
-                renderer.scale(),
-                pacer.average * 1000.0
-            );
-            renderer.set_scale(next);
-            pacer = Pacer::default();
+                renderer.scale_q(),
+                ceiling_q,
+            ) {
+                eprintln!(
+                    "[window] gameplay dynamic resolution: {} → {} (GPU {:.1} ms)",
+                    divax_core::resolution::format_scale_q(renderer.scale_q()),
+                    divax_core::resolution::format_scale_q(next_q),
+                    pacer.average * 1000.0,
+                );
+                renderer.set_scale_q(next_q);
+                pacer = Pacer::default();
+            }
         }
         send(Shown {
             frame: index,
             seconds,
             scale: renderer.scale(),
+            scale_q: renderer.scale_q(),
+            in_song,
             picture: None,
         });
     }
@@ -1061,6 +1124,11 @@ pub fn run(
     });
     let log_fps = std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0");
     let (fullscreen, mouse_touch) = (options.fullscreen, options.mouse_touch);
+    let (target_width, target_height) = if options.auto_scale {
+        (0, 0)
+    } else {
+        (options.target_width, options.target_height)
+    };
     let mut app = App {
         backend,
         screen: None,
@@ -1077,6 +1145,8 @@ pub fn run(
         key_stick_dirs: 0,
         keys: key_map(&input.keyboard),
         fullscreen,
+        target_width,
+        target_height,
         mouse_touch,
         modifiers: Default::default(),
     };

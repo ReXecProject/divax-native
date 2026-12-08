@@ -19,6 +19,7 @@ use crate::context::{self, Context};
 use crate::layer::WindowLayer;
 use divax_gfx::gxp::{Category, Kind, Program};
 use divax_gfx::raster::{Store, secondary_attributes, surface_life};
+use divax_gfx::screen::{scale_coord, scale_dim};
 use divax_gfx::shader_cache::{ShaderCache, Variant};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
 use divax_gfx::texture;
@@ -78,7 +79,6 @@ const CHUNK: usize = 8 << 20;
 const IN_FLIGHT: usize = 3;
 const CACHED_TEXTURES: usize = 1024;
 const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
-const LOW_END_MAX_TEXTURE_BYTES: usize = 128 << 20;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 
 /// The last frame's waits in µs: for the GPU to finish the frame whose resources this one
@@ -139,7 +139,19 @@ struct Buffer {
 
 type Buf = Rc<Buffer>;
 
-fn heap(kind: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
+fn heap(cx: &Context, kind: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
+    if kind == D3D12_HEAP_TYPE_UPLOAD
+        && cx.cache_coherent_uma
+        && cx.vendor == context::GpuVendor::Intel
+    {
+        // Intel CacheCoherentUMA keeps upload buffers in write-back L0/LLC instead of uncached WC.
+        return D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+    }
     D3D12_HEAP_PROPERTIES {
         Type: kind,
         ..Default::default()
@@ -172,7 +184,7 @@ fn buffer(cx: &Context, size: usize, kind: D3D12_HEAP_TYPE) -> Result<Buf, Strin
         let mut resource: Option<ID3D12Resource> = None;
         cx.device
             .CreateCommittedResource(
-                &heap(kind),
+                &heap(cx, kind),
                 D3D12_HEAP_FLAG_NONE,
                 &buffer_desc(size),
                 state,
@@ -548,7 +560,7 @@ pub struct Renderer {
     surfaces: BTreeMap<u32, Target>,
     arenas: Vec<Arena>,
     frame: usize,
-    scale: u32,
+    scale_q: u32,
     /// Whether front faces wind counter-clockwise: yes, as on Metal (whose clip space Direct3D
     /// shares); `DIVAX_FRONT_FACE=cw` flips it.
     front_ccw: bool,
@@ -839,7 +851,7 @@ impl Renderer {
             surfaces: BTreeMap::new(),
             arenas,
             frame: 0,
-            scale: 1,
+            scale_q: 4,
             front_ccw: !std::env::var("DIVAX_FRONT_FACE").is_ok_and(|v| v == "cw"),
             signalled: 0,
             waiter: Waiter::new()?,
@@ -897,24 +909,24 @@ impl Renderer {
         }
     }
 
-    /// Smaller caches for weak machines.
-    pub fn set_low_end(&mut self, low_end: bool) {
-        self.max_texture_bytes = if low_end {
-            LOW_END_MAX_TEXTURE_BYTES
-        } else {
-            DEFAULT_MAX_TEXTURE_BYTES
-        };
-    }
-
     pub fn scale(&self) -> u32 {
-        self.scale
+        (self.scale_q / 4).max(1)
     }
 
-    /// Set the internal render scale (`1..=6`), reallocating render targets on change.
+    pub fn scale_q(&self) -> u32 {
+        self.scale_q
+    }
+
+    /// Set the internal render scale (`1..=8`), reallocating render targets on change.
     pub fn set_scale(&mut self, scale: u32) {
-        let scale = scale.clamp(1, 6);
-        if self.scale != scale {
-            self.scale = scale;
+        self.set_scale_q(scale.clamp(1, 8) * 4);
+    }
+
+    /// Set the internal render scale in quarter-steps (`4..=32`), reallocating render targets on change.
+    pub fn set_scale_q(&mut self, scale_q: u32) {
+        let scale_q = scale_q.clamp(4, 32);
+        if self.scale_q != scale_q {
+            self.scale_q = scale_q;
             self.surfaces.clear();
             self.depths.clear();
             self.copies.clear();
@@ -1314,7 +1326,11 @@ impl Renderer {
             }
             None => {
                 self.stale.insert(full, Some(EVERYWHERE));
-                let c = self.target_image(source.format, t.width * self.scale, t.height * self.scale)?;
+                let c = self.target_image(
+                    source.format,
+                    scale_dim(t.width, self.scale_q),
+                    scale_dim(t.height, self.scale_q),
+                )?;
                 // The copy may be larger than the surface.
                 self.black(&c);
                 self.copies.insert(full, c.clone());
@@ -1324,8 +1340,8 @@ impl Renderer {
         self.hold(source.clone());
         // Only what was drawn since the copy was last taken.
         let (width, height) = (
-            (t.width.min(desc.width) * self.scale) as usize,
-            (t.height.min(desc.height) * self.scale) as usize,
+            scale_dim(t.width.min(desc.width), self.scale_q) as usize,
+            scale_dim(t.height.min(desc.height), self.scale_q) as usize,
         );
         let Some([x0, y0, x1, y1]) = self.stale.get(&full).copied().unwrap_or(Some(EVERYWHERE))
         else {
@@ -1937,7 +1953,7 @@ impl Renderer {
         }
         let mut finfo = [0u32; fragment_info::LEN];
         finfo[fragment_info::WORDS] = fwords;
-        finfo[fragment_info::INV_SCALE] = (1.0 / self.scale as f32).to_bits();
+        finfo[fragment_info::INV_SCALE] = (4.0 / self.scale_q as f32).to_bits();
         finfo[fragment_info::UB_BASE] = fragment_uniforms.rest / 4;
         let sa_len = |c: &Compiled| (c.info.sa_words.max(4) as usize).min(256);
         let vertex_sa = self.upload(&words_bytes(&vertex_sa[..sa_len(&vertex)]))?;
@@ -1945,7 +1961,7 @@ impl Renderer {
         let vertex_info = self.upload(&words_bytes(&vinfo))?;
         let fragment_info = self.upload(&words_bytes(&finfo))?;
         let indices = self.indices(data)?;
-        let s = self.scale;
+        let q = self.scale_q;
         Ok(Some(Ready {
             pipeline,
             vertex_sa,
@@ -1957,10 +1973,10 @@ impl Renderer {
             streams,
             textures,
             scissor: RECT {
-                left: (left * s) as i32,
-                top: (top * s) as i32,
-                right: (right * s) as i32,
-                bottom: (bottom * s) as i32,
+                left: scale_coord(left, q) as i32,
+                top: scale_coord(top, q) as i32,
+                right: scale_dim(right, q) as i32,
+                bottom: scale_dim(bottom, q) as i32,
             },
             indices,
         }))
@@ -1979,7 +1995,11 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
-        let texture = self.target_image(format, desc.width * self.scale, desc.height * self.scale)?;
+        let texture = self.target_image(
+            format,
+            scale_dim(desc.width, self.scale_q),
+            scale_dim(desc.height, self.scale_q),
+        )?;
         // Now, not at its first draw: the scene may sample it before.
         self.black(&texture);
         self.touched(desc.data, EVERYWHERE);
@@ -2322,7 +2342,10 @@ impl Renderer {
         }
         let target = self.target(desc, frame.index)?;
         let depth = if scene.depth.is_some() {
-            let key = (desc.width * self.scale, desc.height * self.scale);
+            let key = (
+                scale_dim(desc.width, self.scale_q),
+                scale_dim(desc.height, self.scale_q),
+            );
             let texture = match self.depths.get(&key) {
                 Some(d) => {
                     let d = d.clone();

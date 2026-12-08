@@ -4,6 +4,20 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// Scale a framebuffer dimension by quarter-steps (`scale_q / 4`), rounded to the nearest pixel.
+#[inline]
+pub fn scale_dim(dim: u32, scale_q: u32) -> u32 {
+    let q = scale_q.clamp(4, 32);
+    ((u64::from(dim) * u64::from(q) + 2) / 4).max(1) as u32
+}
+
+/// Scale a scissor/viewport origin coordinate by quarter-steps (`scale_q / 4`).
+#[inline]
+pub fn scale_coord(coord: u32, scale_q: u32) -> u32 {
+    let q = scale_q.clamp(4, 32);
+    ((u64::from(coord) * u64::from(q)) / 4) as u32
+}
+
 /// The ways to fill a screen whose shape is not the game's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -104,5 +118,7 @@ mod tests {
         assert!(bars(zoomed, phone).is_empty());
         assert_eq!(place(Fit::Stretch, game, phone), [0.0, 0.0, 2340.0, 1080.0]);
         assert_eq!(Fit::parse("Zoom"), Some(Fit::Zoom));
+        assert_eq!(scale_dim(960, 7), 1680);
+        assert_eq!(scale_coord(544, 6), 816);
     }
 }

@@ -195,7 +195,8 @@ fn help() {
          \n\
          PLAY:\n\
          \x20   run --file <eboot.elf> --app <app0> --modules <dir> [--window]\n\
-         \x20       [--fps <60|120|0>] [--scale <auto|1..6>] [--no-vsync] [--low-end] [--fullscreen]\n\
+         \x20       [--fps <60|120|0>] [--scale <auto|1..8>] [--resolution <WxH>]\n\
+         \x20       [--no-vsync] [--fullscreen]\n\
          \x20       [--gamepad-layout <auto|ps|xbox|switch>] [--software]\n\
          \n\
          INFORMATION:\n\
@@ -248,10 +249,10 @@ struct Options {
     modules: Option<PathBuf>,
     window: bool,
     software: bool,
-    low_end: bool,
     fullscreen: bool,
     fps: Option<u32>,
     scale: Option<String>,
+    resolution: Option<(u32, u32)>,
     vsync: Option<bool>,
     gamepad_layout: Option<divax_core::GamepadLayout>,
 }
@@ -273,10 +274,10 @@ impl Options {
             modules: None,
             window: false,
             software: false,
-            low_end: false,
             fullscreen: false,
             fps: None,
             scale: None,
+            resolution: None,
             vsync: None,
             gamepad_layout: None,
         };
@@ -303,10 +304,19 @@ impl Options {
                     index += 1;
                     continue;
                 }
-                "--low-end" => {
-                    options.low_end = true;
-                    index += 1;
-                    continue;
+                "--resolution" => {
+                    let Some(v) = args.get(index + 1).map(String::as_str) else {
+                        eprintln!("--resolution needs WxH (for example 1920x1080)");
+                        return None;
+                    };
+                    let Some((w, h)) = v.split_once(['x', 'X'])
+                        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                    else {
+                        eprintln!("invalid --resolution value: {v}");
+                        return None;
+                    };
+                    options.resolution = Some((w, h));
                 }
                 "--fullscreen" => {
                     options.fullscreen = true;
@@ -972,7 +982,9 @@ fn doctor() -> ExitCode {
     println!("  data folder      {}", paths.root.display());
     println!("  settings file    {}", paths.config.display());
     println!("  display          {}", display.describe());
-    println!("  resolution       {width} × {height} ({scale}x, {mode})");
+    println!(
+        "  resolution       {width} × {height} ({scale}x, {mode})"
+    );
     println!(
         "  song frame rate  {} fps, vsync {}",
         settings.graphics.target_fps, settings.graphics.vsync
@@ -1942,33 +1954,45 @@ fn run_guest(args: &[String]) -> ExitCode {
         );
         set_fit(fit);
     }
-    let low_end = options.low_end
-        || saved.graphics.low_end
-        || std::env::var("DIVAX_LOW_END").is_ok_and(|v| v == "1");
     let scale_arg = options.scale.or_else(|| std::env::var("DIVAX_SCALE").ok());
     let display = DisplayInfo::primary_or_fallback();
     let max_scale = saved
         .graphics
         .max_scale
         .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE);
-    let (scale, auto_scale) = match scale_arg.as_deref() {
-        Some("auto") => (resolution::auto_scale(&display, max_scale), true),
-        Some(s) => match s.parse::<u32>() {
-            Ok(n) => (n.clamp(resolution::MIN_SCALE, resolution::MAX_SCALE), false),
-            Err(_) => {
-                eprintln!("invalid --scale value: {s}");
-                return ExitCode::from(2);
-            }
-        },
-        // Phones draw at the game's own resolution unless told otherwise (`DIVAX_SCALE`).
-        None if low_end || cfg!(target_os = "android") => (1, false),
-        // Xbox One targets crisp 1080p (2× Vita = 1920×1088) at 60 FPS.
-        None if cfg!(target_vendor = "uwp") => (divax_xbone::TARGET_SCALE, false),
-        None => (
-            saved.effective_scale(&display),
-            saved.graphics.resolution == ResolutionMode::Auto,
-        ),
-    };
+    let ((scale, auto_scale), (target_width, target_height)) =
+        if let Some((rw, rh)) = options.resolution {
+            let s = resolution::scale_for_resolution(rw, rh);
+            ((s, false), (rw, rh))
+        } else {
+            let pair = match scale_arg.as_deref() {
+                Some("auto") => (resolution::auto_scale(&display, max_scale), true),
+                Some(s) => match s.parse::<u32>() {
+                    Ok(n) => (n.clamp(resolution::MIN_SCALE, resolution::MAX_SCALE), false),
+                    Err(_) => {
+                        eprintln!("invalid --scale value: {s}");
+                        return ExitCode::from(2);
+                    }
+                },
+                // Phones draw at the game's own resolution unless told otherwise (`DIVAX_SCALE`).
+                None if cfg!(target_os = "android") => (1, false),
+                // Xbox One targets crisp 1080p (2× Vita = 1920×1088) at 60 FPS.
+                None if cfg!(target_vendor = "uwp") => (divax_xbone::TARGET_SCALE, false),
+                None => (
+                    saved.effective_scale(&display),
+                    saved.graphics.resolution == ResolutionMode::Auto,
+                ),
+            };
+            let dims = if !pair.1
+                && saved.graphics.target_width > 0
+                && saved.graphics.target_height > 0
+            {
+                (saved.graphics.target_width, saved.graphics.target_height)
+            } else {
+                (0, 0)
+            };
+            (pair, dims)
+        };
     let vsync = options
         .vsync
         .or_else(|| {
@@ -2011,8 +2035,9 @@ fn run_guest(args: &[String]) -> ExitCode {
                 scale,
                 auto_scale,
                 max_scale,
+                target_width,
+                target_height,
                 vsync,
-                low_end,
                 gamepad_layout,
                 deadzone: saved.input.deadzone,
                 fullscreen: options.fullscreen || saved.graphics.fullscreen,

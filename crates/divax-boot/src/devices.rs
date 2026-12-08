@@ -466,11 +466,26 @@ pub fn note_presented(media_seconds: f64) {
     DISPLAY_PERIOD.store(period, Ordering::Relaxed);
 }
 
+/// Recent measured frame render/GPU duration (ns) for just-in-time vblank pacing.
+static RENDER_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Record measured frame render/GPU duration (ns) for just-in-time vblank pacing.
+pub fn note_render_time(ns: u64) {
+    let clamped = ns.clamp(100_000, 33_333_333);
+    let prev = RENDER_NS.load(Ordering::Relaxed);
+    let next = if prev == 0 {
+        clamped
+    } else if clamped >= prev {
+        prev + (clamped - prev) / 4
+    } else {
+        prev - (prev - clamped) / 8
+    };
+    RENDER_NS.store(next, Ordering::Relaxed);
+}
+
 /// With VSync on and the display's clock known: the period of one wait (half a frame at `fps`)
 /// in whole display refreshes, and a point on the grid of frame starts (just after a vertical
-/// blank). `None` when the
-/// display's rate is no whole multiple of the frame rate (within 1.5 %), or not known yet, or
-/// stale (no frame shown for a quarter second).
+/// blank, or shifted just-in-time when render time is known).
 fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     if !VSYNC.load(Ordering::Relaxed) || fps == 0 {
         return None;
@@ -488,9 +503,21 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     if locked.abs_diff(frame) * 1000 > frame * 15 {
         return None;
     }
-    // Frames start just after a vertical blank: the whole refresh to get ready for the next.
-    const AFTER_VBLANK: u64 = 500_000;
-    Some((locked / 2, vblank + AFTER_VBLANK))
+    let jit = std::env::var_os("DIVAX_JIT_PACING").is_none_or(|v| v != "0");
+    let render_ns = if jit {
+        RENDER_NS.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let after_vblank = if render_ns > 0 {
+        let need = (render_ns + 2_500_000).min(locked.saturating_sub(500_000));
+        locked
+            .saturating_sub(need)
+            .clamp(500_000, (locked * 3 / 4).max(500_000))
+    } else {
+        500_000
+    };
+    Some((locked / 2, vblank + after_vblank))
 }
 
 /// The first point of the grid `anchor + k * period` at or after `t`.
@@ -521,11 +548,21 @@ fn frame_thread_priority() {
     crate::platform::frame_thread_priority();
 }
 
+/// Boost the calling thread's scheduling priority and tighten OS timer slack.
+pub fn boost_realtime_thread() {
+    frame_thread_priority();
+}
+
+/// Sleep `wait` using the OS high-resolution / real-time sleep primitive.
+pub fn sleep_precise(wait: Duration) {
+    crate::platform::sleep_precise(wait);
+}
+
 /// Sleep from `now` to `target` (ns since boot) on time. The wait runs under the real-time
 /// (time-constraint) policy, whose wakeups the kernel does not defer, and the thread goes back to
-/// the standard policy for the frame's work; the last 0.2 ms are spun.
+/// the standard policy for the frame's work; the last 0.3 ms are spun.
 fn sleep_until(now: u64, target: u64) {
-    const SPIN: u64 = 200_000;
+    const SPIN: u64 = 300_000;
     if target > now + SPIN {
         crate::platform::sleep_precise(Duration::from_nanos(target - now - SPIN));
     }
@@ -953,6 +990,7 @@ mod press_tests {
     #[test]
     fn display_lock_needs_vsync_and_a_fitting_rate() {
         let now = boot_time().elapsed().as_nanos() as u64 + 1_000_000;
+        RENDER_NS.store(0, Ordering::Relaxed);
         DISPLAY_VBLANK.store(now - 1_000_000, Ordering::Relaxed);
         DISPLAY_PERIOD.store(16_683_333, Ordering::Relaxed); // 59.94 Hz
         set_vsync(false);
@@ -962,6 +1000,15 @@ mod press_tests {
         let (period, anchor) = display_lock(now, 60).expect("locked");
         assert_eq!(period, 16_683_333 / 2);
         assert_eq!(anchor, now - 1_000_000 + 500_000);
+        // Fast frame (~3 ms) shifts JIT anchor closer to next vblank while respecting [0.5 ms, 75%].
+        note_render_time(3_000_000);
+        let (_, jit_anchor) = display_lock(now, 60).expect("jit locked");
+        let offset = jit_anchor - (now - 1_000_000);
+        assert!(
+            (500_000..=16_683_333 * 3 / 4).contains(&offset) && offset > 500_000,
+            "unexpected jit offset: {offset}"
+        );
+        RENDER_NS.store(0, Ordering::Relaxed);
         // 120 fps on a 60 Hz display cannot follow it.
         assert_eq!(display_lock(now, 120), None);
         // 60 fps on 120 Hz: two refreshes a frame.
