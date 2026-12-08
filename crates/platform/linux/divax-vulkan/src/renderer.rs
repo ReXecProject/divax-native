@@ -1219,6 +1219,11 @@ pub struct Renderer {
     /// Texel for texel: surface copies drawn as a triangle (see `blit`).
     nearest: vk::Sampler,
     blits: HashMap<vk::Format, vk::Pipeline>,
+    /// NV12/I420 to RGBA8 on the GPU: descriptor layout, pipeline layout, and pipelines by
+    /// destination format and colour conversion.
+    conv_set_layout: vk::DescriptorSetLayout,
+    conv_layout: vk::PipelineLayout,
+    convs: HashMap<(vk::Format, u8), vk::Pipeline>,
     programs: HashMap<u64, Result<Arc<Parsed>, String>>,
     vertex: HashMap<VertexKey, Result<Rc<Compiled>, String>>,
     fragment: HashMap<(u64, u32), Result<Rc<Compiled>, String>>,
@@ -1640,7 +1645,15 @@ impl Renderer {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         // SAFETY: plain object creation.
-        let (set_layout, layout, show_set_layout, show_layout, show_sampler) = unsafe {
+        let (
+            set_layout,
+            layout,
+            show_set_layout,
+            show_layout,
+            conv_set_layout,
+            conv_layout,
+            show_sampler,
+        ) = unsafe {
             let set_layout = cx
                 .device
                 .create_descriptor_set_layout(
@@ -1689,7 +1702,62 @@ impl Renderer {
                     None,
                 )
                 .map_err(vkerr("sampler"))?;
-            (set_layout, layout, show_set_layout, show_layout, (show_sampler, nearest))
+            let conv_bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(4)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(5)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            ];
+            let conv_set_layout = cx
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&conv_bindings),
+                    None,
+                )
+                .map_err(vkerr("descriptor layout"))?;
+            let sets = [conv_set_layout];
+            let conv_layout = cx
+                .device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&sets),
+                    None,
+                )
+                .map_err(vkerr("pipeline layout"))?;
+            (
+                set_layout,
+                layout,
+                show_set_layout,
+                show_layout,
+                conv_set_layout,
+                conv_layout,
+                (show_sampler, nearest),
+            )
         };
         let (show_sampler, nearest) = show_sampler;
         let mut arenas = Vec::new();
@@ -1703,6 +1771,9 @@ impl Renderer {
         };
         Ok(Self {
             cx,
+            conv_set_layout,
+            conv_layout,
+            convs: HashMap::default(),
             shader_cache: None,
             cache_dir: None,
             pipeline_cache: vk::PipelineCache::null(),
@@ -2079,26 +2150,22 @@ impl Renderer {
             1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
             _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         };
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter)
+            .min_filter(filter)
+            .mipmap_mode(if key.3 {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
+            .address_mode_u(wrap(key.1))
+            .address_mode_v(wrap(key.2))
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            // An image's view holds the levels it has: one for most.
+            .max_lod(if mipmaps() { vk::LOD_CLAMP_NONE } else { 0.0 });
         // SAFETY: plain object creation.
-        let s = unsafe {
-            self.cx.device.create_sampler(
-                &vk::SamplerCreateInfo::default()
-                    .mag_filter(filter)
-                    .min_filter(filter)
-                    .mipmap_mode(if key.3 {
-                        vk::SamplerMipmapMode::LINEAR
-                    } else {
-                        vk::SamplerMipmapMode::NEAREST
-                    })
-                    .address_mode_u(wrap(key.1))
-                    .address_mode_v(wrap(key.2))
-                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                    // An image's view holds the levels it has: one for most.
-                    .max_lod(if mipmaps() { vk::LOD_CLAMP_NONE } else { 0.0 }),
-                None,
-            )
-        }
-        .map_err(vkerr("sampler"))?;
+        let s = unsafe { self.cx.device.create_sampler(&info, None) }
+            .map_err(vkerr("sampler"))?;
         self.samplers.insert(key, s);
         Ok(s)
     }
@@ -2151,6 +2218,18 @@ impl Renderer {
             None
         };
         count_texture(base, hw_bc.is_some(), size);
+        // Photo and video textures (NV12/I420) sample as RGB on the GPU through a YCbCr
+        // conversion: no CPU pass over every frame, and 1.5 bytes a texel uploaded rather
+        // than 4.
+        if !cube
+            && (base == texture::YUV420P2 || base == texture::YUV420P3)
+            && t.width.is_multiple_of(2)
+            && t.height.is_multiple_of(2)
+            && self.cx.dynamic
+            && !(mipmaps() && t.mip_count > 1)
+        {
+            return self.upload_yuv(t, &bytes, (hash, *t), now, size);
+        }
         let decode = |t: &Texture, bytes: &[u8]| -> Result<(vk::Format, Vec<u8>), String> {
             Ok(if let Some(fmt) = hw_bc {
                 (fmt, texture::unswizzle_bc(t, bytes).map_err(|e| e.to_string())?)
@@ -2269,7 +2348,301 @@ impl Renderer {
         use_layout(cx, commands, &made, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         self.arena().pass_done(cx, timed);
         let tex_bytes = raw.len() + lower.iter().map(|l| l.1.len()).sum::<usize>();
-        self.texture_bytes += tex_bytes;
+        self.cache_texture((hash, *t), made.clone(), now, tex_bytes);
+        Ok(made)
+    }
+
+    /// Convert an NV12 (`YUV420P2`) or I420 (`YUV420P3`) texture to RGBA8 on the GPU: the
+    /// planes go up untouched and one full-screen pass does the colour conversion, so a video
+    /// frame never takes a CPU pass over its pixels.
+    fn upload_yuv(
+        &mut self,
+        t: &Texture,
+        bytes: &[u8],
+        key: (u64, Texture),
+        now: u64,
+        size: u32,
+    ) -> Result<Tex, String> {
+        let cx = self.cx;
+        let base = t.format >> 24;
+        let two = base == texture::YUV420P2;
+        let (w, h) = (t.width, t.height);
+        let h_aligned = h.next_multiple_of(2);
+        let stride = if t.stride != 0 {
+            t.stride
+        } else {
+            w.next_multiple_of(8)
+        } as usize;
+        let luma_len = stride * h_aligned as usize;
+        let chroma_len = (stride / 2) * (h_aligned / 2) as usize;
+        let total = if two {
+            luma_len + chroma_len
+        } else {
+            luma_len + 2 * chroma_len
+        };
+        if bytes.len() < total {
+            return Err("YUV texture data truncated".into());
+        }
+        let (cw, ch) = (w / 2, h_aligned / 2);
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let luma = self.image(vk::Format::R8_UNORM, w, h_aligned, usage, false)?;
+        let first = self.image(
+            if two {
+                vk::Format::R8G8_UNORM
+            } else {
+                vk::Format::R8_UNORM
+            },
+            cw,
+            ch,
+            usage,
+            false,
+        )?;
+        let second = if two {
+            None
+        } else {
+            Some(self.image(vk::Format::R8_UNORM, cw, ch, usage, false)?)
+        };
+        static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if SAID.set(()).is_ok() {
+            eprintln!(
+                "[vulkan] YUV texture converted on the GPU ({} {}x{}): no CPU conversion",
+                if two { "NV12" } else { "I420" },
+                w,
+                h
+            );
+        }
+        let (staging, at) = self.arena().alloc(cx, &bytes[..total])?;
+        let commands = self.commands();
+        barrier(cx, commands);
+        let region = |offset: usize, texels: u32, width: u32, height: u32| vk::BufferImageCopy {
+            buffer_offset: (at + offset) as u64,
+            buffer_row_length: texels,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        let copy = |image: &Tex, region: vk::BufferImageCopy| {
+            let layout = use_layout(cx, self.commands(), image, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            // SAFETY: the staging range holds this plane; the image is in `layout`.
+            unsafe {
+                cx.device.cmd_copy_buffer_to_image(
+                    self.commands(),
+                    staging.buffer,
+                    image.image,
+                    layout,
+                    std::slice::from_ref(&region),
+                );
+            }
+        };
+        copy(&luma, region(0, stride as u32, w, h_aligned));
+        if two {
+            copy(&first, region(luma_len, (stride / 2) as u32, cw, ch));
+        } else {
+            copy(&first, region(luma_len, (stride / 2) as u32, cw, ch));
+            if let Some(second) = &second {
+                copy(
+                    second,
+                    region(luma_len + chroma_len, (stride / 2) as u32, cw, ch),
+                );
+            }
+        }
+        let out = self.image(
+            vk::Format::R8G8B8A8_UNORM,
+            w,
+            h,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            false,
+        )?;
+        let three = second.is_some();
+        let model = u8::from((t.format >> 13) & 1 != 0);
+        let variant = model + if three { 2 } else { 0 };
+        let timed = self.arena().time_pass(cx, w, h, UPLOAD_PASS);
+        let commands = self.commands();
+        barrier(cx, commands);
+        let y_l = use_layout(cx, commands, &luma, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let u_l = use_layout(cx, commands, &first, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let v_img = second.as_ref().unwrap_or(&first);
+        let v_l = use_layout(cx, commands, v_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let out_l = use_layout(cx, commands, &out, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let (conv_set_layout, conv_layout, sampler) =
+            (self.conv_set_layout, self.conv_layout, self.show_sampler);
+        let set = self.arena().set(cx, conv_set_layout)?;
+        let image_info = |view, layout| {
+            [vk::DescriptorImageInfo {
+                sampler: vk::Sampler::null(),
+                image_view: view,
+                image_layout: layout,
+            }]
+        };
+        let sampler_info = [vk::DescriptorImageInfo {
+            sampler,
+            image_view: vk::ImageView::null(),
+            image_layout: vk::ImageLayout::UNDEFINED,
+        }];
+        let infos = [
+            (0u32, image_info(luma.view, y_l)),
+            (1, sampler_info),
+            (2, image_info(first.view, u_l)),
+            (3, sampler_info),
+            (4, image_info(v_img.view, v_l)),
+            (5, sampler_info),
+        ];
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
+            .iter()
+            .map(|(binding, info)| {
+                let ty = if *binding % 2 == 0 {
+                    vk::DescriptorType::SAMPLED_IMAGE
+                } else {
+                    vk::DescriptorType::SAMPLER
+                };
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(*binding)
+                    .descriptor_type(ty)
+                    .image_info(info)
+            })
+            .collect();
+        // SAFETY: a set of this frame's pool, not yet used by any command.
+        unsafe { cx.device.update_descriptor_sets(&writes, &[]) };
+        let pipeline = self.conv_pipeline(out.format, variant)?;
+        let color = [vk::RenderingAttachmentInfo::default()
+            .image_view(out.view)
+            .image_layout(out_l)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: w,
+                height: h,
+            },
+        };
+        // SAFETY: a command buffer being recorded; every image and the set are held by the arena.
+        unsafe {
+            if cx.dynamic {
+                cx.device.cmd_begin_rendering(
+                    commands,
+                    &vk::RenderingInfo::default()
+                        .render_area(area)
+                        .layer_count(1)
+                        .color_attachments(&color),
+                );
+            } else {
+                let pass = self.render_pass((
+                    out.format,
+                    out_l,
+                    vk::AttachmentLoadOp::DONT_CARE,
+                    None,
+                ))?;
+                let framebuffer = self.framebuffer(pass, &[out.view], vk::Extent2D {
+                    width: out.width,
+                    height: out.height,
+                })?;
+                cx.device.cmd_begin_render_pass(
+                    commands,
+                    &vk::RenderPassBeginInfo::default()
+                        .render_pass(pass)
+                        .framebuffer(framebuffer)
+                        .render_area(area),
+                    vk::SubpassContents::INLINE,
+                );
+            }
+            cx.device.cmd_set_viewport(
+                commands,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f32,
+                    height: h as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            cx.device.cmd_bind_pipeline(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline,
+            );
+            cx.device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                conv_layout,
+                0,
+                &[set],
+                &[],
+            );
+            cx.device.cmd_draw(commands, 3, 1, 0, 0);
+            if cx.dynamic {
+                cx.device.cmd_end_rendering(commands);
+            } else {
+                cx.device.cmd_end_render_pass(commands);
+            }
+        }
+        use_layout(cx, commands, &out, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.arena().pass_done(cx, timed);
+        self.cache_texture(key, out.clone(), now, size as usize);
+        Ok(out)
+    }
+
+    /// The NV12/I420 to RGBA8 pipeline for `format` and `variant` (`0`/`1`: two-plane, BT.601/
+    /// BT.709; `2`/`3`: three-plane).
+    fn conv_pipeline(&mut self, format: vk::Format, variant: u8) -> Result<vk::Pipeline, String> {
+        let key = (format, variant);
+        if let Some(p) = self.convs.get(&key) {
+            return Ok(*p);
+        }
+        let device = &self.cx.device;
+        let vertex = shader::module(
+            device,
+            &shader::spirv(wgsl::YUV, "vshow", naga::ShaderStage::Vertex)?,
+        )?;
+        let entry = match variant {
+            0 => c"fyuv601",
+            1 => c"fyuv709",
+            2 => c"fyuv601_3p",
+            _ => c"fyuv709_3p",
+        };
+        let fragment = shader::module(
+            device,
+            &shader::spirv(wgsl::YUV, entry.to_str().unwrap_or("fyuv601"), naga::ShaderStage::Fragment)?,
+        )?;
+        let p = self.build(
+            (vertex, c"vshow"),
+            (fragment, entry),
+            format,
+            false,
+            None,
+            self.conv_layout,
+            Some(Fixed {
+                cull: vk::CullModeFlags::NONE.as_raw(),
+                depth: None,
+            }),
+        );
+        // SAFETY: the pipeline keeps what it needs of the modules.
+        unsafe {
+            device.destroy_shader_module(vertex, None);
+            device.destroy_shader_module(fragment, None);
+        }
+        let p = p?;
+        self.convs.insert(key, p);
+        Ok(p)
+    }
+
+    /// Record a texture in the cache, dropping the least recently used ones when it grows too
+    /// large.
+    fn cache_texture(&mut self, key: (u64, Texture), tex: Tex, now: u64, bytes: usize) {
+        self.texture_bytes += bytes;
         if self.texture_bytes > self.max_texture_bytes || self.textures.len() >= CACHED_TEXTURES {
             let mut order: Vec<((u64, Texture), u64, usize)> = self
                 .textures
@@ -2288,8 +2661,7 @@ impl Renderer {
                 }
             }
         }
-        self.textures.insert((hash, *t), (made.clone(), now, tex_bytes));
-        Ok(made)
+        self.textures.insert(key, (tex, now, bytes));
     }
 
     /// What a texture binding samples: a surface drawn earlier when there is one at its address
@@ -5094,6 +5466,11 @@ impl Drop for Renderer {
             for p in self.show.values().chain(self.over.values()).chain(self.blits.values()) {
                 cx.device.destroy_pipeline(*p, None);
             }
+            for p in self.convs.values() {
+                cx.device.destroy_pipeline(*p, None);
+            }
+            cx.device.destroy_pipeline_layout(self.conv_layout, None);
+            cx.device.destroy_descriptor_set_layout(self.conv_set_layout, None);
             for c in self.vertex.values().chain(self.fragment.values()).flatten() {
                 cx.device.destroy_shader_module(c.module, None);
             }

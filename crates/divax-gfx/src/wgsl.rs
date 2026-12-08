@@ -1379,6 +1379,58 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
 }
 ";
 
+/// NV12/I420 planes to RGBA8 on the GPU (`fyuv601`/`fyuv709`: two-plane NV12; the `_3p`
+/// entries: three-plane I420), so a video frame is never converted on the CPU.
+pub const YUV: &str = "
+@group(0) @binding(0) var ytex: texture_2d<f32>;
+@group(0) @binding(1) var ysamp: sampler;
+@group(0) @binding(2) var utex: texture_2d<f32>;
+@group(0) @binding(3) var usamp: sampler;
+@group(0) @binding(4) var vtex: texture_2d<f32>;
+@group(0) @binding(5) var vsamp: sampler;
+struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
+@vertex fn vshow(@builtin(vertex_index) i: u32) -> O {
+  let t = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: O;
+  o.p = vec4<f32>(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);
+  o.t = t;
+  return o;
+}
+fn luma(y: f32) -> f32 {
+  // Studio swing (16..235): the console's video.
+  return max(y - 16.0 / 255.0, 0.0) * (255.0 / 219.0);
+}
+fn rgb601(c: f32, u: f32, v: f32) -> vec4<f32> {
+  return vec4<f32>(clamp(c + 1.596027 * v, 0.0, 1.0),
+                   clamp(c - 0.391762 * u - 0.812968 * v, 0.0, 1.0),
+                   clamp(c + 2.017232 * u, 0.0, 1.0), 1.0);
+}
+fn rgb709(c: f32, u: f32, v: f32) -> vec4<f32> {
+  return vec4<f32>(clamp(c + 1.792741 * v, 0.0, 1.0),
+                   clamp(c - 0.213249 * u - 0.532909 * v, 0.0, 1.0),
+                   clamp(c + 2.112402 * u, 0.0, 1.0), 1.0);
+}
+fn c01(x: f32) -> f32 { return x - 128.0 / 255.0; }
+@fragment fn fyuv601(i: O) -> @location(0) vec4<f32> {
+  let uv = textureSampleLevel(utex, usamp, i.t, 0.0).rg;
+  return rgb601(luma(textureSampleLevel(ytex, ysamp, i.t, 0.0).r), c01(uv.r), c01(uv.g));
+}
+@fragment fn fyuv709(i: O) -> @location(0) vec4<f32> {
+  let uv = textureSampleLevel(utex, usamp, i.t, 0.0).rg;
+  return rgb709(luma(textureSampleLevel(ytex, ysamp, i.t, 0.0).r), c01(uv.r), c01(uv.g));
+}
+@fragment fn fyuv601_3p(i: O) -> @location(0) vec4<f32> {
+  let u = textureSampleLevel(utex, usamp, i.t, 0.0).r;
+  let v = textureSampleLevel(vtex, vsamp, i.t, 0.0).r;
+  return rgb601(luma(textureSampleLevel(ytex, ysamp, i.t, 0.0).r), c01(u), c01(v));
+}
+@fragment fn fyuv709_3p(i: O) -> @location(0) vec4<f32> {
+  let u = textureSampleLevel(utex, usamp, i.t, 0.0).r;
+  let v = textureSampleLevel(vtex, vsamp, i.t, 0.0).r;
+  return rgb709(luma(textureSampleLevel(ytex, ysamp, i.t, 0.0).r), c01(u), c01(v));
+}
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
