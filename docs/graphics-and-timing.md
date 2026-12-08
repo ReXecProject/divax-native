@@ -15,6 +15,8 @@ aspect fitter, and `divax_gpu` frontend trait:
 
 - **Direct guest memory access:** On Metal, Vulkan (`DIVAX_ZERO_COPY=1`), and desktop Direct3D 12 where supported, the GPU reads vertex, index, and uniform data straight from guest memory; upload arenas handle hardware/targets where coherent host-import isn't available (including UWP D3D12).
 - **Partial surface updates:** Self-referencing render targets track dirty scissor rectangles so only modified regions copy per draw.
+- **Compressed textures:** BC1–3 textures stay compressed on every GPU that can sample them, swizzled ones included (only block order is rewritten at upload), so memory and texture bandwidth stay at the console's quarter/half of an RGBA8 expansion.
+- **Feedback loops (opt-in):** `DIVAX_FEEDBACK_LOOP=1` uses `VK_EXT_attachment_feedback_loop_layout` to sample the surface a pass draws to inside that pass, merging the split passes and the per-scene surface copies. Off by default: the copy semantics ("the surface as the scene began") are what console engines expect, and the feedback layout costs Intel the lossless colour compression.
 - **Wide screens:** 16:9 game output renders at its exact aspect ratio with **Ambient** (blurred side fill), **Original** (letterbox/pillarbox), **Zoom**, or **Stretch** configured under **Graphics → Wide screens** (`DIVAX_SCREEN`).
 
 ## Resolution & scaling

@@ -513,6 +513,50 @@ fn depth_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("DIVAX_SKIP_DEPTH").is_none_or(|v| v != "0"))
 }
 
+/// `VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` (ash 0.38 does not name it).
+const FEEDBACK_LAYOUT: vk::ImageLayout = vk::ImageLayout::from_raw(1_000_339_000);
+
+/// Sample the surface a pass draws to in the pass itself, instead of ending the pass and
+/// copying the surface between draws. Opt-in (`DIVAX_FEEDBACK_LOOP=1`): the copy semantics
+/// ("the surface as the scene began") are what the console's engines expect, and the feedback
+/// layout makes Intel give up the lossless colour compression the layouts win back.
+fn feedback_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_FEEDBACK_LOOP").is_some_and(|v| v != "0"))
+}
+
+/// Keep swizzled block-compressed textures compressed (`DIVAX_BC_SWIZZLED=0` expands them to
+/// RGBA8, as before).
+fn bc_swizzled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_BC_SWIZZLED").is_none_or(|v| v != "0"))
+}
+
+/// With `DIVAX_TEXTURE_STATS=1`: uploads by format and whether they stayed compressed, printed
+/// every sixty-four uploads.
+fn count_texture(base: u32, compressed: bool, bytes: u32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TEXTURE_STATS").is_some_and(|v| v != "0")) {
+        return;
+    }
+    static STATS: std::sync::Mutex<std::collections::BTreeMap<(u32, bool), (u64, u64)>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = stats.entry((base, compressed)).or_default();
+    entry.0 += 1;
+    entry.1 += u64::from(bytes);
+    let total: u64 = stats.values().map(|e| e.0).sum();
+    if total.is_multiple_of(64) {
+        let list: Vec<String> = stats
+            .iter()
+            .map(|(&(b, c), &(n, at))| {
+                format!("0x{b:02x}{}: {n} × {:.1} MB", if c { " bc" } else { "" }, at as f64 / 1e6)
+            })
+            .collect();
+        eprintln!("[texture] {} uploads: {}", total, list.join(", "));
+    }
+}
+
 fn log_passes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DIVAX_LOG_PASSES").is_some_and(|v| v != "0"))
@@ -1111,6 +1155,8 @@ pub struct Renderer {
     done: Option<Done>,
     /// Viewport and depth dynamic state are set per draw; the last bound pipeline is skipped.
     bound: vk::Pipeline,
+    /// The surface this scene's single pass draws to and samples at once (feedback loop).
+    feedback_target: Option<u32>,
     /// Render passes by shape, without dynamic rendering.
     passes: std::cell::RefCell<HashMap<PassKey, vk::RenderPass>>,
     /// Drawn over the game in the window (the on-screen controls), and its texture once made.
@@ -1351,6 +1397,15 @@ fn layout_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFl
             vk::PipelineStageFlags::TRANSFER,
             vk::AccessFlags::TRANSFER_READ,
         ),
+        FEEDBACK_LAYOUT => (
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::SHADER_READ,
+        ),
         _ => (
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
@@ -1382,6 +1437,11 @@ fn use_layout(
         src_access = vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
     }
     let (dst_stage, dst_access) = layout_sync(target);
+    let dependency = if old == FEEDBACK_LAYOUT || target == FEEDBACK_LAYOUT {
+        vk::DependencyFlags::FEEDBACK_LOOP_EXT
+    } else {
+        vk::DependencyFlags::empty()
+    };
     let b = vk::ImageMemoryBarrier::default()
         .src_access_mask(src_access)
         .dst_access_mask(dst_access)
@@ -1403,7 +1463,7 @@ fn use_layout(
             commands,
             src_stage,
             dst_stage,
-            vk::DependencyFlags::empty(),
+            dependency,
             &[],
             &[],
             &[b],
@@ -1580,6 +1640,7 @@ impl Renderer {
             guest: None,
             done: None,
             bound: vk::Pipeline::null(),
+            feedback_target: None,
             passes: Default::default(),
             overlay: None,
             overlay_tex: None,
@@ -1967,8 +2028,15 @@ impl Renderer {
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
         let faces = if cube { 6 } else { 1 };
+        // Swizzled block-compressed textures stay compressed too: the blocks keep their 4×4
+        // layout, only their order changes (`unswizzle_bc`), so 8×8 and up take a quarter (BC1)
+        // or half (BC2/3) of what an RGBA8 expansion costs in memory and texture bandwidth.
+        // Only power-of-two block grids can be kept: a smaller level's swizzle indexes past the
+        // tightly sized top level otherwise.
+        let pow2_blocks = |n: u32| n.div_ceil(4).is_power_of_two();
+        let keep_blocks = swiz == 0 || (bc_swizzled() && pow2_blocks(t.width) && pow2_blocks(t.height));
         let hw_bc = if self.cx.bc
-            && swiz == 0
+            && keep_blocks
             && t.width >= 4
             && t.height >= 4
             && t.width.is_multiple_of(4)
@@ -1983,6 +2051,7 @@ impl Renderer {
         } else {
             None
         };
+        count_texture(base, hw_bc.is_some(), size);
         let decode = |t: &Texture, bytes: &[u8]| -> Result<(vk::Format, Vec<u8>), String> {
             Ok(if let Some(fmt) = hw_bc {
                 (fmt, texture::unswizzle_bc(t, bytes).map_err(|e| e.to_string())?)
@@ -2137,6 +2206,14 @@ impl Renderer {
             return self.uploaded(t, data);
         };
         if t.data != target && (t.width, t.height) == (s.desc.width, s.desc.height) {
+            let tex = s.texture.clone();
+            self.hold(tex.clone());
+            return Ok(tex);
+        }
+        // A feedback-loop pass samples the surface it draws to as it is now: no copy, and no
+        // pass split.
+        if Some(t.data) == self.feedback_target && (t.width, t.height) == (s.desc.width, s.desc.height)
+        {
             let tex = s.texture.clone();
             self.hold(tex.clone());
             return Ok(tex);
@@ -2962,6 +3039,12 @@ fn build_pipeline(
             .depth_stencil_state(&depth_state)
             .color_blend_state(&color_blend)
             .dynamic_state(&dynamic_state)
+            // A draw may sample the surface it draws to (feedback loop layout).
+            .flags(if cx.feedback_loop {
+                vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT
+            } else {
+                vk::PipelineCreateFlags::empty()
+            })
             .layout(layout);
         if dynamic {
             info = info.push_next(&mut rendering);
@@ -3263,7 +3346,13 @@ impl Renderer {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
+                | vk::ImageUsageFlags::TRANSFER_DST
+                // A pass may sample the surface it draws to (feedback loop layout).
+                | if self.cx.feedback_loop {
+                    vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
             false,
         )?;
         // Now, not at its first draw: the scene may sample it before.
@@ -3535,6 +3624,7 @@ impl Renderer {
         depth: Option<&Image>,
         first: bool,
         last: bool,
+        feedback: bool,
         batch: &[Ready],
     ) -> Result<(), String> {
         let cx = self.cx;
@@ -3551,10 +3641,22 @@ impl Renderer {
         };
         for r in batch {
             for (_, t, _) in &r.textures {
-                use_layout(cx, commands, t, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                // The target is the pass's attachment: it stays in the pass's layout.
+                if t.image != target.image {
+                    use_layout(cx, commands, t, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                }
             }
         }
-        let target_l = use_layout(cx, commands, target, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let target_l = use_layout(
+            cx,
+            commands,
+            target,
+            if feedback {
+                FEEDBACK_LAYOUT
+            } else {
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            },
+        );
         let depth_l = depth.map(|d| {
             use_layout(
                 cx,
@@ -3929,16 +4031,24 @@ impl Renderer {
         let mut copied = HashMap::default();
         let mut batch = Vec::new();
         let mut first = true;
+        // A pass may sample the surface it draws to (`VK_EXT_attachment_feedback_loop_layout`),
+        // which GXM effects do: the pass then keeps going instead of ending and copying the
+        // surface. `DIVAX_FEEDBACK_LOOP=0` keeps the copies, and so the "as the scene began"
+        // picture those effects may rely on.
+        let feedback = self.cx.feedback_loop
+            && feedback_loops()
+            && scene.draws.iter().any(|d| self.samples_surface(d, desc.data, store));
+        self.feedback_target = feedback.then_some(desc.data);
         // Held apart from `self`, which the draws below change.
         let guest = self.guest.clone();
         for draw in &scene.draws {
             // A draw that samples the surface being drawn to, after earlier draws wrote to it:
             // the pass so far goes first, so the copy in `bound` has those writes.
-            if !batch.is_empty() && self.samples_surface(draw, desc.data, store) {
+            if !feedback && !batch.is_empty() && self.samples_surface(draw, desc.data, store) {
                 if let Some(rect) = Self::reach(&batch) {
                     self.touched(desc.data, rect);
                 }
-                self.encode_pass(&target, depth.as_deref(), first, false, &batch)?;
+                self.encode_pass(&target, depth.as_deref(), first, false, feedback, &batch)?;
                 first = false;
                 batch.clear();
                 copied.clear();
@@ -3968,8 +4078,9 @@ impl Renderer {
             self.touched(desc.data, rect);
         }
         if first || !batch.is_empty() {
-            self.encode_pass(&target, depth.as_deref(), first, true, &batch)?;
+            self.encode_pass(&target, depth.as_deref(), first, true, feedback, &batch)?;
         }
+        self.feedback_target = None;
         Ok(())
     }
 

@@ -57,6 +57,8 @@ pub struct Context {
     pub float16: bool,
     /// BC1–3 textures can be sampled as they are.
     pub bc: bool,
+    /// `VK_EXT_attachment_feedback_loop_layout`: a pass may sample the surface it draws to.
+    pub feedback_loop: bool,
     pub name: String,
     /// `VK_KHR_present_wait` (with `present_id`): when a presented frame really reached the
     /// screen, for the frame pacer.
@@ -209,6 +211,8 @@ impl Context {
         let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
         let mut f_f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut f_16bit = vk::PhysicalDevice16BitStorageFeatures::default();
+        let mut f_feedback = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default();
+        let feedback_ext = has_extension(vk::EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_NAME);
         // Only structures the device knows go in the chain.
         let mut features = vk::PhysicalDeviceFeatures2::default();
         if v13 {
@@ -228,6 +232,9 @@ impl Context {
         }
         if version >= vk::API_VERSION_1_1 {
             features = features.push_next(&mut f_16bit);
+        }
+        if feedback_ext {
+            features = features.push_next(&mut f_feedback);
         }
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
         let base = features.features;
@@ -264,6 +271,8 @@ impl Context {
             && f13.dynamic_rendering != 0
             && std::env::var_os("DIVAX_VULKAN_COMPAT").is_none_or(|v| v == "0");
         let bc = base.texture_compression_bc != 0;
+        // Sampling the surface a pass draws to (GXM effects that read the frame they build).
+        let feedback_loop = feedback_ext && f_feedback.attachment_feedback_loop_layout != 0;
         let enabled = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(bc)
             .robust_buffer_access(base.robust_buffer_access != 0 && robust_access())
@@ -289,9 +298,14 @@ impl Context {
         if timeline_ext {
             device_extensions.push(vk::KHR_TIMELINE_SEMAPHORE_NAME.as_ptr());
         }
+        if feedback_loop {
+            device_extensions.push(vk::EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_NAME.as_ptr());
+        }
         let mut enable_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
         let mut enable_wait =
             vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+        let mut enable_feedback = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default()
+            .attachment_feedback_loop_layout(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&device_extensions)
@@ -306,6 +320,9 @@ impl Context {
         }
         if timing {
             info = info.push_next(&mut enable_id).push_next(&mut enable_wait);
+        }
+        if feedback_loop {
+            info = info.push_next(&mut enable_feedback);
         }
         let device = unsafe { instance.create_device(physical, &info, None) }
         .map_err(|e| format!("cannot open {name} with Vulkan: {e}"))?;
@@ -370,6 +387,7 @@ impl Context {
             rebar_or_uma,
             float16,
             bc,
+            feedback_loop,
             name,
             present_wait,
             host_memory,
