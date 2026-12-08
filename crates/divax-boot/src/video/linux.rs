@@ -22,6 +22,9 @@ const AV_PIX_FMT_NV12: c_int = 23;
 const AV_PIX_FMT_QSV: c_int = 114;
 /// `AV_HWDEVICE_TYPE_QSV`.
 const AV_HWDEVICE_TYPE_QSV: c_int = 5;
+/// `AV_PIX_FMT_VAAPI` and `AV_HWDEVICE_TYPE_VAAPI` (FFmpeg builds that keep the decoder).
+const AV_PIX_FMT_VAAPI: c_int = 44;
+const AV_HWDEVICE_TYPE_VAAPI: c_int = 3;
 /// `AVCodecContext` fields (FFmpeg 7 / libavcodec 61, the only major this table is for).
 const HW_DEVICE_CTX: usize = 560;
 const GET_FORMAT: usize = 192;
@@ -220,6 +223,8 @@ pub(crate) struct HostDecoder {
     sw: *mut c_void,
     /// The hardware decoder produced nothing useful: keep to the CPU one.
     force_software: bool,
+    /// The hardware backend's name, for the log line.
+    backend: &'static str,
     /// A picture came out of the open decoder.
     decoded_any: bool,
     /// Pictures decoded and not handed out yet.
@@ -243,6 +248,7 @@ impl HostDecoder {
             hardware: false,
             sw: std::ptr::null_mut(),
             force_software: false,
+            backend: "CPU",
             decoded_any: false,
             queue: VecDeque::new(),
             logged: false,
@@ -279,28 +285,32 @@ impl HostDecoder {
             let mut device: *mut c_void = std::ptr::null_mut();
             let mut hardware = false;
             if let (false, Some(hw)) = (self.force_software, &av.hw) {
-                for name in [c"h264_qsv", c"h264_vaapi"] {
+                for (name, kind) in [
+                    (c"h264_qsv", AV_HWDEVICE_TYPE_QSV),
+                    (c"h264_vaapi", AV_HWDEVICE_TYPE_VAAPI),
+                ] {
                     let found = (hw.find_by_name)(name.as_ptr());
-                    if !found.is_null() {
-                        codec = found;
-                        break;
+                    if found.is_null() {
+                        continue;
                     }
-                }
-                if !codec.is_null() {
                     let made = (hw.device_create)(
                         &mut device,
-                        AV_HWDEVICE_TYPE_QSV,
+                        kind,
                         std::ptr::null(),
                         std::ptr::null_mut(),
                         0,
                     ) >= 0
                         && !device.is_null();
                     if made {
+                        codec = found;
                         hardware = true;
-                    } else {
-                        // No session from the driver: the CPU decoder, silently as before.
-                        codec = std::ptr::null();
+                        self.backend = if kind == AV_HWDEVICE_TYPE_QSV {
+                            "Intel Quick Sync (GPU)"
+                        } else {
+                            "VA-API (GPU)"
+                        };
                     }
+                    break;
                 }
             }
             if codec.is_null() {
@@ -362,11 +372,7 @@ impl HostDecoder {
             self.hardware = hardware;
             eprintln!(
                 "[video] H.264 decoder: {}",
-                if hardware {
-                    "Intel Quick Sync (GPU)"
-                } else {
-                    "CPU"
-                }
+                if hardware { self.backend } else { "CPU" }
             );
             self.packet = (av.packet_alloc)();
             self.frame = (av.frame_alloc)();
@@ -447,7 +453,9 @@ impl HostDecoder {
                 let mut f = self.frame.cast::<u8>();
                 let mut format = *f.add(FRAME_FORMAT).cast::<c_int>();
                 // A hardware picture: land its pixels in a software (NV12) frame first.
-                if format == AV_PIX_FMT_QSV && let Some(hw) = &av.hw {
+                if (format == AV_PIX_FMT_QSV || format == AV_PIX_FMT_VAAPI)
+                    && let Some(hw) = &av.hw
+                {
                     if self.sw.is_null() {
                         self.sw = (av.frame_alloc)();
                     }
@@ -567,8 +575,8 @@ unsafe extern "C" fn pick_hw_format(_context: *mut c_void, formats: *const c_int
     unsafe {
         let mut at = formats;
         while *at != -1 {
-            if *at == AV_PIX_FMT_QSV {
-                return AV_PIX_FMT_QSV;
+            if *at == AV_PIX_FMT_QSV || *at == AV_PIX_FMT_VAAPI {
+                return *at;
             }
             at = at.add(1);
         }
