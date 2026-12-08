@@ -2374,7 +2374,9 @@ impl Renderer {
             w.next_multiple_of(8)
         } as usize;
         let luma_len = stride * h_aligned as usize;
-        let chroma_len = (stride / 2) * (h_aligned / 2) as usize;
+        // NV12 keeps U and V interleaved: a chroma row is a whole luma row's stride of bytes.
+        // I420's two chroma planes have half of it each.
+        let chroma_len = (if two { stride } else { stride / 2 }) * (h_aligned / 2) as usize;
         let total = if two {
             luma_len + chroma_len
         } else {
@@ -2410,6 +2412,25 @@ impl Renderer {
                 w,
                 h
             );
+        }
+        // With `DIVAX_YUV_DEBUG=1`: what the planes hold, once, to tell a bad frame from a bad copy.
+        if std::env::var_os("DIVAX_YUV_DEBUG").is_some_and(|v| v != "0") {
+            static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if SAID.set(()).is_ok() {
+                let mean = |s: &[u8]| {
+                    s.iter().map(|&b| u32::from(b)).sum::<u32>() as f64 / s.len().max(1) as f64
+                };
+                let uv = &bytes[luma_len..total];
+                let half = uv.len() / 2;
+                eprintln!(
+                    "[yuv] {w}x{h} aligned={h_aligned} stride={stride} guest_stride={} total={total} y_mean={:.1} uv_top_mean={:.1} uv_bottom_mean={:.1} uv_len={}",
+                    t.stride,
+                    mean(&bytes[..luma_len]),
+                    mean(&uv[..half]),
+                    mean(&uv[half..]),
+                    uv.len(),
+                );
+            }
         }
         let (staging, at) = self.arena().alloc(cx, &bytes[..total])?;
         let commands = self.commands();

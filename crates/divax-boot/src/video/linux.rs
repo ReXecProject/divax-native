@@ -63,11 +63,25 @@ struct Av {
 
 /// FFmpeg's hardware-decode entry points.
 struct Hw {
-    find_by_name: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    find_decoder: unsafe extern "C" fn(c_int) -> *const c_void,
+    get_hw_config:
+        unsafe extern "C" fn(*const c_void, c_int) -> *const HwConfig,
     device_create:
         unsafe extern "C" fn(*mut *mut c_void, c_int, *const c_char, *mut c_void, c_int) -> c_int,
     transfer: unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int,
 }
+
+/// `AVCodecHWConfig`: has every field this reads.
+#[repr(C)]
+struct HwConfig {
+    pix_fmt: c_int,
+    methods: c_int,
+    device_type: c_int,
+}
+
+/// The hardware pixel format the open decoder was asked for (`get_format`'s answer).
+static HW_PIX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 
 // SAFETY: function pointers into libraries that stay loaded.
 unsafe impl Send for Av {}
@@ -113,25 +127,34 @@ fn load_pair(folders: &[PathBuf]) -> Option<(*mut c_void, *mut c_void)> {
     Some((util, codec))
 }
 
-/// Whether the system's FFmpeg decodes H.264 on the GPU (Intel Quick Sync / VA-API), without
-/// leaving it loaded: DivaX's bundled libavcodec is H.264-software only, so the system one is
-/// tried first.
-fn vaapi_available() -> bool {
-    let Some((util, codec)) = load_pair(&[]) else {
+/// Whether the FFmpeg in `folder` (the system's when `None`) decodes H.264 on the GPU, without
+/// leaving it loaded: DivaX's bundled libavcodec is software-only, so a hardware build in
+/// `DIVAX_FFMPEG_DIR` (or the program's `lib`) is preferred over it.
+fn has_hw_decoder(folder: Option<&PathBuf>) -> bool {
+    let at = |names: &[&str]| -> Option<*mut c_void> {
+        match folder {
+            Some(dir) => names
+                .iter()
+                .find_map(|n| open_library(&dir.join(n).display().to_string())),
+            None => load(&[], names),
+        }
+    };
+    let (Some(util), Some(codec)) = (at(UTIL_NAMES), at(CODEC_NAMES)) else {
         return false;
     };
     // SAFETY: symbols of the libraries just loaded; both are closed again below.
     let ok = unsafe {
         let version = libc::dlsym(codec, c"avcodec_version".as_ptr());
-        let find = libc::dlsym(codec, c"avcodec_find_decoder_by_name".as_ptr());
-        if version.is_null() || find.is_null() {
+        let find = libc::dlsym(codec, c"avcodec_find_decoder".as_ptr());
+        let configs = libc::dlsym(codec, c"avcodec_get_hw_config".as_ptr());
+        if version.is_null() || find.is_null() || configs.is_null() {
             false
         } else {
             let version: unsafe extern "C" fn() -> c_uint = symbol(version);
-            let find: unsafe extern "C" fn(*const c_char) -> *const c_void = symbol(find);
-            version() >> 16 == HW_MAJOR
-                && (!find(c"h264_qsv".as_ptr()).is_null()
-                    || !find(c"h264_vaapi".as_ptr()).is_null())
+            let find: unsafe extern "C" fn(c_int) -> *const c_void = symbol(find);
+            let configs: unsafe extern "C" fn(*const c_void, c_int) -> *const HwConfig =
+                symbol(configs);
+            version() >> 16 == HW_MAJOR && hw_backend_of(find, configs).is_some()
         }
     };
     // SAFETY: handles from `dlopen`, closed once.
@@ -140,6 +163,41 @@ fn vaapi_available() -> bool {
         libc::dlclose(util);
     }
     ok
+}
+
+/// The H.264 decoder's first hardware backend (VA-API, then Quick Sync): the device type and
+/// the pixel format it produces.
+fn hw_backend_of(
+    find_decoder: unsafe extern "C" fn(c_int) -> *const c_void,
+    get_hw_config: unsafe extern "C" fn(*const c_void, c_int) -> *const HwConfig,
+) -> Option<(c_int, c_int)> {
+    // SAFETY: FFmpeg's decoder and its hardware configurations.
+    unsafe {
+        let codec = find_decoder(AV_CODEC_ID_H264);
+        if codec.is_null() {
+            return None;
+        }
+        let mut vaapi = None;
+        let mut qsv = None;
+        let mut at = 0;
+        while let Some(config) = get_hw_config(codec, at).as_ref() {
+            match config.device_type {
+                AV_HWDEVICE_TYPE_VAAPI => vaapi = Some((config.device_type, config.pix_fmt)),
+                AV_HWDEVICE_TYPE_QSV => qsv = Some((config.device_type, config.pix_fmt)),
+                _ => {}
+            }
+            at += 1;
+        }
+        vaapi.or(qsv)
+    }
+}
+
+/// `dlopen` one path, visible only to this handle (probing must not leave it loaded).
+fn open_library(path: &str) -> Option<*mut c_void> {
+    let c = CString::new(path).ok()?;
+    // SAFETY: a NUL-terminated path; the probe closes the handle again.
+    let handle = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    (!handle.is_null()).then_some(handle)
 }
 
 /// Load the first library of `names` found in `folders`, else by name from the system.
@@ -163,15 +221,29 @@ fn av() -> Option<&'static Av> {
     static AV: std::sync::OnceLock<Option<Av>> = std::sync::OnceLock::new();
     AV.get_or_init(|| {
         let dirs = folders();
-        // Hardware decode needs FFmpeg 7's VA-API decoder, which DivaX's own libavcodec build
-        // leaves out: the system pair is tried first for it, then the usual search.
-        let want_hw = std::env::var_os("DIVAX_HW_VIDEO").is_none_or(|v| v != "0") && vaapi_available();
-        let (util, codec) = if want_hw {
-            load_pair(&[]).or_else(|| load_pair(&dirs))?
-        } else {
-            // libavutil first: libavcodec needs the matching one, found the same way.
-            load_pair(&dirs)?
+        // Hardware decode needs an FFmpeg with VA-API/Quick Sync H.264, which DivaX's own
+        // libavcodec build leaves out: a build in `DIVAX_FFMPEG_DIR` (or the program's `lib`)
+        // comes first, then the system's, then the usual search.
+        let want_hw =
+            std::env::var_os("DIVAX_HW_VIDEO").is_none_or(|v| v != "0");
+        let mut source: Option<Option<PathBuf>> = None;
+        if want_hw {
+            for dir in &dirs {
+                if has_hw_decoder(Some(dir)) {
+                    source = Some(Some(dir.clone()));
+                    break;
+                }
+            }
+            if source.is_none() && has_hw_decoder(None) {
+                source = Some(None);
+            }
+        }
+        let (util, codec) = match &source {
+            Some(Some(dir)) => load_pair(std::slice::from_ref(dir)).or_else(|| load_pair(&dirs))?,
+            Some(None) => load_pair(&[]).or_else(|| load_pair(&dirs))?,
+            None => load_pair(&dirs)?,
         };
+        let want_hw = source.is_some();
         // SAFETY: dlsym on loaded libraries; each pointer is cast to FFmpeg's documented
         // signature for that function.
         unsafe {
@@ -183,7 +255,8 @@ fn av() -> Option<&'static Av> {
                 symbol(sym(codec, c"avcodec_version")?);
             let hw = if want_hw && version() >> 16 == HW_MAJOR {
                 Some(Hw {
-                    find_by_name: symbol(sym(codec, c"avcodec_find_decoder_by_name")?),
+                    find_decoder: symbol(sym(codec, c"avcodec_find_decoder")?),
+                    get_hw_config: symbol(sym(codec, c"avcodec_get_hw_config")?),
                     device_create: symbol(sym(util, c"av_hwdevice_ctx_create")?),
                     transfer: symbol(sym(util, c"av_hwframe_transfer_data")?),
                 })
@@ -278,21 +351,14 @@ impl HostDecoder {
         }
         // SAFETY: FFmpeg's allocation and open calls with the pointers they hand back.
         unsafe {
-            // The GPU first: Quick Sync hands back NV12 frames with the bitstream parsed by
-            // FFmpeg (DivaX's own libavcodec has neither; the loader then picks the system's).
-            // The device must come up first: a decoder left without one refuses every packet.
-            let mut codec = std::ptr::null();
+            // The GPU first: the hardware device comes up, then `get_format` asks the H.264
+            // decoder for the GPU's frames (DivaX's own libavcodec has no hardware acceleration;
+            // the loader picks a build that has one).
             let mut device: *mut c_void = std::ptr::null_mut();
             let mut hardware = false;
-            if let (false, Some(hw)) = (self.force_software, &av.hw) {
-                for (name, kind) in [
-                    (c"h264_qsv", AV_HWDEVICE_TYPE_QSV),
-                    (c"h264_vaapi", AV_HWDEVICE_TYPE_VAAPI),
-                ] {
-                    let found = (hw.find_by_name)(name.as_ptr());
-                    if found.is_null() {
-                        continue;
-                    }
+            if let (false, Some(hw)) = (self.force_software, &av.hw)
+                && let Some((kind, pix)) = hw_backend_of(hw.find_decoder, hw.get_hw_config)
+            {
                     let made = (hw.device_create)(
                         &mut device,
                         kind,
@@ -301,21 +367,19 @@ impl HostDecoder {
                         0,
                     ) >= 0
                         && !device.is_null();
-                    if made {
-                        codec = found;
-                        hardware = true;
-                        self.backend = if kind == AV_HWDEVICE_TYPE_QSV {
-                            "Intel Quick Sync (GPU)"
-                        } else {
-                            "VA-API (GPU)"
-                        };
-                    }
-                    break;
+                if made {
+                    hardware = true;
+                    HW_PIX.store(pix, std::sync::atomic::Ordering::Relaxed);
+                    self.backend = if kind == AV_HWDEVICE_TYPE_VAAPI {
+                        "VA-API (GPU)"
+                    } else {
+                        "Intel Quick Sync (GPU)"
+                    };
                 }
             }
-            if codec.is_null() {
-                codec = (av.find_decoder)(AV_CODEC_ID_H264);
-            }
+            // The decoder is the ordinary H.264 one: the hardware device and `get_format` make
+            // it decode through the GPU's hardware acceleration.
+            let codec = (av.find_decoder)(AV_CODEC_ID_H264);
             if codec.is_null() {
                 self.failed = true;
                 self.complain("this FFmpeg has no H.264 decoder");
@@ -574,9 +638,10 @@ unsafe extern "C" fn pick_hw_format(_context: *mut c_void, formats: *const c_int
     // SAFETY: the decoder hands a list ending in AV_PIX_FMT_NONE (-1).
     unsafe {
         let mut at = formats;
+        let wanted = HW_PIX.load(std::sync::atomic::Ordering::Relaxed);
         while *at != -1 {
-            if *at == AV_PIX_FMT_QSV || *at == AV_PIX_FMT_VAAPI {
-                return *at;
+            if wanted != 0 && *at == wanted {
+                return wanted;
             }
             at = at.add(1);
         }
