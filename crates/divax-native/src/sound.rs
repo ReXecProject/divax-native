@@ -273,15 +273,31 @@ impl Voice {
     /// Add `out.len()` frames at `step` into `out`, with the voice's volume.
     fn mix(&mut self, out: &mut [[f32; 2]], step: f64) {
         let gain = if self.routed { self.volume } else { 0.0 };
-        for o in out.iter_mut() {
-            let i = self.at as usize;
-            let (Some(a), Some(b)) = (self.frames.get(i), self.frames.get(i + 1)) else {
-                break;
-            };
-            let t = (self.at - i as f64) as f32;
-            o[0] += (a[0] + (b[0] - a[0]) * t) * gain;
-            o[1] += (a[1] + (b[1] - a[1]) * t) * gain;
-            self.at += step;
+        // A voice at the output's own rate (the engine's 48 kHz streams and samples) needs no
+        // interpolation: its frames go in one after another, which the compiler vectorizes.
+        // The lookahead stays one frame, as the interpolating path has it.
+        if step == 1.0 && self.at == 0.0 {
+            let n = out.len().min(self.frames.len().saturating_sub(1));
+            if gain == 0.0 {
+                self.at = n as f64;
+            } else {
+                for (o, f) in out[..n].iter_mut().zip(&self.frames[..n]) {
+                    o[0] += f[0] * gain;
+                    o[1] += f[1] * gain;
+                }
+                self.at = n as f64;
+            }
+        } else {
+            for o in out.iter_mut() {
+                let i = self.at as usize;
+                let (Some(a), Some(b)) = (self.frames.get(i), self.frames.get(i + 1)) else {
+                    break;
+                };
+                let t = (self.at - i as f64) as f32;
+                o[0] += (a[0] + (b[0] - a[0]) * t) * gain;
+                o[1] += (a[1] + (b[1] - a[1]) * t) * gain;
+                self.at += step;
+            }
         }
         let used = (self.at as usize).min(self.frames.len());
         self.frames.drain(..used);
@@ -1367,6 +1383,45 @@ mod tests {
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         m.write_bytes(0x1000, &bytes).unwrap();
         m
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mixer_cost() {
+        use std::time::Instant;
+        // One second of stereo at 48 kHz through 16 voices, through `Voice::mix` as the mixer
+        // runs it: the voices' frames are refilled each update (as `advance` decodes them) and
+        // the mixed result converted, once.
+        let voices = 16;
+        let out_frames = 512;
+        let updates = 48_000 / out_frames;
+        let sources: Vec<Vec<[f32; 2]>> = (0..voices)
+            .map(|v| (0..out_frames + 1).map(|i| [((i + v) % 64) as f32 / 64.0, 0.5]).collect())
+            .collect();
+        let mut mixers: Vec<Voice> = (0..voices)
+            .map(|_| Voice {
+                routed: true,
+                volume: 0.25,
+                rate: 48_000.0,
+                ..Voice::default()
+            })
+            .collect();
+        let mut pcm = Vec::new();
+        let start = Instant::now();
+        let mut sum = 0.0f32;
+        for _ in 0..updates {
+            let mut out = [[0.0f32; 2]; 512];
+            for (v, mixer) in mixers.iter_mut().enumerate() {
+                mixer.frames.clear();
+                mixer.frames.extend_from_slice(&sources[v]);
+                mixer.at = 0.0;
+                mixer.mix(&mut out, 1.0);
+            }
+            sum += out[0][0];
+            mix_f32_to_i16(&out, &mut pcm);
+            sum += pcm[0] as f32;
+        }
+        eprintln!("mixer: 1 s of audio through {voices} voices took {:?} (sum {sum})", start.elapsed());
     }
 
     #[test]
