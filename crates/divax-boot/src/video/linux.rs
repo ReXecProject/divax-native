@@ -94,14 +94,20 @@ fn folders() -> Vec<PathBuf> {
     if let Some(d) = std::env::var_os("DIVAX_FFMPEG_DIR") {
         dirs.push(PathBuf::from(d));
     }
-    // The AppImage's own libraries (set by its launcher), then next to the program.
+    // The AppImage's own libraries (set by its launcher), then next to the program. A
+    // `ffmpeg-hw` folder beside them holds a build with GPU decoding: it comes first, and a
+    // machine whose system cannot load it falls back to the software pair.
     if let Some(d) = std::env::var_os("DIVAX_LIB_DIR") {
-        dirs.push(PathBuf::from(d));
+        let d = PathBuf::from(d);
+        dirs.push(d.join("ffmpeg-hw"));
+        dirs.push(d);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(bin) = exe.parent()
     {
+        dirs.push(bin.join("lib/ffmpeg-hw"));
         dirs.push(bin.join("lib"));
+        dirs.push(bin.join("../lib/ffmpeg-hw"));
         dirs.push(bin.join("../lib"));
     }
     dirs

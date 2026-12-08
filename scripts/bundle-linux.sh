@@ -145,6 +145,42 @@ if nm -D --undefined-only "$appdir/usr/lib/"libavcodec.so.* | grep -q ' ff_'; th
   exit 1
 fi
 
+# 5b. The same FFmpeg with GPU (VA-API) H.264 decoding, when libva's headers are here to build
+#     it: `usr/lib/ffmpeg-hw/` is tried before `usr/lib/`, and a machine whose driver cannot
+#     load it (no libva, an unsupported GPU) falls back to the software pair.
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva 2>/dev/null; then
+  say "FFmpeg $ffmpeg_version (H.264 decoder, VA-API)"
+  hwbuild="$cache/ffmpeg-$ffmpeg_version-hw"
+  if [ ! -f "$hwbuild/.done" ]; then
+    rm -rf "$hwbuild"
+    (
+      cd "$cache/ffmpeg-$ffmpeg_version"
+      make distclean >/dev/null 2>&1 || true
+      ./configure --prefix="$hwbuild" --enable-shared --disable-static --enable-pic \
+        --disable-programs --disable-doc --disable-debug --disable-autodetect --disable-network \
+        --disable-everything --enable-decoder=h264 --enable-parser=h264 \
+        --enable-vaapi --enable-hwaccel=h264_vaapi \
+        --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale \
+        --disable-swresample $asm
+      make -j"$(nproc)"
+      make install
+    )
+    touch "$hwbuild/.done"
+  fi
+  mkdir -p "$appdir/usr/lib/ffmpeg-hw"
+  for name in avcodec avutil; do
+    so=$(ls "$hwbuild/lib/" | grep -E "^lib$name\.so\.[0-9]+\$" | head -n 1)
+    cp -L "$hwbuild/lib/$so" "$appdir/usr/lib/ffmpeg-hw/"
+  done
+  if nm -D --undefined-only "$appdir/usr/lib/ffmpeg-hw/"libavcodec.so.* | grep -q ' ff_'; then
+    echo "the VA-API libavcodec has undefined FFmpeg symbols:" >&2
+    nm -D --undefined-only "$appdir/usr/lib/ffmpeg-hw/"libavcodec.so.* | grep ' ff_' >&2
+    exit 1
+  fi
+else
+  echo "no libva headers: the AppImage ships FFmpeg without GPU decoding" >&2
+fi
+
 # 6. Keyboard handling the windows open at run time (not on every system).
 for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0; do
   for dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
