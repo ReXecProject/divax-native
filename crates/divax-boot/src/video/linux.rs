@@ -11,12 +11,22 @@
 
 use super::DecodedFrame;
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::PathBuf;
 
 const AV_CODEC_ID_H264: c_int = 27;
 const AV_PIX_FMT_YUV420P: c_int = 0;
 const AV_PIX_FMT_YUVJ420P: c_int = 12;
+const AV_PIX_FMT_NV12: c_int = 23;
+/// Quick Sync's hardware pixel format (FFmpeg 7's `AV_PIX_FMT_QSV`).
+const AV_PIX_FMT_QSV: c_int = 114;
+/// `AV_HWDEVICE_TYPE_QSV`.
+const AV_HWDEVICE_TYPE_QSV: c_int = 5;
+/// `AVCodecContext` fields (FFmpeg 7 / libavcodec 61, the only major this table is for).
+const HW_DEVICE_CTX: usize = 560;
+const GET_FORMAT: usize = 192;
+/// FFmpeg 7 (libavcodec 61): the only major whose hardware decoder this table is checked for.
+const HW_MAJOR: c_uint = 61;
 /// `AVERROR(EAGAIN)`: no picture yet.
 const EAGAIN: c_int = -11;
 
@@ -44,6 +54,16 @@ struct Av {
     frame_free: unsafe extern "C" fn(*mut *mut c_void),
     frame_unref: unsafe extern "C" fn(*mut c_void),
     opt_set: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int,
+    /// The hardware H.264 path (VA-API), when this FFmpeg has it and the GPU can take it.
+    hw: Option<Hw>,
+}
+
+/// FFmpeg's hardware-decode entry points.
+struct Hw {
+    find_by_name: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    device_create:
+        unsafe extern "C" fn(*mut *mut c_void, c_int, *const c_char, *mut c_void, c_int) -> c_int,
+    transfer: unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int,
 }
 
 // SAFETY: function pointers into libraries that stay loaded.
@@ -70,6 +90,55 @@ fn folders() -> Vec<PathBuf> {
     dirs
 }
 
+const UTIL_NAMES: &[&str] = &[
+    "libavutil.so.59",
+    "libavutil.so.58",
+    "libavutil.so.57",
+    "libavutil.so.56",
+];
+const CODEC_NAMES: &[&str] = &[
+    "libavcodec.so.61",
+    "libavcodec.so.60",
+    "libavcodec.so.59",
+    "libavcodec.so.58",
+];
+
+/// Load `libavutil` and `libavcodec` as a matching pair.
+fn load_pair(folders: &[PathBuf]) -> Option<(*mut c_void, *mut c_void)> {
+    let util = load(folders, UTIL_NAMES)?;
+    let codec = load(folders, CODEC_NAMES)?;
+    Some((util, codec))
+}
+
+/// Whether the system's FFmpeg decodes H.264 on the GPU (Intel Quick Sync / VA-API), without
+/// leaving it loaded: DivaX's bundled libavcodec is H.264-software only, so the system one is
+/// tried first.
+fn vaapi_available() -> bool {
+    let Some((util, codec)) = load_pair(&[]) else {
+        return false;
+    };
+    // SAFETY: symbols of the libraries just loaded; both are closed again below.
+    let ok = unsafe {
+        let version = libc::dlsym(codec, c"avcodec_version".as_ptr());
+        let find = libc::dlsym(codec, c"avcodec_find_decoder_by_name".as_ptr());
+        if version.is_null() || find.is_null() {
+            false
+        } else {
+            let version: unsafe extern "C" fn() -> c_uint = symbol(version);
+            let find: unsafe extern "C" fn(*const c_char) -> *const c_void = symbol(find);
+            version() >> 16 == HW_MAJOR
+                && (!find(c"h264_qsv".as_ptr()).is_null()
+                    || !find(c"h264_vaapi".as_ptr()).is_null())
+        }
+    };
+    // SAFETY: handles from `dlopen`, closed once.
+    unsafe {
+        libc::dlclose(codec);
+        libc::dlclose(util);
+    }
+    ok
+}
+
 /// Load the first library of `names` found in `folders`, else by name from the system.
 fn load(folders: &[PathBuf], names: &[&str]) -> Option<*mut c_void> {
     let tries = folders
@@ -91,21 +160,32 @@ fn av() -> Option<&'static Av> {
     static AV: std::sync::OnceLock<Option<Av>> = std::sync::OnceLock::new();
     AV.get_or_init(|| {
         let dirs = folders();
-        // libavutil first: libavcodec needs the matching one, found the same way.
-        let util = load(
-            &dirs,
-            &["libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so.56"],
-        )?;
-        let codec = load(
-            &dirs,
-            &["libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so.58"],
-        )?;
+        // Hardware decode needs FFmpeg 7's VA-API decoder, which DivaX's own libavcodec build
+        // leaves out: the system pair is tried first for it, then the usual search.
+        let want_hw = std::env::var_os("DIVAX_HW_VIDEO").is_none_or(|v| v != "0") && vaapi_available();
+        let (util, codec) = if want_hw {
+            load_pair(&[]).or_else(|| load_pair(&dirs))?
+        } else {
+            // libavutil first: libavcodec needs the matching one, found the same way.
+            load_pair(&dirs)?
+        };
         // SAFETY: dlsym on loaded libraries; each pointer is cast to FFmpeg's documented
         // signature for that function.
         unsafe {
             let sym = |lib: *mut c_void, name: &CStr| {
                 let p = libc::dlsym(lib, name.as_ptr());
                 (!p.is_null()).then_some(p)
+            };
+            let version: unsafe extern "C" fn() -> c_uint =
+                symbol(sym(codec, c"avcodec_version")?);
+            let hw = if want_hw && version() >> 16 == HW_MAJOR {
+                Some(Hw {
+                    find_by_name: symbol(sym(codec, c"avcodec_find_decoder_by_name")?),
+                    device_create: symbol(sym(util, c"av_hwdevice_ctx_create")?),
+                    transfer: symbol(sym(util, c"av_hwframe_transfer_data")?),
+                })
+            } else {
+                None
             };
             Some(Av {
                 find_decoder: symbol(sym(codec, c"avcodec_find_decoder")?),
@@ -123,6 +203,7 @@ fn av() -> Option<&'static Av> {
                 frame_free: symbol(sym(util, c"av_frame_free")?),
                 frame_unref: symbol(sym(util, c"av_frame_unref")?),
                 opt_set: symbol(sym(util, c"av_opt_set")?),
+                hw,
             })
         }
     })
@@ -133,6 +214,14 @@ pub(crate) struct HostDecoder {
     context: *mut c_void,
     packet: *mut c_void,
     frame: *mut c_void,
+    /// Decoding H.264 on the GPU (Intel Quick Sync).
+    hardware: bool,
+    /// A software frame to land hardware (Quick Sync) pictures in.
+    sw: *mut c_void,
+    /// The hardware decoder produced nothing useful: keep to the CPU one.
+    force_software: bool,
+    /// A picture came out of the open decoder.
+    decoded_any: bool,
     /// Pictures decoded and not handed out yet.
     queue: VecDeque<DecodedFrame>,
     logged: bool,
@@ -151,6 +240,10 @@ impl HostDecoder {
             context: std::ptr::null_mut(),
             packet: std::ptr::null_mut(),
             frame: std::ptr::null_mut(),
+            hardware: false,
+            sw: std::ptr::null_mut(),
+            force_software: false,
+            decoded_any: false,
             queue: VecDeque::new(),
             logged: false,
             failed: false,
@@ -179,7 +272,40 @@ impl HostDecoder {
         }
         // SAFETY: FFmpeg's allocation and open calls with the pointers they hand back.
         unsafe {
-            let codec = (av.find_decoder)(AV_CODEC_ID_H264);
+            // The GPU first: Quick Sync hands back NV12 frames with the bitstream parsed by
+            // FFmpeg (DivaX's own libavcodec has neither; the loader then picks the system's).
+            // The device must come up first: a decoder left without one refuses every packet.
+            let mut codec = std::ptr::null();
+            let mut device: *mut c_void = std::ptr::null_mut();
+            let mut hardware = false;
+            if let (false, Some(hw)) = (self.force_software, &av.hw) {
+                for name in [c"h264_qsv", c"h264_vaapi"] {
+                    let found = (hw.find_by_name)(name.as_ptr());
+                    if !found.is_null() {
+                        codec = found;
+                        break;
+                    }
+                }
+                if !codec.is_null() {
+                    let made = (hw.device_create)(
+                        &mut device,
+                        AV_HWDEVICE_TYPE_QSV,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                    ) >= 0
+                        && !device.is_null();
+                    if made {
+                        hardware = true;
+                    } else {
+                        // No session from the driver: the CPU decoder, silently as before.
+                        codec = std::ptr::null();
+                    }
+                }
+            }
+            if codec.is_null() {
+                codec = (av.find_decoder)(AV_CODEC_ID_H264);
+            }
             if codec.is_null() {
                 self.failed = true;
                 self.complain("this FFmpeg has no H.264 decoder");
@@ -190,17 +316,58 @@ impl HostDecoder {
                 self.failed = true;
                 return None;
             }
+            if hardware {
+                // `AVCodecContext::hw_device_ctx` takes the reference; `get_format` picks the
+                // hardware pixel format when the decoder offers it.
+                *self
+                    .context
+                    .cast::<u8>()
+                    .add(HW_DEVICE_CTX)
+                    .cast::<*mut c_void>() = device;
+                *self.context.cast::<u8>().add(GET_FORMAT).cast::<usize>() =
+                    pick_hw_format as *const () as usize;
+            }
             // FFmpeg puts pictures in display order itself (from the stream's order counts), one
             // behind for the game's I P B streams. Split over two threads by slices, which adds no
             // delay (frame threads would).
             (av.opt_set)(self.context, c"thread_type".as_ptr(), c"slice".as_ptr(), 0);
             (av.opt_set)(self.context, c"threads".as_ptr(), c"2".as_ptr(), 0);
-            if (av.open)(self.context, codec, std::ptr::null_mut()) < 0 {
+            let mut opened = (av.open)(self.context, codec, std::ptr::null_mut()) >= 0;
+            if !opened && hardware {
+                // The GPU would not take the stream: software, as before.
+                (av.free_context)(&mut self.context);
+                let soft = (av.find_decoder)(AV_CODEC_ID_H264);
+                if soft.is_null() {
+                    self.failed = true;
+                    self.complain("this FFmpeg has no H.264 decoder");
+                    return None;
+                }
+                self.context = (av.alloc_context)(soft);
+                if self.context.is_null() {
+                    self.failed = true;
+                    return None;
+                }
+                (av.opt_set)(self.context, c"thread_type".as_ptr(), c"slice".as_ptr(), 0);
+                (av.opt_set)(self.context, c"threads".as_ptr(), c"2".as_ptr(), 0);
+                opened = (av.open)(self.context, soft, std::ptr::null_mut()) >= 0;
+                hardware = false;
+                self.complain("the GPU would not decode H.264; using the CPU decoder");
+            }
+            if !opened {
                 (av.free_context)(&mut self.context);
                 self.failed = true;
                 self.complain("cannot open the H.264 decoder");
                 return None;
             }
+            self.hardware = hardware;
+            eprintln!(
+                "[video] H.264 decoder: {}",
+                if hardware {
+                    "Intel Quick Sync (GPU)"
+                } else {
+                    "CPU"
+                }
+            );
             self.packet = (av.packet_alloc)();
             self.frame = (av.frame_alloc)();
         }
@@ -210,25 +377,65 @@ impl HostDecoder {
     pub(crate) fn decode(&mut self, es: &[u8], pts: (u32, u32)) -> Option<DecodedFrame> {
         let av = self.ready()?;
         if !es.is_empty() {
-            // SAFETY: the packet is ours; `av_new_packet` gives it `es.len()` writable bytes
-            // (plus padding) at `data`, which is where the stream is copied.
-            unsafe {
-                if (av.new_packet)(self.packet, es.len() as c_int) == 0 {
-                    let data = *self.packet.cast::<u8>().add(PACKET_DATA).cast::<*mut u8>();
-                    std::ptr::copy_nonoverlapping(es.as_ptr(), data, es.len());
-                    *self.packet.cast::<u8>().add(PACKET_PTS).cast::<i64>() =
-                        (i64::from(pts.0) << 32) | i64::from(pts.1);
-                    let status = (av.send_packet)(self.context, self.packet);
-                    (av.packet_unref)(self.packet);
-                    if status < 0 && status != EAGAIN && !self.logged {
-                        self.logged = true;
-                        eprintln!("[video] H.264 decode error {status} (es={} B)", es.len());
-                    }
+            let mut status = self.send(av, es, pts);
+            // Quick Sync refuses some streams before producing anything: go back to the CPU
+            // decoder and give it the same access unit.
+            if status < 0 && status != EAGAIN && self.hardware && !self.decoded_any {
+                eprintln!("[video] the GPU decoder refused this stream ({status}); using the CPU");
+                self.restart(av);
+                if self.ready().is_some() {
+                    status = self.send(av, es, pts);
                 }
+            }
+            if status < 0 && status != EAGAIN && !self.logged {
+                self.logged = true;
+                eprintln!("[video] H.264 decode error {status} (es={} B)", es.len());
             }
             self.receive(av, pts);
         }
         self.queue.pop_front()
+    }
+
+    /// Hand one access unit to the open decoder.
+    fn send(&mut self, av: &Av, es: &[u8], pts: (u32, u32)) -> c_int {
+        // SAFETY: the packet is ours; `av_new_packet` gives it `es.len()` writable bytes
+        // (plus padding) at `data`, which is where the stream is copied.
+        unsafe {
+            if (av.new_packet)(self.packet, es.len() as c_int) != 0 {
+                return EAGAIN;
+            }
+            let data = *self.packet.cast::<u8>().add(PACKET_DATA).cast::<*mut u8>();
+            std::ptr::copy_nonoverlapping(es.as_ptr(), data, es.len());
+            *self.packet.cast::<u8>().add(PACKET_PTS).cast::<i64>() =
+                (i64::from(pts.0) << 32) | i64::from(pts.1);
+            let status = (av.send_packet)(self.context, self.packet);
+            (av.packet_unref)(self.packet);
+            status
+        }
+    }
+
+    /// Close the decoder's objects so `ready` can open it again (software this time).
+    fn restart(&mut self, av: &Av) {
+        // SAFETY: each was allocated by FFmpeg and is freed once.
+        unsafe {
+            if !self.sw.is_null() {
+                (av.frame_free)(&mut self.sw);
+            }
+            if !self.frame.is_null() {
+                (av.frame_free)(&mut self.frame);
+            }
+            if !self.packet.is_null() {
+                (av.packet_free)(&mut self.packet);
+            }
+            if !self.context.is_null() {
+                (av.free_context)(&mut self.context);
+            }
+        }
+        self.force_software = true;
+        self.hardware = false;
+        self.decoded_any = false;
+        self.logged = false;
+        self.queue.clear();
     }
 
     /// Take every picture the decoder has ready, tagged with `pts`.
@@ -237,19 +444,47 @@ impl HostDecoder {
         // bytes (the chroma planes half of each), valid until `av_frame_unref`.
         unsafe {
             while (av.receive_frame)(self.context, self.frame) == 0 {
-                let f = self.frame.cast::<u8>();
+                let mut f = self.frame.cast::<u8>();
+                let mut format = *f.add(FRAME_FORMAT).cast::<c_int>();
+                // A hardware picture: land its pixels in a software (NV12) frame first.
+                if format == AV_PIX_FMT_QSV && let Some(hw) = &av.hw {
+                    if self.sw.is_null() {
+                        self.sw = (av.frame_alloc)();
+                    }
+                    if !self.sw.is_null() {
+                        (av.frame_unref)(self.sw);
+                        if (hw.transfer)(self.sw, self.frame, 0) >= 0 {
+                            f = self.sw.cast::<u8>();
+                            format = *f.add(FRAME_FORMAT).cast::<c_int>();
+                        } else {
+                            self.complain("cannot read the GPU-decoded picture");
+                            (av.frame_unref)(self.frame);
+                            continue;
+                        }
+                    }
+                }
                 let planes = f.cast::<*const u8>();
                 let lines = f.add(FRAME_LINESIZE).cast::<c_int>();
                 let width = *f.add(FRAME_WIDTH).cast::<c_int>() as usize;
                 let height = *f.add(FRAME_HEIGHT).cast::<c_int>() as usize;
-                let format = *f.add(FRAME_FORMAT).cast::<c_int>();
                 let strides = [*lines, *lines.add(1), *lines.add(2)];
-                let ok = matches!(format, AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P)
-                    && width > 0
-                    && height > 0
-                    && strides[0] as usize >= width
-                    && strides[1] as usize >= width / 2
-                    && strides[2] as usize >= width / 2;
+                let ok = match format {
+                    AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => {
+                        width > 0
+                            && height > 0
+                            && strides[0] as usize >= width
+                            && strides[1] as usize >= width / 2
+                            && strides[2] as usize >= width / 2
+                    }
+                    AV_PIX_FMT_NV12 => {
+                        width > 0
+                            && height > 0
+                            && width.is_multiple_of(2)
+                            && strides[0] as usize >= width
+                            && strides[1] as usize >= width
+                    }
+                    _ => false,
+                };
                 if !ok {
                     self.complain(&format!("unexpected picture format {format}"));
                 } else {
@@ -266,16 +501,24 @@ impl HostDecoder {
                     // NV12, as VideoToolbox gives: U and V interleaved.
                     let (cw, ch) = (width / 2, height / 2);
                     let mut uv_plane = Vec::with_capacity(width * ch);
-                    for y in 0..ch {
-                        let (u, v) = (row(1, y, cw), row(2, y, cw));
-                        for x in 0..cw {
-                            uv_plane.push(u[x]);
-                            uv_plane.push(v[x]);
+                    if format == AV_PIX_FMT_NV12 {
+                        // The GPU's frames already come interleaved: a row is 2 × cw bytes.
+                        for y in 0..ch {
+                            uv_plane.extend_from_slice(row(1, y, width));
                         }
-                        if width % 2 == 1 {
-                            uv_plane.extend_from_slice(&[128, 128]);
+                    } else {
+                        for y in 0..ch {
+                            let (u, v) = (row(1, y, cw), row(2, y, cw));
+                            for x in 0..cw {
+                                uv_plane.push(u[x]);
+                                uv_plane.push(v[x]);
+                            }
+                            if width % 2 == 1 {
+                                uv_plane.extend_from_slice(&[128, 128]);
+                            }
                         }
                     }
+                    self.decoded_any = true;
                     self.queue.push_back(DecodedFrame {
                         width: width as u32,
                         height: height as u32,
@@ -283,6 +526,9 @@ impl HostDecoder {
                         uv_plane,
                         pts,
                     });
+                }
+                if !self.sw.is_null() {
+                    (av.frame_unref)(self.sw);
                 }
                 (av.frame_unref)(self.frame);
             }
@@ -307,18 +553,26 @@ impl HostDecoder {
 impl Drop for HostDecoder {
     fn drop(&mut self) {
         let Some(av) = av() else { return };
-        // SAFETY: each was allocated by FFmpeg and is freed once.
-        unsafe {
-            if !self.frame.is_null() {
-                (av.frame_free)(&mut self.frame);
+        self.restart(av);
+    }
+}
+
+/// `AVCodecContext::get_format`: the GPU's pixel format when the decoder offers it, else the
+/// first one (software).
+unsafe extern "C" fn pick_hw_format(_context: *mut c_void, formats: *const c_int) -> c_int {
+    if formats.is_null() {
+        return -1;
+    }
+    // SAFETY: the decoder hands a list ending in AV_PIX_FMT_NONE (-1).
+    unsafe {
+        let mut at = formats;
+        while *at != -1 {
+            if *at == AV_PIX_FMT_QSV {
+                return AV_PIX_FMT_QSV;
             }
-            if !self.packet.is_null() {
-                (av.packet_free)(&mut self.packet);
-            }
-            if !self.context.is_null() {
-                (av.free_context)(&mut self.context);
-            }
+            at = at.add(1);
         }
+        *formats
     }
 }
 
