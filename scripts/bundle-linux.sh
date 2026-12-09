@@ -12,7 +12,7 @@
 #   usr/share/divax/runtime the runtime's source, with every crate it uses in vendor/
 #   usr/share/divax/link    the C start-up objects rust-lld links with when there is no cc
 #
-# Nothing from the game is included: the app installs it from the user's own PKG.
+# Nothing from the game is included: the app installs it from a folder the user already decrypted.
 #
 # Needs: a C compiler and make (for FFmpeg), curl, and network access the first time (FFmpeg's
 # source, the crates to vendor, appimagetool). nasm makes FFmpeg's decoder faster; without it
@@ -67,6 +67,7 @@ for c in crates/*/; do
   # crates/platform/{macos,linux,windows}/… keep their layout.
   rsync -a --exclude target --exclude tests --exclude .DS_Store "$c" "$stage/crates/$name/"
 done
+cp -a assets "$stage/assets"
 sed '/"crates\/divax-ui",/d' Cargo.toml > "$stage/Cargo.toml"
 cp Cargo.lock "$stage/Cargo.lock"
 cargo update --workspace --offline --quiet --manifest-path "$stage/Cargo.toml"

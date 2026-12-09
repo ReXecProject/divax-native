@@ -1,6 +1,6 @@
 # Native runtime
 
-On the PS Vita, games call system libraries (`SceGxm`, `SceNgs`, `SceKernelThreadMgr`, `SceIofilemgr`, `SceFios2`, `SceCtrl`, `SceTouch`, `SceAvcdec`, `SceAppUtil`). DivaX provides a clean-room native runtime in `crates/divax-native` with two layers that serve the supported *Project DIVA* trilogy:
+On the PS Vita, games call system libraries (`SceGxm`, `SceNgs`, `SceKernelThreadMgr`, `SceIofilemgr`, `SceFios2`, `SceCtrl`, `SceTouch`, `SceAvcdec`, `SceAppUtil`). DivaX provides a native runtime in `crates/divax-native` with two layers that serve the supported *Project DIVA* trilogy:
 
 1. **Shared Vita OS / library HLE:** Standard `sce*` import implementations (`sceGxm*`, `sceNgs*` + `sceAudioOut*`, `sceKernel*` + `sceUlt*`, `sceFios2*` + `sceIo*`, `sceAvcdec*` + `sceAudiodec*` + `sceJpeg*`, `sceCtrl*` + `sceTouch*`, `sceAppUtil*` + `sceSaveDataDialog*`, `sceRtc*`) shared cleanly by *Project DIVA X*, *Project DIVA F 2nd*, and *Project DIVA f*.
 2. **Optional per-game native fast paths (`game-divax`):** Direct engine-level function replacements (`g_<address>`) enabled when targeting *Project DIVA X*, removing high-frequency system calls during gameplay while keeping *Project DIVA F 2nd* and *Project DIVA f* cleanly isolated.

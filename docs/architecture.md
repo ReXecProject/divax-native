@@ -7,7 +7,7 @@ your decrypted game folder (app0/ + exec/eboot.elf)
             │
             ▼
  ┌──────────────────────┐   param.sfo, eboot.elf, guest modules; no decryption here
- │ divax-container      │   (PKG/PFS/RIF/SELF readers remain for `divaxctl` diagnostics)
+ │ divax-core           │   (`param.sfo` reader and the installer's file checks)
  └──────────┬───────────┘
             ▼
  ┌──────────────────────┐   ELF/PRX segments, SCE module info, NID imports & exports
@@ -33,8 +33,7 @@ your decrypted game folder (app0/ + exec/eboot.elf)
 
 | Crate | Role |
 | :--- | :--- |
-| `divax-core` | Shared game catalog (`DivaX`, `DivaF2nd`, `DivaF`), TOML settings, cross-OS data paths, install stages, toolchain detection |
-| `divax-container` | SFO reader for the installer; PKG/PFS/RIF and SELF→ELF readers for the advanced `divaxctl` utilities |
+| `divax-core` | Shared game catalog (`DivaX`, `DivaF2nd`, `DivaF`), `param.sfo` reader, TOML settings, cross-OS data paths, install stages, toolchain detection |
 | `divax-loader` | ELF/PRX segment loader, `sceModuleInfo` parser, VitaSDK system NID map (`nidmap.tsv`) |
 | `divax-analyze` | Static ARM/Thumb-2 control-flow discovery and exact function body range solver |
 | `divax-codegen` | Thumb-2 / VFPv3 / NEON decoder, IR builder, reference IR executor, sharded Rust code generator |
@@ -59,7 +58,7 @@ Every discovered guest function compiles as `g_<address>(cpu, mem)`.
 1. **Direct calls (`bl`)** emit direct Rust calls to `g_<target>`.
 2. **Indirect calls** dispatch through a static sorted address table (`divax_rt::exec`).
 3. **Engine fast paths (`divax-native`):** Games with `has_native_overrides` (currently *Project DIVA X* via feature `game-divax`) substitute selected hot engine functions directly at link time cleanly separated from other titles.
-4. **System imports:** Every import stub resolves statically to either a translated bundled module (`libc`, `libfios2`, `libult`, etc.), a clean-room `divax-native` implementation (`sceGxm*`, `sceNgs*`, `sceAudioOut*`, `sceKernel*`, `sceIo*`, `sceFios2*`, `sceCtrl*`, `sceTouch*`, `sceAvcdec*`, `sceSaveDataDialog*`), or an explicit `unreachable`/`unsupported` trap.
+4. **System imports:** Every import stub resolves statically to either a translated bundled module (`libc`, `libfios2`, `libult`, etc.), a native `divax-native` implementation (`sceGxm*`, `sceNgs*`, `sceAudioOut*`, `sceKernel*`, `sceIo*`, `sceFios2*`, `sceCtrl*`, `sceTouch*`, `sceAvcdec*`, `sceSaveDataDialog*`), or an explicit `unreachable`/`unsupported` trap.
 
 ## Platform isolation
 

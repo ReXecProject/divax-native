@@ -26,7 +26,6 @@ game-divax = ["divax-native/game-divax"]
 [dependencies]
 divax-native.workspace = true
 divax-core.workspace = true
-divax-container.workspace = true
 divax-loader.workspace = true
 divax-analyze.workspace = true
 divax-codegen.workspace = true

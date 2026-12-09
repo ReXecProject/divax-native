@@ -23,7 +23,7 @@ rexec_vpk::pack_directory_to_vpk(Path::new("app0"), Path::new("ux0:data/game.vpk
 - Deflates every file except `.cpk` and `.mp4` (already compressed: stored, faster on the Vita).
 - Writes folder entries and skips symbolic links. The output may be inside the input folder.
 
-## Clean room
+## Dependencies and targets
 
 Pure Rust only: the standard library and the `zip` crate with `default-features = false` and its
 `deflate` feature (the `flate2` Rust backend). No Sony keys, no encryption or decryption code, no

@@ -58,7 +58,6 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | Variable | Effect |
 | :--- | :--- |
 | `DIVAX_DATA_DIR` | Override DivaX data directory |
-| `DIVAX_KEYS_FILE` | Path to user `keys.txt` |
 | `DIVAX_RUNTIME` | Override staged runtime workspace path during `install` / `--xbone` / `--android` |
 | `DIVAX_SAVES`, `DIVAX_MODULES` | Override save or bundled module folder for `run` |
 | `DIVAX_FPS`, `DIVAX_SCALE`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT`, `DIVAX_SCREEN`, `DIVAX_FIXED_MENU_SCALE` | Runtime video/input overrides (`DIVAX_FIXED_MENU_SCALE=1` keeps menus at the native scale instead of adapting) |
@@ -81,7 +80,6 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | Command | Purpose |
 | :--- | :--- |
 | `divaxctl doctor` | Inspect data directories and display capabilities |
-| `divaxctl keys <keys.txt> [--save]` | Validate key coverage (never prints secrets) |
 | `divaxctl analyze --file eboot.elf [--json out.json]` | Inspect ELF segments, imports, and discovered functions |
 | `divaxctl decode --file eboot.elf --at <addr> --count <n>` | Print decoded IR for guest instructions |
 | `divaxctl dump --file eboot.elf --out words.tsv` | Export decoded instructions for Capstone cross-checks |
@@ -89,7 +87,7 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `divaxctl imports --file eboot.elf` | Show statically bound vs trapped imports |
 | `divaxctl gpu-check`, `gxp`, `compare`, `render` | Inspect GXP shaders and validate HLSL/WGSL compilation |
 
-## Clean-room & contribution rules
+## Contribution rules
 
-- **Never commit game assets, firmware, Sony SDK files, keys, APKs, MSIXs, certificates, or dumps.**
+- **Never commit game assets, firmware, Sony SDK files, APKs, MSIXs, certificates, or dumps.**
 - **Never patch guest binaries.** Adjust timing, display fit, input, and rendering behaviour strictly in the native runtime.

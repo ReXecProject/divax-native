@@ -1,6 +1,6 @@
 //! `divaxctl`: the installer (`setup`, `install`, `precache`), the game's entry point (`run`, via
-//! [`main_with`]) and the developer tools (package, code and shader commands). Each command
-//! reports what it actually did.
+//! [`main_with`]) and the developer tools (code and shader commands). Each command reports what it
+//! actually did. DivaX never decrypts anything: `install` takes a folder the user already decrypted.
 
 #[cfg(feature = "android-package")]
 pub mod apk;
@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use divax_container::{pfs, pkg, rif};
 pub use divax_core::GameId;
 use divax_core::display::DisplayInfo;
 use divax_core::paths::Paths;
@@ -71,7 +70,7 @@ pub fn main_with_game(
 /// Run one command line (`args` without the program's name), with `functions` as the game.
 pub(crate) fn command(
     functions: &'static [(u32, divax_rt::exec::GuestFn)],
-    mut args: Vec<String>,
+    args: Vec<String>,
 ) -> ExitCode {
     // The engine functions replaced by native code are left out of the generated crates.
     let mut table = functions.to_vec();
@@ -79,22 +78,14 @@ pub(crate) fn command(
         active_game().spec().has_native_overrides,
     ));
     let _ = FUNCTIONS.set(table.leak());
-    use_key_file(&mut args);
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {
             help();
             ExitCode::SUCCESS
         }
         Some("doctor") => doctor(),
-        Some("keys") => keys_command(&args[1..]),
         Some("stages") => stages(),
         Some("settings") => settings(),
-        Some("peek") => peek(&args[1..]),
-        Some("verify") => verify(&args[1..]),
-        Some("decrypt") => decrypt(&args[1..]),
-        Some("pfs") => pfs_decrypt(&args[1..]),
-        Some("self") => self_to_elf(&args[1..]),
-        Some("probe") => probe_self(&args[1..]),
         Some("analyze") => analyze_elf(&args[1..]),
         Some("decode") => decode_file(&args[1..]),
         Some("codegen") => codegen_file(&args[1..]),
@@ -130,56 +121,12 @@ pub(crate) fn command(
     }
 }
 
-/// The user's key file: `--keys <file>` (taken out of `args`), else `DIVAX_KEYS_FILE`, else the one
-/// picked in the launcher, else `keys.txt` in the data folder, else a `keys.txt` beside the package
-/// or the licence. Keys are never part of this program.
-fn use_key_file(args: &mut Vec<String>) {
-    let mut chosen = None;
-    if let Some(i) = args.iter().position(|a| a == "--keys") {
-        if i + 1 < args.len() {
-            chosen = Some(PathBuf::from(args.remove(i + 1)));
-        }
-        args.remove(i);
-    }
-    if chosen.is_none() && std::env::var_os("DIVAX_KEYS_FILE").is_some() {
-        return;
-    }
-    let paths = Paths::resolve();
-    let chosen = chosen.or_else(|| {
-        let saved = Settings::load(&paths.config).ok()?.library.keys_file;
-        Some(PathBuf::from(saved)).filter(|p| p.is_file())
-    });
-    let chosen = chosen.or_else(|| Some(paths.root.join(divax_container::keys::FILE_NAME)).filter(|p| p.is_file()));
-    // Then a `keys.txt` beside the package or the licence, which is kept in the data folder so it
-    // is needed only once.
-    let chosen = chosen.or_else(|| {
-        let beside = |flag: &str| {
-            let i = args.iter().position(|a| a == flag)?;
-            let file = Path::new(args.get(i + 1)?).parent()?.join(divax_container::keys::FILE_NAME);
-            file.is_file().then_some(file)
-        };
-        let found = beside("--pkg").or_else(|| beside("--license"))?;
-        let kept = paths.root.join(divax_container::keys::FILE_NAME);
-        Some(
-            if divax_container::keys::add_to_file(&found, &kept).is_ok() {
-                kept
-            } else {
-                found
-            },
-        )
-    });
-    if let Some(file) = chosen {
-        // SAFETY: called first thing in `main`, before any other thread exists.
-        unsafe { std::env::set_var("DIVAX_KEYS_FILE", file) };
-    }
-}
-
 fn help() {
     println!(
         "divaxctl {} — DivaX Native installer and tools\n\
          \n\
          USAGE:\n\
-         \x20   divaxctl <command> [options]     (--keys <keys.txt> works with every command)\n\
+         \x20   divaxctl <command> [options]\n\
          \n\
          SET UP AND INSTALL:\n\
          \x20   setup                            Get the developer tools, Rust, the runtime and its crates\n\
@@ -204,17 +151,6 @@ fn help() {
          \x20   stages                           The install stages, in order\n\
          \x20   settings                         The saved settings\n\
          \n\
-         PACKAGE:\n\
-         \x20   peek    --pkg <.pkg>             Read the package's identity (no licence needed)\n\
-         \x20   verify  --pkg <.pkg>             Decrypt every entry and check it\n\
-         \x20   decrypt --pkg <.pkg> [--license <work.bin>] [--out <dir>] [--only <prefix>]\n\
-         \x20                                    Decrypt the PKG layer (the tree is still PFS-encrypted)\n\
-         \x20   pfs     --root <dir> --license <work.bin> [--out <dir>]\n\
-         \x20                                    Decrypt the PFS layer into plain files\n\
-         \x20   probe   --file <eboot.bin>       Read a SELF header\n\
-         \x20   self    --file <eboot.bin> [--license <work.bin>] [-o <eboot.elf>]\n\
-         \x20                                    Turn a SELF into an ELF (checked against its SHA-256)\n\
-         \n\
          CODE:\n\
          \x20   analyze   --file <eboot.elf> [--nidmap <tsv>] [--json <out>]\n\
          \x20                                    Segments, module info, imports, function discovery\n\
@@ -235,9 +171,7 @@ fn help() {
 }
 
 struct Options {
-    pkg: Option<PathBuf>,
     input: Option<PathBuf>,
-    license: Option<PathBuf>,
     out: Option<PathBuf>,
     only: Option<String>,
     game: Option<String>,
@@ -260,9 +194,7 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> Option<Self> {
         let mut options = Self {
-            pkg: None,
             input: None,
-            license: None,
             out: None,
             only: None,
             game: None,
@@ -286,9 +218,7 @@ impl Options {
             let key = args[index].as_str();
             let value = args.get(index + 1).map(PathBuf::from);
             match key {
-                "--pkg" => options.pkg = value,
                 "--file" | "--eboot" => options.input = value,
-                "--license" | "--rif" => options.license = value,
                 "--out" | "--root" | "-o" => options.out = value,
                 "--only" => options.only = args.get(index + 1).cloned(),
                 "--game" => options.game = args.get(index + 1).cloned(),
@@ -383,311 +313,6 @@ fn parse_u32(text: &str) -> Option<u32> {
     match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => text.parse().ok(),
-    }
-}
-
-fn peek(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
-        return ExitCode::from(2);
-    };
-    let Some(path) = options.pkg else {
-        eprintln!("--pkg is required");
-        return ExitCode::from(2);
-    };
-    match pkg::identify(&path) {
-        Ok(info) => {
-            println!("{}", info.summary());
-            println!("  total size    {} bytes", info.total_size);
-            println!("  package key   rev {}", info.key_type);
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("cannot read the package: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn verify(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
-        return ExitCode::from(2);
-    };
-    let Some(path) = options.pkg else {
-        eprintln!("--pkg is required");
-        return ExitCode::from(2);
-    };
-    let mut package = match pkg::Pkg::open(&path) {
-        Ok(package) => package,
-        Err(error) => {
-            eprintln!("cannot open the package: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!("{}", package.info().summary());
-    if let Some(licence) = options.license.as_deref() {
-        match rif::Licence::read(licence) {
-            Ok(licence) => {
-                println!(
-                    "  licence       {} (title {})",
-                    licence.content_id, licence.title_id
-                );
-                if !package.info().title_id.is_empty()
-                    && licence.title_id != package.info().title_id
-                {
-                    eprintln!(
-                        "  warning       the licence is for {}, the package is {}",
-                        licence.title_id,
-                        package.info().title_id
-                    );
-                }
-            }
-            Err(error) => {
-                eprintln!("cannot read the licence: {error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-
-    let started = std::time::Instant::now();
-    match package.verify() {
-        Ok(report) => {
-            println!(
-                "  {} files, {} bytes decrypted ({:.1} s)",
-                report.files,
-                report.bytes,
-                started.elapsed().as_secs_f32()
-            );
-            println!(
-                "  PFS image     {}",
-                if report.pfs_image {
-                    "present — files.db and unicv.db verified"
-                } else {
-                    "missing or incomplete"
-                }
-            );
-            if report.problems.is_empty() {
-                println!("  result        consistent");
-                ExitCode::SUCCESS
-            } else {
-                for problem in &report.problems {
-                    eprintln!("  problem       {problem}");
-                }
-                ExitCode::FAILURE
-            }
-        }
-        Err(error) => {
-            eprintln!("verification failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn decrypt(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
-        return ExitCode::from(2);
-    };
-    let Some(path) = options.pkg else {
-        eprintln!("--pkg is required");
-        return ExitCode::from(2);
-    };
-    let mut package = match pkg::Pkg::open(&path) {
-        Ok(package) => package,
-        Err(error) => {
-            eprintln!("cannot open the package: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let info = package.info().clone();
-    println!("{}", info.summary());
-
-    let out = options.out.clone().unwrap_or_else(|| {
-        Paths::resolve()
-            .library
-            .join(if info.title_id.is_empty() {
-                "unknown"
-            } else {
-                &info.title_id
-            })
-            .join("pkg")
-    });
-
-    let licence_bytes = match options.license.as_deref() {
-        Some(path) => match std::fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                eprintln!("cannot read the licence ({error}): {}", path.display());
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-
-    let started = std::time::Instant::now();
-    let result = package.extract(
-        &out,
-        licence_bytes.as_deref(),
-        options.only.as_deref(),
-        |entry, size| {
-            if entry.size > 8 * 1024 * 1024 {
-                println!("  {:<44} {:>10} bytes", entry.name, size);
-            }
-        },
-    );
-    match result {
-        Ok(report) => {
-            println!(
-                "  {} files, {} folders, {} bytes → {} ({:.1} s)",
-                report.files,
-                report.dirs,
-                report.bytes,
-                out.display(),
-                started.elapsed().as_secs_f32()
-            );
-            if report.skipped > 0 {
-                println!("  {} entries skipped by --only", report.skipped);
-            }
-            if pfs::is_pfs_image(&out) {
-                println!(
-                    "  the tree is still PFS-encrypted: `divaxctl pfs --root {} --license <work.bin>`",
-                    out.display()
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("extraction failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn pfs_decrypt(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
-        return ExitCode::from(2);
-    };
-    let Some(root) = options.out else {
-        eprintln!("--root is required");
-        return ExitCode::from(2);
-    };
-    let Some(license_path) = options.license.as_deref() else {
-        eprintln!("--license (work.bin) is required");
-        return ExitCode::from(2);
-    };
-    let licence = match rif::Licence::read(license_path) {
-        Ok(licence) => licence,
-        Err(error) => {
-            eprintln!("cannot read the licence: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let out = root.join("decrypted");
-    let started = std::time::Instant::now();
-    match pfs::decrypt_tree(&root, &out, &licence.klicensee) {
-        Ok(report) => {
-            println!(
-                "  {} decrypted, {} copied, {} empty, {} folders, {} bytes ({:.1} s)",
-                report.decrypted,
-                report.copied,
-                report.empty,
-                report.dirs,
-                report.bytes,
-                started.elapsed().as_secs_f32()
-            );
-            println!("  → {}", out.display());
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("cannot decrypt the PFS: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn probe_self(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
-        return ExitCode::from(2);
-    };
-    let Some(path) = options.input else {
-        eprintln!("--file is required");
-        return ExitCode::from(2);
-    };
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(error) => {
-            eprintln!("cannot read: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match divax_container::self_format::probe(&raw) {
-        Ok(Some(header)) => {
-            println!("SELF · {}", path.display());
-            println!("  kind           {:?}", header.kind);
-            println!("  header version {}", header.version);
-            println!("  key revision   {}", header.key_revision);
-            println!("  sysver         {:#x}", header.sys_version);
-            println!("  header size    {:#x}", header.header_len);
-            println!("  ELF size       {} bytes", header.elf_size);
-            println!("  segment        {}", header.segments);
-            ExitCode::SUCCESS
-        }
-        Ok(None) => {
-            println!("{}: not a SELF (an ELF or another format)", path.display());
-            ExitCode::from(1)
-        }
-        Err(error) => {
-            eprintln!("cannot read: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn self_to_elf(args: &[String]) -> ExitCode {
-    let Some(options) = Options::parse(args) else {
-        return ExitCode::from(2);
-    };
-    let Some(source) = options.input else {
-        eprintln!("--file (eboot.bin / .suprx) is required");
-        return ExitCode::from(2);
-    };
-    let klicensee = match options.license.as_deref() {
-        Some(path) => match rif::Licence::read(path) {
-            Ok(licence) => Some(licence.klicensee),
-            Err(error) => {
-                eprintln!("cannot read the licence: {error}");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-    let target = options.out.unwrap_or_else(|| source.with_extension("elf"));
-
-    let started = std::time::Instant::now();
-    match divax_container::self_decrypt::decrypt_file(&source, &target, klicensee.as_ref()) {
-        Ok(elf) => {
-            println!(
-                "  {} byte ELF → {} ({:.1} s)",
-                elf.bytes.len(),
-                target.display(),
-                started.elapsed().as_secs_f32()
-            );
-            println!(
-                "  {} segments ({} compressed)",
-                elf.segments, elf.compressed_segments
-            );
-            println!(
-                "  SHA-256        {}",
-                if elf.digest_verified {
-                    "matches the SELF's own digest"
-                } else {
-                    "the SELF carries no digest (not verified)"
-                }
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("cannot decrypt the SELF: {error}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -919,41 +544,6 @@ fn json_string(text: &str) -> String {
     }
     out.push('"');
     out
-}
-
-/// `divaxctl keys <keys.txt or its folder> [--save]`: which keys a key file holds, never their
-/// values; `--save` adds them to the data folder's `keys.txt`.
-fn keys_command(args: &[String]) -> ExitCode {
-    use divax_container::keys::KeySet;
-    let save = args.iter().any(|a| a == "--save");
-    let Some(source) = args.iter().find(|a| !a.starts_with("--")) else {
-        eprintln!("usage: divaxctl keys <keys.txt or its folder> [--save]");
-        return ExitCode::FAILURE;
-    };
-    let source = Path::new(source);
-    let keys = match KeySet::from_path(source) {
-        Ok(keys) => keys,
-        Err(e) => {
-            eprintln!("cannot read {}: {e}", source.display());
-            return ExitCode::FAILURE;
-        }
-    };
-    println!("{}", keys.describe());
-    if save {
-        let to = Paths::resolve().root.join(divax_container::keys::FILE_NAME);
-        match divax_container::keys::add_to_file(source, &to) {
-            Ok(all) => println!("saved to {}\n{}", to.display(), all.describe()),
-            Err(e) => {
-                eprintln!("cannot write {}: {e}", to.display());
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    if keys.is_complete() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
 }
 
 fn doctor() -> ExitCode {

@@ -9,6 +9,3 @@ authors.workspace = true
 
 [dependencies]
 divax-loader = { path = "../divax-loader" }
-
-[dev-dependencies]
-divax-container = { path = "../divax-container" }

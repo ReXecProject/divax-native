@@ -4,55 +4,85 @@
 
 - A supported host OS: **macOS** (Apple Silicon, 13+), **Windows** (10/11, x86-64), or
   **Linux / Steam Deck** (x86-64, Vulkan 1.3).
-- Your own **decrypted game folder** for any supported title (*Project DIVA X* `PCSB01007`,
-  *F 2nd* `PCSB00554`, *f* `PCSB00419`), laid out like the application mount:
-  `sce_sys/param.sfo`, `eboot.elf` (or `exec/eboot.elf`), and the asset folders.
-- First-time internet access for toolchain setup (`rustup` / Microsoft C++ Build Tools /
-  Android NDK / `rust-src` as needed).
+- **Your own game files, already decrypted.** DivaX does not decrypt anything and does not accept
+  encrypted packages or an encrypted `eboot.bin`. Prepare the folder with the tools you normally
+  use; the result must look like the decrypted application mount:
+
+  ```text
+  <game folder>/
+  ├── sce_sys/
+  │   └── param.sfo
+  ├── eboot.elf            (or exec/eboot.elf)
+  ├── exec/
+  │   └── modules/*.elf    (optional decrypted modules)
+  └── ...                  (the rest of the game's files)
+  ```
+
+  The folder may be the application itself, or contain it under `app0/`. If the launcher reports
+  *invalid game files*, the folder is missing `sce_sys` or a decrypted `eboot.elf`.
+
+- First-time internet access for toolchain setup (`rustup`, Microsoft C++ Build Tools, Android NDK,
+  or `rust-src` as needed).
 - For **Xbox One UWP** packaging: a **Windows PC** with MSVC and the Windows 10/11 SDK
   (`makeappx.exe` and `signtool.exe`).
 
-DivaX does not unpack, decrypt or verify packages, and ships no keys or cryptographic code:
-prepare the folder with your own tools, then point the launcher (or `divaxctl`) at it.
+## Step 1: set up the components
 
-## Step 1: components (`divaxctl setup`)
+The launcher checks the local toolchain when it starts. You can also run `divaxctl setup`.
 
-The launcher checks the local toolchain status (`divax_core::toolchain::Status`):
-
-| Step | What happens |
+| Component | What happens |
 | :--- | :--- |
-| Native C/C++ build tools | Checks or installs Xcode Command Line Tools (macOS), Visual Studio C++ Build Tools (Windows), or uses bundled `rust-lld` + glibc stubs (Linux AppImage). |
+| Native C/C++ build tools | Checks or installs Xcode Command Line Tools (macOS), Visual Studio C++ Build Tools (Windows), or uses the bundled linker and stubs (Linux AppImage). |
 | Rust toolchain | Uses system Rust `>= 1.88` or installs a local `rustup` toolchain under `Toolchain/`. |
-| DivaX runtime | Stages the runtime source crates into `Toolchain/runtime` whenever `STAMP` changes. |
-| Rust packages | Runs `cargo fetch` (or uses vendored crates on Linux AppImage) so builds run offline afterwards. |
+| DivaX runtime | Copies the runtime source crates into `Toolchain/runtime` when they change. |
+| Rust packages | Runs `cargo fetch` (or uses vendored crates in the Linux AppImage) so builds work offline afterwards. |
 
-## Step 2: install from a folder
+## Step 2: install a decrypted folder
 
-`divaxctl install --assets <folder>` reads `sce_sys/param.sfo` for the title, copies the tree,
-recompiles the game's code and builds the native program. The launcher streams the same stages:
+From the launcher, open **Install**, choose the folder, and press **Install**. From the command
+line:
+
+```sh
+divaxctl install --assets <decrypted-folder>
+```
+
+The installer reads `sce_sys/param.sfo` for the title, copies the tree into the data folder,
+recompiles the game's code, and builds the native program.
 
 | # | Stage | What it does |
 | :--- | :--- | :--- |
-| 0 | Checking the folder | Reads `param.sfo`, finds `eboot.elf`, checks free disk space |
-| 4 | Recompiling | Statically translates ARMv7 Thumb-2 / VFP / NEON functions into Rust crates (`divax-analyze`, `divax-codegen`) |
-| 5 | Building (Rust) | Compiles the generated workspace with `cargo build --release --offline` |
-| 6 | Finishing | Installs the native binary, writes `install.toml`, and removes build temporaries |
-| 7 | Shader cache | Pre-compiles known shader variants for smooth startup |
+| 0 | Checking the files | Reads `param.sfo`, finds `eboot.elf`, checks free disk space |
+| 1 | Recompiling | Translates ARMv7 Thumb-2 / VFP / NEON functions into Rust crates |
+| 2 | Building (Rust) | Compiles the generated workspace with `cargo build --release --offline` |
+| 3 | Finishing | Places the native program, writes `install.toml`, and removes build temporaries |
+| 4 | Shader cache | Compiles known shader variants for a smooth first start |
 
-The folder may be the application itself or contain it under `app0/`, and the program may sit at
-the root (`eboot.elf`) or under `exec/` (`exec/eboot.elf`, `exec/modules/`).
-
-Use `divaxctl install --rebuild --game <divax|divaf2nd|divaf>` to rerun stages 4–7 after updating
-runtime crates, without touching the source folder.
+Use `divaxctl install --rebuild --game <divax|divaf2nd|divaf>` to recompile and rebuild an
+installed game after updating DivaX, without touching the original folder.
 
 ## Data folder layout
+
+| Platform | Location |
+| :--- | :--- |
+| macOS | `~/Library/Application Support/DivaX` |
+| Windows | `%LOCALAPPDATA%\DivaX` |
+| Linux | `$XDG_DATA_HOME/divax` (`~/.local/share/divax`) |
 
 ```text
 DivaX/
 ├── Game/<TitleId>/     app0/, exec/, bin/ (native executable), shaders/, install.toml
 ├── Saves/              per-game save data
-├── Backups/            automatic rolling save snapshots per Title ID
-├── Toolchain/          Rust, SDK caches, runtime source
-├── Logs/               runtime & install logs
-└── settings.toml       shared graphics, controls, and audio settings
+├── Backups/            automatic save snapshots per title
+├── Toolchain/          Rust and SDK caches, runtime source
+├── Logs/               runtime and install logs
+└── settings.toml       graphics, controls, and audio settings
 ```
+
+## Common problems
+
+| Message | Meaning |
+| :--- | :--- |
+| *Invalid game files* | The folder has no `sce_sys` or no decrypted `eboot.elf`. |
+| *No Rust toolchain* | Run `divaxctl setup` or open the launcher so it can install one. |
+| *Not enough disk space* | The installer needs a few GiB free for the generated workspace and build output. |
+| The native build failed | Check the last lines of the log in `Logs/`; the Rust error is shown there. |

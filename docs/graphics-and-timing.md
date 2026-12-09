@@ -45,7 +45,7 @@ Players choose **60 FPS**, **120 FPS**, or **Unlimited** (fixed at **60 Hz** on 
 
 ## Sound & movies
 
-- **Audio:** `divax_native::sound` (plus clean-room `sceNgs`/`sceAudioOut` HLE across the trilogy) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA/PipeWire, WASAPI, AAudio).
+- **Audio:** `divax_native::sound` (plus native `sceNgs`/`sceAudioOut` HLE across the trilogy) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA/PipeWire, WASAPI, AAudio).
 - **Video:** `sceAvcdec` routes H.264 Annex B streams to VideoToolbox (macOS), bundled H.264-only LGPL `libavcodec` (Linux), Media Foundation `CLSID_MSH264DecoderMFT` (Windows / Xbox One), or `AMediaCodec` (Android), reordering B-frames into display order (`avc_order`). On Vulkan, NV12/I420 frames go up as their planes and are converted to RGB8 by a full-screen pass on the GPU (BT.601/BT.709 studio swing), so no frame takes a CPU pass over its pixels.
 
   Hardware H.264 decode is used when the FFmpeg in use has the hwaccel: the H.264 decoder's hardware configurations are asked for VA-API first, then Quick Sync, the matching device is created and `get_format` asks for its frames; a decoder that refuses the stream falls back to the CPU automatically (`DIVAX_HW_VIDEO=0` forces the CPU). DivaX's bundled libavcodec is software-only, so a build with `--enable-vaapi` placed in `DIVAX_FFMPEG_DIR` or the game's `lib/ffmpeg-hw` folder is preferred over the system one (the Linux AppImage builds that pair into `usr/lib/ffmpeg-hw` whenever libva's headers are present, and falls back to its software pair where the driver cannot load it).

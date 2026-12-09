@@ -1,20 +1,20 @@
-//! `install`: everything between a PKG and a native program, in one command the launcher runs.
+//! `install`: a folder the user already decrypted, turned into a native program in one command.
 //!
-//! 0. check: identity from the plaintext header (European base game, required version), the
-//!    licence matches, the user's key file has the keys, enough disk space
-//! 1. extract: the package's files, still PFS-encrypted
-//! 2. pfs: the application tree decrypted with the licence's klicensee
-//! 3. self: `eboot.bin` and the guest modules to ELF
-//! 4. recompile: the code translated to a Rust workspace
-//! 5. build: that workspace compiled to a native program
-//! 6. finish: the program put in place, the manifest written, intermediates removed
-//! 7. shader cache: the program boots once without a window to keep the game's shader programs,
+//! DivaX does not decrypt anything. The folder must already hold plain files (for example the
+//! output of Vita3K's "Decrypt All SELF"): `sce_sys/`, `exec/eboot.elf`, optional `modules/*.elf`
+//! and the game assets.
+//!
+//! 0. check: the folder's `param.sfo`, its `eboot.elf`, enough disk space
+//! 1. recompile: the code translated to a Rust workspace
+//! 2. build: that workspace compiled to a native program
+//! 3. finish: the program put in place, the manifest written, intermediates removed
+//! 4. shader cache: the program boots once without a window to keep the game's shader programs,
 //!    and every known shader variant is compiled, so the first start does not stutter
 //!
 //! Progress goes to stdout as `@stage <i> <name>`, `@progress <i> <0..1> <text>`, then `@done` or
 //! `@error <text>`; everything else on stdout and stderr is a log line.
 
-use divax_container::sfo::{self, AppInfo};
+use divax_core::sfo::{self, AppInfo};
 use divax_core::Paths;
 use divax_core::game::{self, GameId, Installed, Layout};
 use divax_core::toolchain::{self, Toolchain};
@@ -30,7 +30,7 @@ pub struct Request {
     /// and the assets.
     pub assets: PathBuf,
     pub jobs: u32,
-    /// Only stages 4–7, from the decrypted files a previous install left.
+    /// Only stages 1–4, from the decrypted files a previous install left.
     pub rebuild: bool,
     /// Target game (`--game divax|divaf2nd`). Read from the folder's `param.sfo` when omitted.
     pub game: Option<GameId>,
@@ -208,15 +208,15 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
         }
     }
 
-    stage(4);
-    progress(4, 0.05, "analysing code");
+    stage(1);
+    progress(1, 0.05, "analysing code");
     let functions = crate::recompile::recompile(
         &layout.eboot(),
         Some(&layout.modules()),
         &layout.workspace,
         layout.game,
     )?;
-    progress(4, 1.0, &format!("{functions} functions translated to Rust"));
+    progress(1, 1.0, &format!("{functions} functions translated to Rust"));
     build(&cargo, &layout, request.jobs)?;
     finish(
         &layout,
@@ -235,7 +235,7 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
 /// Only the native build, from the workspace and manifest an earlier install left.
 fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
     let started = Instant::now();
-    stage(5);
+    stage(2);
     let previous: Installed = std::fs::read_to_string(&layout.manifest)
         .ok()
         .and_then(|t| toml::from_str(&t).ok())
@@ -245,25 +245,25 @@ fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
     }
     let cargo = toolchain(&Paths::resolve())?;
     // Translated again: which engine functions the native layer replaces may have changed.
-    stage(4);
-    progress(4, 0.05, "analysing code");
+    stage(1);
+    progress(1, 0.05, "analysing code");
     let functions = crate::recompile::recompile(
         &layout.eboot(),
         Some(&layout.modules()),
         &layout.workspace,
         layout.game,
     )?;
-    progress(4, 1.0, &format!("{functions} functions translated to Rust"));
+    progress(1, 1.0, &format!("{functions} functions translated to Rust"));
     build(&cargo, layout, request.jobs)?;
     finish(layout, previous, started)?;
     shader_cache(layout)
 }
 
-/// Stage 7: fill the shader cache with the installed program (`precache`). A failure here does not undo
+/// Stage 4: fill the shader cache with the installed program (`precache`). A failure here does not undo
 /// the install: the game then compiles its shaders as it meets them.
 fn shader_cache(layout: &Layout) -> Result<(), String> {
-    stage(7);
-    progress(7, 0.02, "starting the game without a window");
+    stage(4);
+    progress(4, 0.02, "starting the game without a window");
     let child = Command::new(layout.program())
         .arg("precache")
         .arg("--file")
@@ -280,7 +280,7 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
         Ok(c) => c,
         Err(e) => {
             eprintln!("precache: {e}");
-            progress(7, 1.0, "skipped");
+            progress(4, 1.0, "skipped");
             return Ok(());
         }
     };
@@ -290,13 +290,13 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
             let mut words = line.split_whitespace();
             match (words.next(), words.next(), words.next()) {
                 (Some("@programs"), Some(n), _) => {
-                    progress(7, 0.1, &format!("{n} shader programs found"));
+                    progress(4, 0.1, &format!("{n} shader programs found"));
                 }
                 (Some("@warm"), Some(done), Some(total)) => {
                     let (d, t): (f64, f64) =
                         (done.parse().unwrap_or(0.0), total.parse().unwrap_or(1.0));
                     progress(
-                        7,
+                        4,
                         0.15 + 0.85 * d / t.max(1.0),
                         &format!("compiling shaders {done}/{total}"),
                     );
@@ -308,7 +308,7 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
     }
     let _ = child.wait();
     progress(
-        7,
+        4,
         1.0,
         &match ready {
             Some(n) => format!("{n} shader variants ready"),
@@ -412,15 +412,15 @@ fn app_icon() -> Option<PathBuf> {
     icon.exists().then_some(icon)
 }
 
-/// 6. Put the program in place, write the manifest, remove the build tree.
+/// 3. Put the program in place, write the manifest, remove the build tree.
 fn finish(layout: &Layout, mut installed: Installed, started: Instant) -> Result<(), String> {
-    stage(6);
+    stage(3);
     let built = layout
         .workspace
         .join("target/release")
         .join(divax_core::toolchain::exe("divax"));
     place_app(layout, &built)?;
-    progress(6, 0.5, "program in place");
+    progress(3, 0.5, "program in place");
     let eboot = std::fs::read(layout.eboot()).map_err(|e| e.to_string())?;
     installed.eboot_sha256 = hex(&sha256(&eboot));
     installed.functions = std::fs::read_to_string(layout.workspace.join("functions.txt"))
@@ -432,7 +432,7 @@ fn finish(layout: &Layout, mut installed: Installed, started: Instant) -> Result
     // The build tree is several GiB and only the program is needed; the sources stay for a rebuild.
     let _ = std::fs::remove_dir_all(layout.workspace.join("target"));
     progress(
-        6,
+        3,
         1.0,
         &format!("done ({:.0} min)", started.elapsed().as_secs_f32() / 60.0),
     );
@@ -470,7 +470,7 @@ fn crate_count(cargo: &Toolchain, settings: &toolchain::BuildSettings, manifest:
 }
 
 fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
-    stage(5);
+    stage(2);
     let manifest = layout.workspace.join("Cargo.toml");
     // The runtime's lock file pins the crates setup fetched, so the build runs offline.
     let lock = layout.workspace.join("Cargo.lock");
@@ -492,7 +492,7 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
     if !settings.summary.is_empty() {
         eprintln!("building for {}", settings.summary);
     }
-    progress(5, 0.0, "counting dependencies");
+    progress(2, 0.0, "counting dependencies");
     let total = crate_count(cargo, &settings, &manifest);
     let mut command = cargo.cargo();
     command.arg("build");
@@ -516,7 +516,7 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
             if let Some(what) = line.strip_prefix("Compiling ") {
                 compiled += 1;
                 let name = what.split_whitespace().next().unwrap_or(what);
-                progress(5, (compiled as f64 / total as f64).min(0.97), name);
+                progress(2, (compiled as f64 / total as f64).min(0.97), name);
             } else if !line.is_empty() {
                 eprintln!("{line}");
                 tail.push(line);
@@ -530,7 +530,7 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
     if !status.success() {
         return Err(format!("The native build failed:\n{}", tail.join("\n")));
     }
-    progress(5, 1.0, "built");
+    progress(2, 1.0, "built");
     Ok(())
 }
 
@@ -543,7 +543,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `divaxctl install [--game divax|divaf2nd] --pkg <pkg> --license <work.bin> [--keys <file>] [--jobs N] [--rebuild]`.
+/// `divaxctl install --assets <decrypted folder> [--game divax|divaf2nd] [--jobs N] [--rebuild]`.
 pub fn command(args: &[String]) -> std::process::ExitCode {
     let value = |flag: &str| {
         args.iter()

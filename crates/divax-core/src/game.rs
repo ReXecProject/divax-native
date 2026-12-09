@@ -150,10 +150,7 @@ pub const GUEST_MODULES: &[&str] = &["libc", "libfios2"];
 /// Install stages and their share of the whole, for one progress bar. `divaxctl install` reports
 /// `@stage <index>` against this table.
 pub const INSTALL_STAGES: &[(&str, f32)] = &[
-    ("Checking the package", 1.0),
-    ("Extracting", 22.0),
-    ("Decrypting files", 18.0),
-    ("Decrypting the program", 2.0),
+    ("Checking the files", 1.0),
     ("Recompiling", 7.0),
     ("Building (Rust)", 48.0),
     ("Finishing", 2.0),

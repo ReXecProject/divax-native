@@ -693,12 +693,16 @@ pub fn runtime_source(paths: &Paths) -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DIVAX_RUNTIME") {
         return Some(PathBuf::from(dir));
     }
-    let copied = paths.components.join("runtime");
-    if copied.join("Cargo.toml").is_file() && runtime_current(paths) {
-        return Some(copied);
+    // A binary run from the source tree builds against that tree, not an older staged copy.
+    if let Some(dev) = development_runtime() {
+        return Some(dev);
     }
-    if bundled_runtime().is_none() {
-        return development_runtime();
+    if let Some(bundled) = bundled_runtime() {
+        let copied = paths.components.join("runtime");
+        if copied.join("Cargo.toml").is_file() && stamp(&copied) == stamp(&bundled) {
+            return Some(copied);
+        }
+        return Some(bundled);
     }
     None
 }

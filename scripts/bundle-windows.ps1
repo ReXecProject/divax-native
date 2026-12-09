@@ -48,6 +48,8 @@ Get-ChildItem crates -Directory | Where-Object Name -ne 'divax-ui' | ForEach-Obj
     robocopy $_.FullName $to /E /XD target tests /XF .DS_Store /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "copying $($_.Name) failed" }
 }
+robocopy assets (Join-Path $runtime 'assets') /E /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw 'copying assets failed' }
 (Get-Content Cargo.toml) | Where-Object { $_ -notmatch '"crates/divax-ui",' } |
     Set-Content -Encoding utf8 (Join-Path $runtime 'Cargo.toml')
 Copy-Item Cargo.lock $runtime

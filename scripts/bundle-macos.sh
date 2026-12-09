@@ -20,6 +20,7 @@ for c in crates/*/; do
   [ "$name" = "divax-ui" ] && continue
   rsync -a --exclude target --exclude tests --exclude .DS_Store "$c" "$stage/crates/$name/"
 done
+cp -R assets "$stage/assets"
 sed '/"crates\/divax-ui",/d' Cargo.toml > "$stage/Cargo.toml"
 cp Cargo.lock "$stage/Cargo.lock"
 cargo update --workspace --offline --quiet --manifest-path "$stage/Cargo.toml"

@@ -5,7 +5,7 @@ DivaX statically translates PS Vita ARMv7 machine code into standard Rust crates
 ## Inputs
 
 - `exec/eboot.elf`: decrypted main game executable (`PCSB01007`, `PCSB00554`, or `PCSB00419`).
-- `exec/modules/*.suprx`: decrypted bundled PS Vita user modules (`libc`, `libfios2`, `libsmart`, `libult`, etc.), translated identically so calls into bundled libraries become ordinary compiled Rust.
+- `exec/modules/*.elf`: decrypted bundled PS Vita user modules (`libc`, `libfios2`, `libsmart`, `libult`, etc.), translated identically so calls into bundled libraries become ordinary compiled Rust.
 
 The executable code is ARMv7 **Thumb-2** with **VFPv3** and **NEON**; ARM-mode import stubs resolve statically at link/load time.
 

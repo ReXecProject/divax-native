@@ -11,6 +11,7 @@ pub mod display;
 pub mod game;
 pub mod paths;
 pub mod resolution;
+pub mod sfo;
 pub mod toolchain;
 
 pub use config::{

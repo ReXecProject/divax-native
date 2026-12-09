@@ -211,12 +211,10 @@ impl Default for SaveSettings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct LibrarySettings {
-    /// Extra location the library scans for packages; empty means only the data folder.
+    /// Extra location the library scans for game folders; empty means only the data folder.
     pub extra_scan_dir: String,
     /// Folders the library never scans.
     pub ignored_dirs: Vec<String>,
-    /// The user's own key file (`key = value` lines), for the advanced SELF utilities.
-    pub keys_file: String,
     /// Active game selected in the launcher.
     pub selected_game: GameId,
 }

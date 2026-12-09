@@ -8,7 +8,6 @@
 //!   Toolchain/     what the installer needs and downloads (Rust)
 //!   Logs/          one log per install and per game session
 //!   settings.toml  the launcher's settings
-//!   keys.txt       the user's decryption keys
 //!   .build/        the generated Rust workspace (kept for rebuilds)
 //!   .vita/ux0/     the rest of the Vita's memory card (ux0:)
 //! ```
@@ -27,8 +26,6 @@ pub struct Paths {
     pub root: PathBuf,
     /// `settings.toml`.
     pub config: PathBuf,
-    /// `keys.txt`.
-    pub keys: PathBuf,
     /// The game's save data, mounted as `savedata0:`.
     pub saves: PathBuf,
     /// The rest of the Vita's memory card, mounted as `ux0:`.
@@ -72,7 +69,6 @@ impl Paths {
         let root = root.into();
         Self {
             config: root.join("settings.toml"),
-            keys: root.join("keys.txt"),
             saves: root.join("Saves"),
             ux0: root.join(".vita/ux0"),
             components: root.join("Toolchain"),
@@ -162,7 +158,6 @@ fn migrate_from(old: &Path, new: &Paths) -> std::io::Result<bool> {
     mv(old.join("builds"), &new.builds)?;
     mv(old.join("components"), &new.components)?;
     mv(old.join("logs"), &new.logs)?;
-    mv(old.join("keys.txt"), &new.keys)?;
     // Settings name files by their full path: the old root becomes the new one.
     if let Ok(text) = fs::read_to_string(old.join("config.toml")) {
         let (from, to) = (old.to_string_lossy(), new.root.to_string_lossy());
@@ -269,12 +264,11 @@ mod tests {
             "old save",
         );
         put("library/PCSB01007/install.toml", "x");
-        put("keys.txt", "k");
         put(
             "config.toml",
             &format!(
-                "keys-file = {}\n",
-                crate::toolchain::toml_string(&old.join("keys.txt").display().to_string())
+                "extra-scan-dir = {}\n",
+                crate::toolchain::toml_string(&old.join("library").display().to_string())
             ),
         );
         let new = Paths::from_root(base.join("DivaX"));
@@ -286,9 +280,11 @@ mod tests {
             "old save"
         );
         assert_eq!(read(new.library.join("PCSB01007/install.toml")), "x");
-        assert_eq!(read(new.keys.clone()), "k");
         let config: toml::Value = read(new.config.clone()).parse().unwrap();
-        assert_eq!(config["keys-file"].as_str().map(PathBuf::from), Some(new.keys.clone()));
+        assert_eq!(
+            config["extra-scan-dir"].as_str().map(PathBuf::from),
+            Some(new.root.join("library"))
+        );
         assert!(!old.exists(), "the old folder is left behind");
         std::fs::remove_dir_all(&base).ok();
     }

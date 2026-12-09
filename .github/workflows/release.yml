@@ -102,10 +102,10 @@ jobs:
         run: |
           cat > release-notes.md <<'NOTES'
           ### Highlights
-          - **PS Vita Project DIVA trilogy:** shared clean-room Vita runtime for *Project DIVA X* (`PCSB01007`), *Project DIVA F 2nd* (`PCSB00554`), and *Project DIVA f* (`PCSB00419`).
+          - **PS Vita Project DIVA trilogy:** shared Vita runtime for *Project DIVA X* (`PCSB01007`), *Project DIVA F 2nd* (`PCSB00554`), and *Project DIVA f* (`PCSB00419`).
           - **Cross-platform builds:** native **macOS** (Apple Silicon, Metal), **Windows** (x86-64, Direct3D 12 / 11), and **Linux / Steam Deck** (x86-64 AppImage, Vulkan 1.3), plus PC-driven **Android** APK packaging and **Xbox One (UWP)** pure Direct3D 12 `.msix` packaging (built from Windows).
           - **Steam Deck & universal controllers:** DualSense, DualShock 4, Xbox, Switch Pro / Joy-Con, Steam Deck (`xpad` + `hid-steam`), 8BitDo, GameSir, Backbone, and generic HID gamepads on Windows (XInput + `RawGameController`), macOS, Linux, and Android. (Xbox One stays strictly on its dedicated Xbox controller mapping.)
-          - **Strict clean-room implementation:** zero Sony SDK files, zero game assets, and zero embedded keys (`keys.txt` is user-supplied).
+          - **No proprietary files:** no Sony SDK files, no game assets, and no decryption code. You install from a game folder you already decrypted.
 
           > **Note:** Native **Windows** builds are attached below; building **Xbox One UWP (`.msix`)** packages requires running the launcher / `divaxctl install --xbone` on a **Windows PC** with MSVC and the Windows 10/11 SDK.
           NOTES

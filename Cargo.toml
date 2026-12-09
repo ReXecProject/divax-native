@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "crates/divax-core",
-    "crates/divax-container",
     "crates/divax-loader",
     "crates/divax-analyze",
     "crates/divax-rt",
@@ -37,7 +36,6 @@ slint = "1"
 slint-build = "1"
 divax-core = { path = "crates/divax-core" }
 divax-native = { path = "crates/divax-native", default-features = false }
-divax-container = { path = "crates/divax-container" }
 divax-loader = { path = "crates/divax-loader" }
 divax-analyze = { path = "crates/divax-analyze" }
 divax-rt = { path = "crates/divax-rt" }
@@ -53,11 +51,7 @@ divax-xbone = { path = "crates/platform/xbox/divax-xbone" }
 divax-gpu = { path = "crates/divax-gpu" }
 divax-gfx = { path = "crates/divax-gfx" }
 divax-input = { path = "crates/divax-input" }
-aes = "0.8"
-ctr = "0.9"
 flate2 = "1"
-hmac = "0.12"
-sha1 = "0.10"
 sha2 = "0.10"
 
 [profile.release]

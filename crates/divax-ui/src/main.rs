@@ -446,12 +446,11 @@ fn pad_family(launcher: &Launcher) -> PadFamily {
     }
 }
 
-/// The Controls page's rows, from the settings.
-/// Whether `path` holds a game the importer can read: `sce_sys` and `eboot.elf`, or
-/// `eboot.bin` (decrypted then with the licence and keys), under it or under `app0/`.
+/// Whether `path` holds a usable game folder: `sce_sys` and `eboot.elf`, under it or under
+/// `app0/` (with `exec/eboot.elf` accepted too).
 fn check_assets(path: &str) -> (i32, String) {
     if path.is_empty() {
-        return (0, "Choose the folder that holds sce_sys and eboot.elf (or eboot.bin).".into());
+        return (0, "Choose the folder that holds sce_sys and eboot.elf.".into());
     }
     let root = std::path::Path::new(path);
     if !root.is_dir() {
@@ -459,16 +458,13 @@ fn check_assets(path: &str) -> (i32, String) {
     }
     let roots = [root.to_path_buf(), root.join("app0")];
     let Some(app) = roots.iter().find(|dir| dir.join("sce_sys").is_dir()) else {
-        return (2, "No sce_sys folder: this is not a game's application folder.".into());
+        return (2, "Invalid game files: sce_sys and eboot.elf are required.".into());
     };
     let has_elf = app.join("eboot.elf").is_file() || root.join("exec/eboot.elf").is_file();
-    let has_self = app.join("eboot.bin").is_file();
     if has_elf {
         (1, "Decrypted game found.".into())
-    } else if has_self {
-        (1, "Encrypted eboot.bin found; the work.bin licence and keys decrypt it.".into())
     } else {
-        (2, "No eboot.bin or eboot.elf in this folder.".into())
+        (2, "Invalid game files: sce_sys and eboot.elf are required.".into())
     }
 }
 
@@ -1110,7 +1106,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     ui.set_installing(true);
     ui.set_install_error(SharedString::new());
     ui.set_install_progress(if rebuild {
-        game::overall_progress(5, 0.0)
+        game::overall_progress(2, 0.0)
     } else {
         0.0
     });

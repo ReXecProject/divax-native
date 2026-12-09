@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Hatsune Miku: Project DIVA X, Project DIVA F 2nd, and Project DIVA f as native programs for macOS, Windows, Linux (including Steam Deck), Android, and Xbox One (UWP).</strong><br>
-  Static ARMv7 Thumb-2 recompiler and clean-room native runtime in Rust. No emulator.
+  Static ARMv7 Thumb-2 recompiler and native Rust runtime. No emulator.
 </p>
 
 <p align="center">
@@ -25,30 +25,21 @@
 
 ---
 
-## Overview
+## What is DivaX Native?
 
-DivaX Native turns your own PS Vita copies of the *Hatsune Miku: Project DIVA* trilogy
-(*Project DIVA X*, *Project DIVA F 2nd*, and *Project DIVA f*) into native executables using one
-modular Rust core.
+DivaX Native runs the *Hatsune Miku: Project DIVA* trilogy on modern systems without an emulator.
+During installation it translates the game's ARMv7 Thumb-2, VFPv3, and NEON code into Rust,
+compiles that code for your computer, and links it against native graphics, audio, video, input,
+file, and threading backends.
 
-Instead of emulating ARM instructions at runtime, DivaX statically translates each game's ARMv7
-Thumb-2, VFPv3, and NEON code into Rust once during installation, compiles it for your target CPU,
-and links it directly against native platform backends for graphics, audio, video, files, threading,
-and controllers.
+The result is an ordinary native program: fast startup, high frame rates, high resolutions, and
+native controllers and audio devices.
 
-- **Native & clean-room:** zero Sony SDK headers, zero proprietary game code or assets, and zero
-  embedded decryption keys.
-- **Modular trilogy core:** one shared Vita OS layer and graphics/audio/input core with isolated
-  saves, backups, and shader caches per game (`game-divax` optional native fast paths are strictly
-  isolated to *Project DIVA X*).
-- **High resolution & high refresh rate:** integer scaling up to 6× (or 1080p on Xbox One), 60 FPS
-  menus, and 60 / 120 / unlimited FPS gameplay.
-- **Cross-platform launcher:** one Slint desktop app sets up toolchains, installs games, manages
-  per-game save backups, and packages Android APKs and Xbox One UWP `.msix` builds.
-
-> **Bring your own game files.** DivaX contains no copyrighted game data, firmware, or keys, and
-> does not decrypt anything: prepare a decrypted game folder with your own tools
-> ([Installing](docs/installing.md)).
+> [!IMPORTANT]
+> **You must provide your own game files, already decrypted.** DivaX Native does not include game
+> data or decryption code, and it cannot open encrypted packages or an encrypted
+> `eboot.bin`. Prepare a decrypted game folder with the tools you normally use, then install it
+> with DivaX. See [Installing](docs/installing.md).
 
 ---
 
@@ -70,34 +61,45 @@ and controllers.
 | **Windows** 10 / 11 · x86-64 | Direct3D 12 (D3D11 fallback) | WASAPI | Media Foundation | Native `.exe` build |
 | **Linux / Steam Deck** · x86-64 | Vulkan 1.3 | ALSA / PipeWire | FFmpeg (`libavcodec`, LGPL) | `.AppImage` |
 | **Android** 9+ · arm64 | Vulkan 1.1 (OpenGL ES 3.0 fallback) | AAudio | MediaCodec | Signed `.apk` built by the PC launcher |
-| **Xbox One (UWP)** · Dev Mode | **Pure Direct3D 12 only** | WASAPI (UWP) | Media Foundation | Signed `.msix` built from **Windows PC** |
+| **Xbox One (UWP)** · Dev Mode | Direct3D 12 | WASAPI (UWP) | Media Foundation | Signed `.msix` built from a **Windows PC** |
 
 > [!NOTE]
-> Native **Windows builds** are provided (`DivaX-Native-…-Windows.exe`), and building the
-> **Xbox One UWP (`xbone`) `.msix` package requires a Windows PC** with Microsoft C++ Build Tools
-> and the Windows 10/11 SDK (`makeappx.exe` and `signtool.exe`), alongside Rust nightly and
-> `rust-src`. See [Xbox One](docs/xbox-one.md).
+> Native **Windows builds** are provided. Building the **Xbox One UWP** `.msix` requires a Windows
+> PC with Microsoft C++ Build Tools and the Windows 10/11 SDK (`makeappx.exe`, `signtool.exe`),
+> plus Rust nightly and `rust-src`. See [Xbox One](docs/xbox-one.md).
+
+---
+
+## Features
+
+- **Native recompilation:** the game's code becomes Rust once, then runs as compiled native code.
+- **Three games, one runtime:** *Project DIVA X*, *F 2nd*, and *f* share the same native platform
+  layer, with separate saves, backups, and shader caches per title.
+- **High resolution and frame rate:** integer scaling on desktop, 60 FPS menus, and 60 / 120 /
+  unlimited FPS gameplay.
+- **Native controllers:** macOS `GameController`, Windows XInput + `RawGameController`, Linux
+  `evdev`, Android input, and Xbox One WinRT `Gamepad`.
+- **Desktop launcher:** sets up build tools, installs games, manages per-game saves and backups,
+  and builds Android APKs and Xbox One MSIX packages.
+- **Optional hardware video decoding:** VA-API on Linux, VideoToolbox on macOS, Media Foundation
+  on Windows, and MediaCodec on Android, with a software fallback.
 
 ---
 
 ## Controllers
 
-DivaX reads controllers natively without external wrappers:
-
-| Platform | Controller Backends | Supported Hardware |
+| Platform | Controller backends | Supported hardware |
 | :--- | :--- | :--- |
 | **macOS** | Apple `GameController` | DualSense, DualShock 4, Xbox, Switch Pro / Joy-Con, Steam Deck, 8BitDo, MFi, generic HID |
-| **Windows** | XInput + WinRT HID (`RawGameController`) | Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck (Steam Input or HID), 8BitDo, GameSir, generic USB/BT |
-| **Linux / Steam Deck** | Kernel `evdev` + `FF_RUMBLE` | Steam Deck (Game Mode `xpad` & Desktop Mode `hid-steam`), DualSense, DualShock 4, Xbox, Switch Pro, 8BitDo, generic HID |
-| **Android** | Activity input events + on-screen touch pad | Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck (BT), Backbone, Razer Kishi, GameSir, 8BitDo, generic HID |
-| **Xbox One (UWP)** | Dedicated Xbox-only WinRT `Gamepad` | Xbox One / Series controllers only (`LT` = Star, `RT` = Double Star, Xbox Impulse Triggers, `B` Dev Home guard) |
+| **Windows** | XInput + WinRT HID (`RawGameController`) | Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck, 8BitDo, GameSir, generic USB/Bluetooth |
+| **Linux / Steam Deck** | Kernel `evdev` + `FF_RUMBLE` | Steam Deck, DualSense, DualShock 4, Xbox, Switch Pro, 8BitDo, generic HID |
+| **Android** | Activity input events + touch pad | Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck (Bluetooth), Backbone, Razer Kishi, GameSir, 8BitDo, generic HID |
+| **Xbox One (UWP)** | WinRT `Gamepad` | Xbox One / Series controllers |
 
-On **Windows, macOS, Linux/Steam Deck, and Android**, buttons are matched by physical position
-and rebindable under **Controls**, with per-model rumble tuning (DualSense, DualShock 4, Xbox
-Series/One, Steam Deck, Switch Pro, 8BitDo, generic, phone). On **Xbox One**, input stays strictly
-on the dedicated Xbox One controller profile.
+On desktop, Android, and Steam Deck, buttons are matched by physical position and can be rebound
+under **Controls**. Rumble is tuned per controller model. Xbox One uses its dedicated Xbox profile.
 
-| Vita Input | Default Keyboard |
+| Vita input | Default keyboard |
 | :--- | :--- |
 | Cross · Circle · Square · Triangle | Z · X · A · S |
 | D-pad | Arrow keys |
@@ -113,21 +115,22 @@ on the dedicated Xbox One controller profile.
 ## Getting started
 
 1. **Download or build** the launcher for your OS (**macOS**, **Windows**, or **Linux**).
-2. **Set up build tools (`divaxctl setup`):** on first launch, the launcher configures Rust (`>= 1.88`)
-   and native C/C++ build tools automatically.
-3. **Prepare your files:** a **decrypted game folder** with `sce_sys`, `eboot.elf` (or
-   `exec/eboot.elf`) and the assets. DivaX performs no unpacking or decryption itself.
-4. **Install:** pick the game on the **Install** page and press **Install**. Static recompilation
+2. **Set up the build tools:** on first launch the launcher configures Rust (`>= 1.88`) and the
+   native C/C++ build tools. You can also run `divaxctl setup`.
+3. **Prepare your game folder:** it must already be decrypted and contain `sce_sys`,
+   `eboot.elf` (or `exec/eboot.elf`), and the game assets. Encrypted packages and `eboot.bin`
+   files are not accepted.
+4. **Install:** open the **Install** page, choose the folder, and press **Install**. Recompilation
    and shader pre-caching run once per game.
-5. **Target mobile or console (optional):**
-   - **Android:** in **Install → Android**, press **Build APK** and copy the signed APK to the
+5. **Optional targets:**
+   - **Android:** open **Install → Android**, press **Build APK**, and copy the signed APK to the
      phone ([Android](docs/android.md)).
-   - **Xbox One (Windows PC only):** in **Install → Xbox One (UWP)**, choose **Build MSIX** and
+   - **Xbox One (Windows PC only):** open **Install → Xbox One (UWP)**, press **Build MSIX**, and
      deploy to Xbox Dev Mode ([Xbox One](docs/xbox-one.md)).
 
 ---
 
-## Data folder layout
+## Data folder
 
 | Platform | Location |
 | :--- | :--- |
@@ -138,19 +141,19 @@ on the dedicated Xbox One controller profile.
 ```text
 DivaX/
 ├── Saves/              per-game save data (DivaX, DivaF2nd, DivaF)
-├── Backups/            automatic rolling save snapshots per Title ID
+├── Backups/            automatic save snapshots per title
 ├── Game/<TitleId>/     app0/, exec/, bin/ (native executable), shaders/, install.toml
-├── Toolchain/          Rust, Windows/Android/UWP SDK cache, runtime source
-├── Logs/               runtime & install logs
-└── settings.toml       shared graphics, controls, and audio settings
+├── Toolchain/          Rust and platform SDK caches, runtime source
+├── Logs/               runtime and install logs
+└── settings.toml       graphics, controls, and audio settings
 ```
 
 ---
 
 ## Building from source
 
-Requires Rust **1.88 or newer** (plus Rust nightly + `rust-src` when building Xbox One UWP packages
-on Windows).
+Requires Rust **1.88 or newer** (plus Rust nightly and `rust-src` for Xbox One UWP packages on
+Windows).
 
 ```sh
 git clone https://github.com/ReXecProject/divax-native.git
@@ -161,14 +164,14 @@ cd divax-native
 powershell -File scripts\bundle-windows.ps1 # Windows: target\windows\*-Windows.exe
 ```
 
-Or build and run `divaxctl` directly:
+Or build the command line tool and launcher directly:
 
 ```sh
 cargo build --release -p divax-cli -p divax-ui
 cargo test --workspace --release
 ```
 
-Install games from the command line:
+Install a game from the command line:
 
 ```sh
 ./target/release/divaxctl install --game divax --assets <decrypted-folder>
@@ -185,25 +188,21 @@ On Windows, package an installed game for Xbox One UWP:
 
 ## Documentation
 
-Full technical documentation lives in [docs/README.md](docs/README.md), covering the pipeline,
-recompiler verification, native runtime, graphics & timing, installation & keys, and every platform
-backend ([Windows](docs/windows.md), [Linux / Steam Deck](docs/linux.md),
+Full documentation is in [docs/README.md](docs/README.md): the recompilation pipeline, runtime,
+graphics and timing, installation, development, and every platform backend
+([Windows](docs/windows.md), [Linux / Steam Deck](docs/linux.md),
 [Android](docs/android.md), [Xbox One](docs/xbox-one.md)).
 
 ---
 
-## Clean-room policy & acknowledgements
+## Acknowledgements
 
-DivaX Native is developed under strict clean-room principles: zero Sony SDK code or headers, zero
-copyrighted game code or assets, and zero decryption keys are contained in this repository. Where
-system behaviour or public table layouts are documented, open-source references are cited by design
-only:
+DivaX Native is an independent project. Public documentation and open-source projects that helped
+shape the runtime and tooling include:
 
-- **[Vita3K](https://github.com/Vita3K/Vita3K)** (GPL-2.0): PS Vita OS behaviour, error codes, GXP
-  and PowerVR USSE ISA semantics.
+- **[Vita3K](https://github.com/Vita3K/Vita3K)** (GPL-2.0): PS Vita OS behaviour, error codes, and
+  PowerVR USSE shader semantics.
 - **[vitasdk](https://github.com/vitasdk)**: public system-library NID table and ELF/PRX formats.
-- **[TeamMolecule sceutils](https://github.com/TeamMolecule/sceutils)**: public PKG/PFS/SELF
-  container structure documentation.
 - **[vgmstream](https://github.com/vgmstream/vgmstream)**: HEVAG ADPCM filter coefficients.
 - **[Capstone](https://www.capstone-engine.org/)**: independent disassembler used to cross-check
   Thumb-2 / VFP / NEON decoding.
@@ -214,10 +213,10 @@ only:
 
 ---
 
-## Legal & Licence
+## Legal and licence
 
-DivaX Native is an independent project and is not affiliated with or endorsed by Sony Interactive
-Entertainment, SEGA, or Crypton Future Media. Use only with game copies and licences you legally
-own. All trademarks belong to their respective owners.
+DivaX Native is not affiliated with or endorsed by Sony Interactive Entertainment, SEGA, or Crypton
+Future Media. Use it only with game copies and licences you legally own. All trademarks belong to
+their respective owners.
 
 Licensed under [GPL-2.0-or-later](LICENSE).
