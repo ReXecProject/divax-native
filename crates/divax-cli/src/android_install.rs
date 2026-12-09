@@ -9,8 +9,7 @@ use divax_core::Paths;
 use divax_core::game::{GameId, Layout};
 use divax_core::toolchain::{self, Toolchain};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitCode};
 
 const TARGET: &str = "aarch64-linux-android";
 /// Android 9.
@@ -64,30 +63,6 @@ fn find_ndk(paths: &Paths) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.pop()
-}
-
-/// adb: DivaX's own `Toolchain/platform-tools`, `ANDROID_HOME/platform-tools`,
-/// `~/Android/platform-tools`, else from PATH.
-fn find_adb(paths: &Paths) -> Option<PathBuf> {
-    let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
-    let mut dirs = vec![paths.components.join("platform-tools")];
-    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(p) = std::env::var_os(var) {
-            dirs.push(PathBuf::from(p).join("platform-tools"));
-        }
-    }
-    if let Some(home) = std::env::home_dir() {
-        dirs.push(home.join("Android/platform-tools"));
-        dirs.push(home.join("Android/Sdk/platform-tools"));
-        dirs.push(home.join("Library/Android/sdk/platform-tools"));
-        dirs.push(home.join("AppData/Local/Android/Sdk/platform-tools"));
-    }
-    if let Some(path) = dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file()) {
-        return Some(path);
-    }
-    std::env::split_paths(&toolchain::search_path(None))
-        .map(|d| d.join(exe))
-        .find(|p| p.is_file())
 }
 
 /// Host OS tag as Google's `repository2-3.xml` spells it.
@@ -537,66 +512,6 @@ fn ensure_ndk(paths: &Paths) -> Result<PathBuf, String> {
     }
 }
 
-/// Find `adb`, or download Google's Android platform-tools into `paths.components/platform-tools`.
-fn ensure_adb(paths: &Paths) -> Result<PathBuf, String> {
-    if let Some(adb) = find_adb(paths) {
-        return Ok(adb);
-    }
-    let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
-    progress(0.82, "downloading Android platform-tools (adb)");
-    eprintln!("adb not found; downloading Google's platform-tools");
-    let xml = crate::setup::download_text(REPO_XML)?;
-    let arch = find_repo_archive(&xml, false, repo_host_os()).ok_or_else(|| {
-        format!(
-            "Could not find Android platform-tools for {} in Google's repository index.",
-            repo_host_os()
-        )
-    })?;
-    let filename = arch.url.rsplit('/').next().unwrap_or("platform-tools.zip");
-    let work = paths.components.join("platform-tools.partial");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let archive = work.join(filename);
-    if let Err(e) = crate::setup::download(&arch.url, &archive) {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(e);
-    }
-    if let Err(e) = verify_checksum(&archive, &arch.checksum) {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(e);
-    }
-    let extracted = work.join("extracted");
-    if let Err(e) = extract_archive(&archive, &extracted) {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err(e);
-    }
-    let src = if extracted.join("platform-tools").join(exe).is_file() {
-        extracted.join("platform-tools")
-    } else if extracted.join(exe).is_file() {
-        extracted.clone()
-    } else {
-        let _ = std::fs::remove_dir_all(&work);
-        return Err("Unpacked platform-tools did not contain adb.".into());
-    };
-    let dest = paths.components.join("platform-tools");
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&src, &dest)
-        .or_else(|_| divax_core::game::copy_tree(&src, &dest).map(|_| ()))
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
-    let _ = std::fs::remove_dir_all(&work);
-    let adb = dest.join(exe);
-    #[cfg(unix)]
-    if adb.is_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755));
-    }
-    if adb.is_file() {
-        Ok(adb)
-    } else {
-        Err(format!("{} was not found after unpacking platform-tools.", adb.display()))
-    }
-}
-
 /// The NDK's clang for `TARGET` at API `MIN_SDK`.
 fn ndk_clang(ndk: &Path) -> Result<(PathBuf, PathBuf), String> {
     let prebuilt = ndk.join("toolchains/llvm/prebuilt");
@@ -757,98 +672,6 @@ fn build(tc: &Toolchain, layout: &Layout, ndk: &Path, jobs: u32) -> Result<PathB
     }
 }
 
-struct Adb {
-    exe: PathBuf,
-    serial: Option<String>,
-}
-
-impl Adb {
-    fn command(&self) -> Command {
-        let mut c = Command::new(&self.exe);
-        if let Some(s) = &self.serial {
-            c.args(["-s", s]);
-        }
-        c
-    }
-
-    fn run(&self, args: &[&str]) -> Result<String, String> {
-        let out = self
-            .command()
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Could not run {}: {e}", self.exe.display()))?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() {
-            Ok(text)
-        } else {
-            Err(format!(
-                "adb {} failed: {}{}",
-                args.join(" "),
-                text.trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
-    }
-
-    fn shell(&self, line: &str) -> Result<String, String> {
-        self.run(&["shell", line])
-    }
-}
-
-/// Copy the game's files to `files/Game/<id>` in the app's folder. `adb push --sync` skips
-/// files the phone already has, so a second install only sends what changed.
-fn push_game(adb: &Adb, layout: &Layout, package: &str, id: &str) -> Result<(), String> {
-    let files = format!("/sdcard/Android/data/{package}/files");
-    let game = format!("{files}/Game/{id}");
-    // The app makes its own folder when it starts, so it owns it (folders made by adb first
-    // can be unreadable to the app on Android 11 and later).
-    let exists = || -> Result<bool, String> {
-        Ok(adb.shell(&format!("if [ -d {files} ]; then echo yes; fi"))?.trim() == "yes")
-    };
-    if !exists()? {
-        adb.shell(&format!(
-            "am start -W -n {package}/android.app.NativeActivity >/dev/null"
-        ))?;
-        let start = Instant::now();
-        while !exists()? {
-            if start.elapsed() > Duration::from_secs(15) {
-                return Err(format!("{files} did not appear: start the app once on the phone"));
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        adb.shell(&format!("am force-stop {package}"))?;
-    }
-    adb.shell(&format!("mkdir -p {game}/shaders"))?;
-    let mut sends: Vec<(PathBuf, String)> = vec![
-        (layout.exec.clone(), game.clone()),
-        (layout.app0.clone(), game.clone()),
-        (layout.manifest.clone(), game.clone()),
-    ];
-    // The shader cache, but not the PC's compiled pipelines.
-    for name in ["programs", "variants.jsonl"] {
-        let p = layout.shaders.join(name);
-        if p.exists() {
-            sends.push((p, format!("{game}/shaders")));
-        }
-    }
-    for (from, to) in sends {
-        eprintln!("copying {} to the phone", from.display());
-        let status = adb
-            .command()
-            .args(["push", "--sync"])
-            .arg(&from)
-            .arg(&to)
-            .stdin(Stdio::null())
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("Could not copy {} to the phone", from.display()));
-        }
-    }
-    Ok(())
-}
-
 /// The installed game's title id.
 fn title_id(layout: &Layout) -> String {
     let text = std::fs::read_to_string(&layout.manifest).unwrap_or_default();
@@ -943,50 +766,11 @@ fn install(args: &[String]) -> Result<(), String> {
         eprintln!("wrote {}", apk_path.display());
         println!("@apk {}", apk_path.display());
     }
-    if has("--no-phone") {
-        progress(1.0, "APK built");
-        return Ok(());
-    }
-
-    let adb = Adb {
-        exe: ensure_adb(&paths)?,
-        serial: value("--serial"),
-    };
-    progress(0.85, "checking connected phone");
-    let state = adb.run(&["get-state"])?;
-    if state.trim() != "device" {
-        return Err(format!("The phone is {}: connect it and allow USB debugging.", state.trim()));
-    }
-    let sdk: u32 = adb
-        .shell("getprop ro.build.version.sdk")?
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    let abis = adb.shell("getprop ro.product.cpu.abilist")?;
-    if sdk < MIN_SDK || !abis.contains("arm64-v8a") {
-        return Err(format!(
-            "This phone (Android API {sdk}, {}) cannot run it: it needs Android 9 and arm64.",
-            abis.trim()
-        ));
-    }
-    progress(0.88, "installing APK on the phone");
-    eprintln!("installing on the phone");
-    let path = apk_path.display().to_string();
-    adb.run(&["install", "-r", "--no-incremental", &path])?;
-    if !has("--no-data") {
-        progress(0.92, "copying game files to the phone");
-        push_game(&adb, &layout, &package, &id)?;
-    }
-    // A copy already running (one task) would only come to the front.
-    adb.shell(&format!("am force-stop {package}"))?;
-    adb.shell(&format!("am start -n {package}/android.app.NativeActivity"))?;
-    eprintln!("started {package}; its log: adb logcat -s DivaX");
-    progress(1.0, "installed on the phone");
+    progress(1.0, "APK built");
     Ok(())
 }
 
-/// `divaxctl install --android [--serial <adb serial>] [--jobs N] [--no-build] [--no-data]
-/// [--no-phone]`.
+/// `divaxctl install --android [--jobs N] [--no-build]`: a signed APK, nothing else.
 pub fn command(args: &[String]) -> ExitCode {
     match install(args) {
         Ok(()) => {

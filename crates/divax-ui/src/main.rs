@@ -113,6 +113,7 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_display(&ui, &launcher.settings.lock().unwrap(), &launcher.monitor_modes);
     refresh_library(&ui, &launcher);
     refresh_files(&ui, &launcher);
+    refresh_sources(&ui);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let (platform, api) = match std::env::consts::OS {
         "macos" => ("macOS", "Metal"),
@@ -311,6 +312,41 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    ui.on_pick_assets({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(folder) = desktop::choose_folder("Choose the decrypted game folder") {
+                let ui = weak.unwrap();
+                let (state, message) = check_assets(&folder.display().to_string());
+                ui.set_assets_path(folder.display().to_string().into());
+                ui.set_assets_state(state);
+                ui.set_assets_message(message.into());
+            }
+        }
+    });
+    ui.on_pick_pkg2zip({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(path) = desktop::choose_file("Choose pkg2zip", &[]) {
+                let ui = weak.unwrap();
+                ui.set_pkg2zip_state(1);
+                ui.set_pkg2zip_message("Ready".into());
+                ui.set_pkg2zip_path(path.display().to_string().into());
+            }
+        }
+    });
+    ui.on_pick_psvpfsparser({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(path) = desktop::choose_file("Choose psvpfsparser", &[]) {
+                let ui = weak.unwrap();
+                ui.set_parser_state(1);
+                ui.set_parser_message("Ready".into());
+                ui.set_parser_path(path.display().to_string().into());
+            }
+        }
+    });
+
     // ── Install ──────────────────────────────────────────────────────────────────────────────────
     ui.on_start_install({
         let weak = ui.as_weak();
@@ -331,10 +367,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let launcher = launcher.clone();
         move || {
             let ui = weak.unwrap();
-            let build = Build::Android {
-                data: true,
-                phone: false,
-            };
+            let build = Build::Android;
             start_install(&ui, &launcher, build);
         }
     });
@@ -343,7 +376,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let launcher = launcher.clone();
         move || {
             let ui = weak.unwrap();
-            let build = Build::Xbone { data: true };
+            let build = Build::Xbone;
             start_install(&ui, &launcher, build);
         }
     });
@@ -506,6 +539,73 @@ fn pad_family(launcher: &Launcher) -> PadFamily {
 }
 
 /// The Controls page's rows, from the settings.
+/// `name` in `PATH` (`.exe` on Windows), for the player's unpacking tools.
+fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&exe))
+        .find(|path| path.is_file())
+}
+
+/// Whether `path` holds a game the importer can read: `sce_sys` and `eboot.elf`, or
+/// `eboot.bin` (decrypted then with the licence and keys), under it or under `app0/`.
+fn check_assets(path: &str) -> (i32, String) {
+    if path.is_empty() {
+        return (0, "Choose the folder that holds sce_sys and eboot.elf (or eboot.bin).".into());
+    }
+    let root = std::path::Path::new(path);
+    if !root.is_dir() {
+        return (2, "This folder does not exist.".into());
+    }
+    let roots = [root.to_path_buf(), root.join("app0")];
+    let Some(app) = roots.iter().find(|dir| dir.join("sce_sys").is_dir()) else {
+        return (2, "No sce_sys folder: this is not a game's application folder.".into());
+    };
+    let has_elf = app.join("eboot.elf").is_file() || root.join("exec/eboot.elf").is_file();
+    let has_self = app.join("eboot.bin").is_file();
+    if has_elf {
+        (1, "Decrypted game found.".into())
+    } else if has_self {
+        (1, "Encrypted eboot.bin found; the work.bin licence and keys decrypt it.".into())
+    } else {
+        (2, "No eboot.bin or eboot.elf in this folder.".into())
+    }
+}
+
+/// Find the external tools in `PATH` once, and say so in their rows.
+fn refresh_sources(ui: &MainWindow) {
+    for (name, set_path, set_state, set_message) in [
+        (
+            "pkg2zip",
+            MainWindow::set_pkg2zip_path as fn(&MainWindow, SharedString),
+            MainWindow::set_pkg2zip_state as fn(&MainWindow, i32),
+            MainWindow::set_pkg2zip_message as fn(&MainWindow, SharedString),
+        ),
+        (
+            "psvpfsparser",
+            MainWindow::set_parser_path as fn(&MainWindow, SharedString),
+            MainWindow::set_parser_state as fn(&MainWindow, i32),
+            MainWindow::set_parser_message as fn(&MainWindow, SharedString),
+        ),
+    ] {
+        if let Some(found) = find_in_path(name) {
+            set_path(ui, found.display().to_string().into());
+            set_state(ui, 1);
+            set_message(ui, "Found in PATH".into());
+        } else {
+            set_state(ui, 0);
+            set_message(
+                ui,
+                format!("{name} was not found: install it and put it in PATH, or choose it").into(),
+            );
+        }
+    }
+    let assets = ui.get_assets_path().to_string();
+    let (state, message) = check_assets(&assets);
+    ui.set_assets_state(state);
+    ui.set_assets_message(message.into());
+}
+
 fn refresh_bindings(ui: &MainWindow, launcher: &Launcher) {
     let family = pad_family(launcher);
     let input = launcher.settings.lock().unwrap().input.clone();
@@ -1199,18 +1299,16 @@ enum Build {
     Install,
     /// Build the installed game again for this computer.
     Rebuild,
-    /// Build the installed game for Android: over adb (with `data` when asked), or APK only
-    /// (`phone == false`).
-    Android { data: bool, phone: bool },
-    /// Build a signed Xbox One UWP `.msix` package (with `data` embedded when asked).
-    Xbone { data: bool },
+    /// Build the installed game as a signed arm64 Android APK.
+    Android,
+    /// Build a signed Xbox One UWP `.msix` package (game files and DXBC always inside).
+    Xbone,
 }
 
 fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     let rebuild = build != Build::Install;
-    let android = matches!(build, Build::Android { .. });
-    let android_phone = matches!(build, Build::Android { phone: true, .. });
-    let xbone = matches!(build, Build::Xbone { .. });
+    let android = build == Build::Android;
+    let xbone = build == Build::Xbone;
     let Some(ctl) = divaxctl() else {
         toast(ui, "divaxctl was not found.".into());
         return;
@@ -1219,20 +1317,18 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     let game = s.library.selected_game;
     let mut command = Command::new(ctl);
     command.args(["install", "--game", game.spec().slug]);
-    if let Build::Android { data, phone } = build {
+    if android {
         command.arg("--android");
-        if !phone {
-            command.arg("--no-phone");
-        } else if !data {
-            command.arg("--no-data");
-        }
-    } else if let Build::Xbone { data } = build {
+    } else if xbone {
         command.arg("--xbone");
-        if !data {
-            command.arg("--no-data");
-        }
     } else if rebuild {
         command.arg("--rebuild");
+    } else if ui.get_source_mode() == 0 {
+        command.args(["--assets", ui.get_assets_path().as_ref()]);
+        let licence = s.library.license_for(game);
+        if !licence.is_empty() {
+            command.args(["--license", licence]);
+        }
     } else {
         command.args([
             "--pkg",
@@ -1240,6 +1336,18 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
             "--license",
             s.library.license_for(game),
         ]);
+        let pkg2zip = ui.get_pkg2zip_path().to_string();
+        let parser = ui.get_parser_path().to_string();
+        if !pkg2zip.is_empty() {
+            command.args(["--pkg2zip", &pkg2zip]);
+        }
+        if !parser.is_empty() {
+            command.args(["--psvpfsparser", &parser]);
+        }
+        let f00d = ui.get_f00d_arg().to_string();
+        if !f00d.is_empty() {
+            command.args(["--f00d", &f00d]);
+        }
     }
     if !s.library.keys_file.is_empty() && !android && !xbone {
         command.args(["--keys", &s.library.keys_file]);
@@ -1400,9 +1508,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                 None => {
                     ui.set_install_progress(1.0);
                     ui.set_stages(stage_rows(Some(usize::MAX), None, &details));
-                    let summary = if android_phone {
-                        "Installed on the phone.".to_string()
-                    } else if android {
+                    let summary = if android {
                         match &apk_path {
                             Some(p) => format!("APK ready: {p}"),
                             None => "APK ready.".to_string(),
@@ -1419,9 +1525,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                     refresh_library(ui, &launcher2);
                     toast(
                         ui,
-                        if android_phone {
-                            "Installed on the phone; it has started there.".to_string()
-                        } else if android {
+                        if android {
                             "APK built. Click Open next to APK to view it.".to_string()
                         } else if xbone {
                             "Signed Xbox One UWP MSIX built. Click Open next to MSIX to deploy to Xbox Dev Mode.".to_string()

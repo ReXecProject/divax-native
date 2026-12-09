@@ -106,7 +106,7 @@ on the dedicated Xbox One controller profile.
 | Left stick | I · J · K · L |
 | Star (scratch) | Space or Shift |
 | Touch screen | Mouse |
-| Full screen | F11 (`⌃⌘F` on macOS) |
+| Full screen | F11 (rebindable) |
 
 ---
 
@@ -115,13 +115,16 @@ on the dedicated Xbox One controller profile.
 1. **Download or build** the launcher for your OS (**macOS**, **Windows**, or **Linux**).
 2. **Set up build tools (`divaxctl setup`):** on first launch, the launcher configures Rust (`>= 1.88`)
    and native C/C++ build tools automatically.
-3. **Prepare your files:** place your European v1.00 `.pkg`, its matching `work.bin` licence, and
-   your external `keys.txt` together (or select them in the UI).
-4. **Install:** pick the game on the **Install** page, choose `.pkg` and `work.bin`, and click
-   **Install**. Static recompilation and shader pre-caching run once per game.
+3. **Prepare your files:** the default is a **decrypted game folder** (`sce_sys` and `eboot.elf`,
+   or `eboot.bin` together with `work.bin` and your `keys.txt`). For a package, select
+   **Package (.pkg)** and give the `.pkg` and its `work.bin`; DivaX then runs your own
+   `pkg2zip` and `psvpfsparser` (found in `PATH` or chosen in the UI) and passes your F00D
+   argument to `-f`. No Sony keys or services are part of DivaX.
+4. **Install:** pick the game on the **Install** page and press **Install**. Static recompilation
+   and shader pre-caching run once per game.
 5. **Target mobile or console (optional):**
-   - **Android:** in **Install → Android**, choose **Install over USB (adb)** or **Build APK only**
-     ([Android](docs/android.md)).
+   - **Android:** in **Install → Android**, press **Build APK** and copy the signed APK to the
+     phone ([Android](docs/android.md)).
    - **Xbox One (Windows PC only):** in **Install → Xbox One (UWP)**, choose **Build MSIX** and
      deploy to Xbox Dev Mode ([Xbox One](docs/xbox-one.md)).
 

@@ -2,14 +2,14 @@
 
 DivaX Native runs on **arm64 Android** devices (Android 9 / API 28 through Android 17 / API 37).
 Your PC compiles the game using the Android NDK, builds and signs the APK directly in Rust
-(`crates/divax-cli/src/apk.rs` — zero Java, Gradle, or Android SDK required), and pushes the game
-data over `adb`.
+(`crates/divax-cli/src/apk.rs` — zero Java, Gradle, or Android SDK required). Nothing is installed
+over a cable: you copy the finished APK to the phone yourself.
 
 ## Installing for Android
 
-From the launcher (**Install → Android**), choose **Install over USB (adb)** (with USB debugging
-enabled) or **Build APK only**. If the Android NDK or `adb` is missing, DivaX downloads and caches
-them automatically inside `Toolchain/`.
+In the launcher (**Install → Android**) press **Build APK**. The first build downloads Google's
+Android NDK for your operating system (Linux, macOS or Windows) and Rust's Android standard
+library into `Toolchain/` by itself; no `adb`, SDK manager or Java is involved.
 
 From the CLI:
 
@@ -18,13 +18,13 @@ divaxctl install --game divax --pkg <game.pkg> --license <work.bin>
 divaxctl install --android --game divax
 ```
 
-Useful flags: `--serial <id>`, `--jobs <n>`, `--no-build`, `--no-data`, `--no-phone`.
-The APK lands at `<build folder>/<TitleId>/android/divax.game.<titleid>.apk`.
-
-Inspect logs via `adb logcat -s DivaX`. Runtime overrides go into `env.txt` inside the app folder:
+Useful flags: `--jobs <n>`, `--no-build`.
+The APK lands at `<build folder>/<TitleId>/android/divax.game.<titleid>.apk`; copy it to the
+phone and open it there. Runtime overrides go into `env.txt` inside the app folder
+(`Android/data/divax.game.pcsb01007/files/env.txt`), which any file manager can create:
 
 ```sh
-adb shell 'echo DIVAX_LOG_FPS=1 > /sdcard/Android/data/divax.game.pcsb01007/files/env.txt'
+DIVAX_LOG_FPS=1
 ```
 
 ## Platform features

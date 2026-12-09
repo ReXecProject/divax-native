@@ -14,6 +14,7 @@
 //! Progress goes to stdout as `@stage <i> <name>`, `@progress <i> <0..1> <text>`, then `@done` or
 //! `@error <text>`; everything else on stdout and stderr is a log line.
 
+use divax_container::sfo::{self, AppInfo};
 use divax_container::{keys, pfs, pkg, rif};
 use divax_core::Paths;
 use divax_core::game::{self, GameId, Installed, Layout};
@@ -28,6 +29,13 @@ use divax_core::game::INSTALL_STAGES as STAGES;
 pub struct Request {
     pub pkg: PathBuf,
     pub license: PathBuf,
+    /// A folder of an already-decrypted game, used instead of a package.
+    pub assets: Option<PathBuf>,
+    /// External unpacking and decryption tools (never bundled: the player brings them).
+    pub pkg2zip: Option<PathBuf>,
+    pub psvpfsparser: Option<PathBuf>,
+    /// What `psvpfsparser -f` takes: the player's F00D cache file or endpoint.
+    pub f00d: Option<String>,
     pub jobs: u32,
     /// Only stages 4–7, from the decrypted files a previous install left.
     pub rebuild: bool,
@@ -74,6 +82,9 @@ pub fn install(request: &Request) -> Result<(), String> {
         let game = request.game.unwrap_or(GameId::DivaX);
         let layout = Layout::for_game(&paths, game);
         return rebuild(request, &layout);
+    }
+    if request.assets.is_some() || request.pkg2zip.is_some() {
+        return install_from_source(request, &paths);
     }
     let started = Instant::now();
 
@@ -186,6 +197,182 @@ pub fn install(request: &Request) -> Result<(), String> {
         started,
     )?;
     shader_cache(&layout)
+}
+
+/// A game from a decrypted folder, or from a package unpacked by `pkg2zip` and decrypted by
+/// `psvpfsparser` (the player's own tools; nothing of Sony's is in DivaX).
+fn install_from_source(request: &Request, paths: &Paths) -> Result<(), String> {
+    let started = Instant::now();
+    stage(0);
+    let cargo = toolchain(paths)?;
+    if !toolchain::developer_tools() {
+        return Err(if cfg!(target_os = "macos") {
+            "Apple's developer tools are missing. Open the launcher to set them up, or run `divaxctl setup`."
+        } else {
+            "No linker is set up. Open the launcher to set it up, or run `divaxctl setup`."
+        }
+        .into());
+    }
+
+    let mut staging: Option<PathBuf> = None;
+    let source = if let Some(folder) = &request.assets {
+        if !folder.is_dir() {
+            return Err(format!("{} is not a folder.", folder.display()));
+        }
+        folder.clone()
+    } else {
+        let pkg2zip = request
+            .pkg2zip
+            .as_ref()
+            .ok_or("--pkg2zip is needed to unpack a package")?;
+        let parser = request
+            .psvpfsparser
+            .as_ref()
+            .ok_or("--psvpfsparser is needed to decrypt a package")?;
+        if request.pkg.as_os_str().is_empty() || request.license.as_os_str().is_empty() {
+            return Err("A package needs both --pkg and --license".into());
+        }
+        let root = std::env::temp_dir().join(format!("divax-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        progress(0, 0.10, "extracting the package (pkg2zip)");
+        run_tool(pkg2zip, &["-x".into(), request.pkg.clone().into_os_string()], &root)?;
+        let extracted = single_dir(&root)?;
+        let package_dir = extracted.join("sce_sys/package");
+        std::fs::create_dir_all(&package_dir).map_err(|e| e.to_string())?;
+        std::fs::copy(&request.license, package_dir.join("work.bin"))
+            .map_err(|e| format!("Could not place work.bin: {e}"))?;
+        let decrypted = root.join("decrypted");
+        progress(0, 0.55, "decrypting the file system (psvpfsparser)");
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "-i".into(),
+            extracted.clone().into_os_string(),
+            "-o".into(),
+            decrypted.clone().into_os_string(),
+        ];
+        if let Some(f00d) = &request.f00d
+            && !f00d.is_empty()
+        {
+            args.push("-f".into());
+            args.push(f00d.into());
+        }
+        run_tool(parser, &args, &root)?;
+        if !decrypted.is_dir() {
+            return Err(format!("psvpfsparser wrote no {} folder.", decrypted.display()));
+        }
+        staging = Some(root);
+        decrypted
+    };
+
+    // The folder may be the application itself or hold it under `app0/`.
+    let app0_src = if source.join("app0/sce_sys").is_dir() {
+        source.join("app0")
+    } else {
+        source.clone()
+    };
+    if !app0_src.join("sce_sys").exists()
+        && !app0_src.join("eboot.bin").exists()
+        && !app0_src.join("eboot.elf").exists()
+    {
+        return Err(format!(
+            "{} does not look like a game folder (no sce_sys, eboot.bin or eboot.elf).",
+            app0_src.display()
+        ));
+    }
+    let game = request.game.unwrap_or(GameId::DivaX);
+    let layout = Layout::for_game(paths, game);
+    let info = std::fs::read(app0_src.join("sce_sys/param.sfo"))
+        .ok()
+        .and_then(|bytes| sfo::parse(&bytes).ok())
+        .map(|sfo| AppInfo::from_sfo(&sfo));
+    let pick = |value: Option<String>, fallback: String| value.filter(|v| !v.is_empty()).unwrap_or(fallback);
+    let title = pick(info.as_ref().map(|i| i.title.clone()), game.spec().title.to_string());
+    let title_id = pick(info.as_ref().map(|i| i.title_id.clone()), game.spec().title_id.to_string());
+    let version = info.as_ref().map(|i| i.app_version.clone()).unwrap_or_default();
+    let content_id = info.as_ref().map(|i| i.content_id.clone()).unwrap_or_default();
+    println!("{title} {title_id} · v{version}");
+
+    for dir in [
+        &layout.raw,
+        &layout.app0,
+        &layout.exec,
+        &layout.bin,
+        &layout.workspace,
+    ] {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+    }
+    let _ = std::fs::remove_file(&layout.manifest);
+    game::copy_tree(&app0_src, &layout.app0).map_err(|e| e.to_string())?;
+    let exec_src = source.join("exec");
+    if exec_src.join("eboot.elf").is_file() {
+        game::copy_tree(&exec_src, &layout.exec).map_err(|e| e.to_string())?;
+    } else {
+        if request.license.as_os_str().is_empty() {
+            return Err("This folder still holds an encrypted eboot.bin: point at a folder with exec/eboot.elf, or give the work.bin licence and your keys.".into());
+        }
+        let licence = rif::Licence::read(&request.license)
+            .map_err(|e| format!("Could not read the licence (work.bin): {e}"))?;
+        decrypt_selfs(&layout, &licence)?;
+    }
+    stage(4);
+    progress(4, 0.05, "analysing code");
+    let functions = crate::recompile::recompile(
+        &layout.eboot(),
+        Some(&layout.modules()),
+        &layout.workspace,
+        layout.game,
+    )?;
+    progress(4, 1.0, &format!("{functions} functions translated to Rust"));
+    build(&cargo, &layout, request.jobs)?;
+    finish(
+        &layout,
+        Installed {
+            title,
+            title_id,
+            content_id,
+            version,
+            ..Installed::default()
+        },
+        started,
+    )?;
+    if let Some(root) = staging {
+        let _ = std::fs::remove_dir_all(root);
+    }
+    shader_cache(&layout)
+}
+
+/// Run one of the player's tools in `cwd`, failing on a non-zero exit.
+fn run_tool(exe: &Path, args: &[std::ffi::OsString], cwd: &Path) -> Result<(), String> {
+    let out = Command::new(exe)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("Could not run {}: {e}", exe.display()))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} failed: {}",
+            exe.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// The one folder a tool wrote into `root`.
+fn single_dir(root: &Path) -> Result<PathBuf, String> {
+    let mut dirs = std::fs::read_dir(root)
+        .map_err(|e| format!("{}: {e}", root.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir());
+    let first = dirs.next().ok_or("pkg2zip wrote no folder")?;
+    if dirs.next().is_some() {
+        return Err("pkg2zip wrote more than one folder; clear the temporary folder and retry".into());
+    }
+    Ok(first)
 }
 
 /// Only the native build, from the workspace and manifest an earlier install left.
@@ -610,14 +797,19 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
     let license = value("--license")
         .or_else(|| Some(settings.library.license_for(fallback_game).to_string()).filter(|s| !s.is_empty()));
     let rebuild = args.iter().any(|a| a == "--rebuild");
-    let (pkg, license) = if rebuild {
-        (pkg.or(Some(String::new())), license.or(Some(String::new())))
+    let assets = value("--assets").map(PathBuf::from);
+    let pkg2zip = value("--pkg2zip").map(PathBuf::from);
+    let psvpfsparser = value("--psvpfsparser").map(PathBuf::from);
+    let f00d = value("--f00d");
+    let from_source = assets.is_some() || pkg2zip.is_some();
+    let (pkg, license) = if rebuild || from_source {
+        (pkg.unwrap_or_default(), license.unwrap_or_default())
     } else {
+        let (Some(pkg), Some(license)) = (pkg, license) else {
+            println!("@error --pkg and --license are required (or --assets <folder>)");
+            return std::process::ExitCode::from(2);
+        };
         (pkg, license)
-    };
-    let (Some(pkg), Some(license)) = (pkg, license) else {
-        println!("@error --pkg and --license are required");
-        return std::process::ExitCode::from(2);
     };
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
     let jobs = value("--jobs")
@@ -627,6 +819,10 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
     let request = Request {
         pkg: pkg.into(),
         license: license.into(),
+        assets,
+        pkg2zip,
+        psvpfsparser,
+        f00d,
         jobs,
         rebuild,
         game: if rebuild { Some(fallback_game) } else { game },

@@ -35,3 +35,17 @@ pub fn choose_file(prompt: &str, types: &[&str]) -> Option<PathBuf> {
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
+
+/// The macOS folder dialog, through AppleScript.
+pub fn choose_folder(prompt: &str) -> Option<PathBuf> {
+    let script = format!(
+        "POSIX path of (choose folder with prompt \"{}\")",
+        prompt.replace('"', "'")
+    );
+    let out = Command::new("osascript").args(["-e", &script]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}

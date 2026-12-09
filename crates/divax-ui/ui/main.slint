@@ -3,7 +3,7 @@
 // Every decision lives in Rust (`src/main.rs`, `divax-core`, `divaxctl install`); this file only
 // lays the state out and reports what the user clicked.
 
-import { Button, CheckBox, ComboBox, Slider, Switch, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Slider, Switch, ScrollView } from "std-widgets.slint";
 
 export struct StageRow {
     name: string,
@@ -468,6 +468,22 @@ export component MainWindow inherits Window {
     in-out property <bool> remove-saves;
 
     // Install
+    // Where the game comes from: a decrypted folder (default), or a package unpacked and
+    // decrypted by the player's own tools.
+    in-out property <int> source-mode: 0;
+    in property <string> assets-path;
+    in property <string> assets-message;
+    in property <int> assets-state;
+    in property <string> pkg2zip-path;
+    in property <string> pkg2zip-message;
+    in property <int> pkg2zip-state;
+    in property <string> parser-path;
+    in property <string> parser-message;
+    in property <int> parser-state;
+    in-out property <string> f00d-arg;
+    callback pick-assets();
+    callback pick-pkg2zip();
+    callback pick-psvpfsparser();
     in property <string> pkg-path;
     in property <string> pkg-message;
     in property <int> pkg-state;
@@ -860,7 +876,20 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 1: Section {
                         title: "Game files";
-                        FileRow {
+                        Segmented {
+                            options: ["Decrypted folder", "Package (.pkg)"];
+                            selected <=> root.source-mode;
+                        }
+                        if root.source-mode == 0: FileRow {
+                            label: "Game folder";
+                            hint: "A folder holding sce_sys and eboot.elf (or eboot.bin plus your work.bin and keys)";
+                            path: root.assets-path;
+                            message: root.assets-message;
+                            state: root.assets-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-assets(); }
+                        }
+                        if root.source-mode == 1: FileRow {
                             label: "Game package";
                             hint: "A .pkg file";
                             path: root.pkg-path;
@@ -869,7 +898,7 @@ export component MainWindow inherits Window {
                             enabled: !root.installing;
                             pick => { root.pick-pkg(); }
                         }
-                        FileRow {
+                        if root.source-mode == 1: FileRow {
                             label: "Licence";
                             hint: "work.bin or a .rif file";
                             path: root.license-path;
@@ -877,6 +906,38 @@ export component MainWindow inherits Window {
                             state: root.license-state;
                             enabled: !root.installing;
                             pick => { root.pick-license(); }
+                        }
+                        if root.source-mode == 1: FileRow {
+                            label: "pkg2zip";
+                            hint: "Found in PATH when installed; choose it otherwise";
+                            path: root.pkg2zip-path;
+                            message: root.pkg2zip-message;
+                            state: root.pkg2zip-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-pkg2zip(); }
+                        }
+                        if root.source-mode == 1: FileRow {
+                            label: "psvpfsparser";
+                            hint: "Found in PATH when installed; choose it otherwise";
+                            path: root.parser-path;
+                            message: root.parser-message;
+                            state: root.parser-state;
+                            enabled: !root.installing;
+                            pick => { root.pick-psvpfsparser(); }
+                        }
+                        if root.source-mode == 1: HorizontalLayout {
+                            spacing: 16px;
+                            Text {
+                                text: "F00D (-f)";
+                                color: Theme.text;
+                                width: 110px;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.f00d-arg;
+                                placeholder-text: "Your F00D cache file or endpoint (optional)";
+                            }
                         }
                         Divider { }
                         Check { state: root.keys-state; text: root.keys-message; }
@@ -897,7 +958,9 @@ export component MainWindow inherits Window {
                                 text: root.installed ? "Reinstall" : "Install";
                                 primary: true;
                                 min-width: 120px;
-                                enabled: !root.installing && !root.setting-up && !root.running && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1 && root.cargo-state == 1;
+                                enabled: !root.installing && !root.setting-up && !root.running && root.cargo-state == 1
+                                    && ((root.source-mode == 0 && root.assets-state == 1)
+                                        || (root.source-mode == 1 && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1));
                                 clicked => { root.start-install(); }
                             }
                             if root.installing: Action {

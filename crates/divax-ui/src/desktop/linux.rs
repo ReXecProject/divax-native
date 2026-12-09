@@ -56,3 +56,25 @@ pub fn choose_file(prompt: &str, types: &[&str]) -> Option<PathBuf> {
     }
     None
 }
+
+/// A folder dialog: zenity, else kdialog. None when cancelled or when neither is installed.
+pub fn choose_folder(prompt: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let mut zenity = Command::new("zenity");
+    zenity.args(["--file-selection", "--directory", "--title", prompt]);
+    let mut kdialog = Command::new("kdialog");
+    kdialog.args(["--title", prompt, "--getexistingdirectory", &home]);
+    for mut dialog in [zenity, kdialog] {
+        match dialog.stderr(Stdio::null()).output() {
+            Ok(out) => {
+                if !out.status.success() {
+                    return None;
+                }
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return (!path.is_empty()).then(|| PathBuf::from(path));
+            }
+            Err(_) => continue,
+        }
+    }
+    None
+}

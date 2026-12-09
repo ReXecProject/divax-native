@@ -185,9 +185,12 @@ fn help() {
          \x20   setup                            Get the developer tools, Rust, the runtime and its crates\n\
          \x20   install --pkg <.pkg> --license <work.bin> [--jobs <n>]\n\
          \x20                                    Decrypt, recompile, build and pre-cache the game\n\
+         \x20   install --assets <folder>        Build from an already-decrypted game folder\n\
+         \x20   install --pkg <pkg> --license <work.bin> --pkg2zip <bin> --psvpfsparser <bin>\n\
+         \x20       [--f00d <file|endpoint>]     Unpack and decrypt with the player's own tools\n\
          \x20   install --rebuild                Recompile and rebuild the installed game\n\
-         \x20   install --android [--serial <s>] Build the installed game for an arm64 Android phone\n\
-         \x20                                    (NDK), install it over adb and copy its files\n\
+         \x20   install --android [--jobs <n>]  Build the installed game as a signed arm64 APK\n\
+         \x20                                    (the NDK is downloaded and set up as needed)\n\
          \x20   install --xbone [--no-data]      Build a signed Xbox One UWP .msix package (btver2,\n\
          \x20                                    pure Direct3D 12, 1080p @ 60 FPS)\n\
          \x20   precache --file <eboot.elf> --app <app0> --modules <dir>\n\
