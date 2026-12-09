@@ -332,8 +332,25 @@ fn write(all: &mut Vec<Function>, out: &Path, game: GameId) -> std::io::Result<u
         &out.join("divax/Cargo.toml"),
         &format!(
             "[package]\nname = \"divax\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
-             [dependencies]\n{cli_dep}\n{deps}",
+             [dependencies]\n{cli_dep}\n{deps}\n\
+             [target.'cfg(windows)'.build-dependencies]\nwinresource = \"0.1\"\n",
         ),
+    )?;
+    // Windows: the DivaX Native logo as the game program's .exe icon, next to
+    // the launcher's own (`assets/icon.ico`, the same file the launcher embeds).
+    put(
+        &out.join("divax/build.rs"),
+        "fn main() {\n    \
+         #[cfg(windows)]\n    \
+         if std::env::var(\"CARGO_CFG_TARGET_OS\").as_deref() == Ok(\"windows\") {\n        \
+         let icon = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/icon.ico\");\n        \
+         println!(\"cargo::rerun-if-changed={icon}\");\n        \
+         winresource::WindowsResource::new().set_icon(icon).compile().expect(\"cannot embed the icon\");\n    \
+         }\n}\n",
+    )?;
+    std::fs::write(
+        out.join("divax/icon.ico"),
+        include_bytes!("../../../assets/icon.ico"),
     )?;
     let parts: String = members
         .iter()

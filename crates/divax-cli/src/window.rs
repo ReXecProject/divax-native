@@ -41,19 +41,18 @@ enum Event {
     Ended(u8),
 }
 
-/// The game's own icon (`sce_sys/icon0.png`), for the window and the taskbar.
-static ICON: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// The DivaX Native logo (`assets/logo.png`), shown for the window and the
+/// taskbar instead of the game's own `icon0.png`.
+static LOGO: &[u8] = include_bytes!("../../../assets/logo.png");
 
-/// Name the game's folder (`app0`), whose icon the window then shows.
-pub fn use_icon_of(app0: &Path) {
-    let _ = ICON.set(app0.join("sce_sys").join("icon0.png"));
-}
+/// Kept for callers that name the game's folder: the window icon is the
+/// embedded DivaX Native logo on every platform, not the game's `icon0.png`.
+pub fn use_icon_of(_app0: &Path) {}
 
-/// The window icon, if the game has one that can be read (macOS shows the app's icon instead).
+/// The window icon: the DivaX Native logo (macOS shows the app's icon instead).
 #[cfg(not(target_vendor = "uwp"))]
 fn game_icon() -> Option<winit::window::Icon> {
-    let file = std::fs::File::open(ICON.get()?).ok()?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
     let mut data = vec![0; reader.output_buffer_size()?];
