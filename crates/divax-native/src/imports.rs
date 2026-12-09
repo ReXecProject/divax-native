@@ -34,7 +34,7 @@ fn trace_refresh(lr: u32) {
     let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     let counts = COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     *counts.lock().unwrap_or_else(|e| e.into_inner()).entry(lr & !1).or_insert(0) += 1;
-    if n % 3000 == 0 {
+    if n % 200 == 0 {
         let mut v: Vec<(u32, u64)> = counts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
