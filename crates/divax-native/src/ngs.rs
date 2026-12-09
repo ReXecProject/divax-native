@@ -686,7 +686,47 @@ pub(crate) unsafe fn voice_unlock_params(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
+/// `DIVAX_TRACE_TIME=1`: NGS state/info callers by return address, delta
+/// top-8 every 2000 calls (the PV clock polls the BGM voice position here).
+fn trace_ngs(kind: u8, lr: u32) {
+    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_TIME").is_some()) {
+        return;
+    }
+    static COUNTS: OnceLock<Mutex<std::collections::HashMap<(u8, u32), u64>>> = OnceLock::new();
+    static PREV: OnceLock<Mutex<std::collections::HashMap<(u8, u32), u64>>> = OnceLock::new();
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let counts = COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    *counts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((kind, lr & !1))
+        .or_insert(0) += 1;
+    if n % 2000 == 0 {
+        let prev = PREV.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let cur = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<((u8, u32), u64)> = cur
+            .iter()
+            .map(|(k, c)| (*k, c.saturating_sub(p.get(k).copied().unwrap_or(0))))
+            .filter(|(_, d)| *d > 0)
+            .collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        let top: Vec<String> = v
+            .iter()
+            .take(8)
+            .map(|((kind, a), c)| format!("{kind}:{a:#010x}:{c}"))
+            .collect();
+        eprintln!("[ngs-trace] total={n} delta {}", top.join(" "));
+        *p = cur.clone();
+    }
+}
+
 pub(crate) unsafe fn voice_get_state_data(c: &mut Cpu, m: &mut GuestMemory) {
+    trace_ngs(1, c.r[14]);
     // sceNgsVoiceGetStateData(voice, module, pMem, uMemSize)
     let (voice, module, mem_ptr, mem_size) = (c.r[0], c.r[1], c.r[2], c.r[3]);
     if mem_ptr == 0 || mem_size == 0 {
@@ -727,6 +767,7 @@ pub(crate) unsafe fn voice_get_state_data(c: &mut Cpu, m: &mut GuestMemory) {
 }
 
 pub(crate) unsafe fn voice_get_info(c: &mut Cpu, m: &mut GuestMemory) {
+    trace_ngs(2, c.r[14]);
     // sceNgsVoiceGetInfo(voice, outInfo)
     let (voice, out) = (c.r[0], c.r[1]);
     if out != 0 {
