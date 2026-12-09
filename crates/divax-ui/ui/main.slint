@@ -435,7 +435,6 @@ export component MainWindow inherits Window {
 
     // Library
     in property <[GameEntry]> games;
-    in property <[string]> game-options: ["Project DIVA X", "Project DIVA F 2nd"];
     in-out property <int> selected-game: 0;
     in property <string> selected-game-title: "Project DIVA X";
     in property <string> selected-game-subtitle: "European release: PCSB01007, version 1.00.";
@@ -479,8 +478,7 @@ export component MainWindow inherits Window {
     in-out property <bool> rumble: true;
     in-out property <float> rumble-strength: 1.0;
     in property <[BindingRow]> bindings;
-    in property <string> pad-name;
-    in property <string> pad-family;
+    in property <bool> pad-connected: false;
     // The binding waiting for a press: its id, and 1 keyboard or 2 gamepad.
     in-out property <string> capture-id;
     in-out property <int> capture-device;
@@ -814,15 +812,45 @@ export component MainWindow inherits Window {
                         title: root.platform;
                         subtitle: "Install & Build";
                     }
-                    if root.page == 1: HorizontalLayout {
-                        alignment: start;
-                        Segmented {
-                            options: root.game-options;
-                            selected <=> root.selected-game;
-                            changed(i) => {
-                                if !root.installing && !root.running {
-                                    root.select-game(i);
+                    if root.page == 1 && root.games.length > 0: HorizontalLayout {
+                        spacing: 12px;
+                        for g[i] in root.games: Rectangle {
+                            horizontal-stretch: 1;
+                            height: 76px;
+                            border-radius: Theme.radius;
+                            background: i == root.selected-game ? Theme.raised : itouch.has-hover ? Theme.hover : Theme.surface;
+                            border-width: 1px;
+                            border-color: i == root.selected-game ? Theme.accent : Theme.line;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 4px;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    StatusDot {
+                                        y: 5px;
+                                        state: g.installed ? 1 : 0;
+                                    }
+                                    Text {
+                                        text: g.title;
+                                        color: Theme.text;
+                                        font-size: 14px;
+                                        font-weight: 650;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
                                 }
+                                Text {
+                                    text: g.title-id + " · " + (g.installed ? "Installed" : "Not installed");
+                                    color: i == root.selected-game ? Theme.accent : Theme.muted;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+                            itouch := TouchArea {
+                                mouse-cursor: pointer;
+                                enabled: !root.installing && !root.running;
+                                clicked => { root.select-game(i); }
                             }
                         }
                     }
@@ -1092,19 +1120,19 @@ export component MainWindow inherits Window {
                             spacing: 10px;
                             StatusDot {
                                 y: (parent.height - self.height) / 2;
-                                state: root.pad-name != "" ? 1 : 0;
+                                state: root.pad-connected ? 1 : 0;
                             }
                             VerticalLayout {
                                 spacing: 2px;
                                 Text {
-                                    text: root.pad-name != "" ? "Connected · " + root.pad-name : "No controller connected";
+                                    text: root.pad-connected ? "Controller connected" : "No controller connected";
                                     color: Theme.text;
                                     font-size: 13px;
                                     font-weight: 600;
                                 }
                                 Text {
-                                    text: root.pad-name != ""
-                                        ? root.pad-family + " layout"
+                                    text: root.pad-connected
+                                        ? "Set vibration strength below."
                                         : "Connect one over USB or Bluetooth.";
                                     color: Theme.muted;
                                     font-size: 12px;
@@ -1143,16 +1171,16 @@ export component MainWindow inherits Window {
                         Divider { }
                         SwitchRow {
                             label: "Vibration";
-                            hint: "Presses are felt on the controller: a light tick in menus; in songs 90% for notes, W arrow notes and Stars. DualSense, DualShock 4, Xbox, 8BitDo, Switch and other controllers with motors.";
+                            hint: "Presses are felt on the controller: a light tick in menus; in songs 90% for notes, W arrow notes and Stars.";
                             checked <=> root.rumble;
                             toggled => { root.settings-changed(); }
                         }
                         if root.rumble: HorizontalLayout {
                             spacing: 16px;
                             Text {
-                                text: "Strength";
+                                text: "Vibration strength";
                                 color: Theme.text;
-                                width: 110px;
+                                width: 150px;
                                 vertical-alignment: center;
                             }
                             Slider {

@@ -1521,7 +1521,7 @@ fn run_guest(args: &[String]) -> ExitCode {
                     _ => None,
                 })
         })
-        .unwrap_or(target_fps != 0 && target_fps <= 60 && saved.graphics.vsync);
+        .unwrap_or(saved.graphics.vsync);
 
     let mut config = divax_boot::Config::from_env();
     config.app0 = options.app.or(config.app0);

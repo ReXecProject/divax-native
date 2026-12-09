@@ -48,6 +48,9 @@ struct Launcher {
     capture: Mutex<(String, i32)>,
     /// The first connected controller: its name and family.
     pad: Mutex<Option<(String, PadFamily)>>,
+    /// The decrypted folder picked for each game, by `GameId::index`: one game's folder
+    /// must never stand in for another's.
+    assets: Mutex<[String; 3]>,
 }
 
 impl Launcher {
@@ -102,6 +105,7 @@ fn main() -> Result<(), slint::PlatformError> {
         shared: Mutex::new(Shared::default()),
         capture: Mutex::new((String::new(), 0)),
         pad: Mutex::new(None),
+        assets: Mutex::new([String::new(), String::new(), String::new()]),
     });
     let ui = MainWindow::new()?;
 
@@ -217,11 +221,15 @@ fn main() -> Result<(), slint::PlatformError> {
     // ── Files ────────────────────────────────────────────────────────────────────────────────────
     ui.on_pick_assets({
         let weak = ui.as_weak();
+        let launcher = launcher.clone();
         move || {
             if let Some(folder) = desktop::choose_folder("Choose the decrypted game folder") {
                 let ui = weak.unwrap();
-                let (state, message) = check_assets(&folder.display().to_string());
-                ui.set_assets_path(folder.display().to_string().into());
+                let game = launcher.selected_game();
+                let path = folder.display().to_string();
+                launcher.assets.lock().unwrap()[game.index()] = path.clone();
+                let (state, message) = check_assets(&path, game);
+                ui.set_assets_path(path.into());
                 ui.set_assets_state(state);
                 ui.set_assets_message(message.into());
             }
@@ -418,11 +426,18 @@ fn pad_family(launcher: &Launcher) -> PadFamily {
     }
 }
 
-/// Whether `path` holds a usable game folder: `sce_sys` and `eboot.elf`, under it or under
-/// `app0/` (with `exec/eboot.elf` accepted too).
-fn check_assets(path: &str) -> (i32, String) {
+/// Whether `path` holds a usable folder for `game`: `sce_sys` and `eboot.elf`, under it or
+/// under `app0/` (with `exec/eboot.elf` accepted too), and — when the folder's `param.sfo`
+/// names a title — that title is this game, not another one.
+fn check_assets(path: &str, game: GameId) -> (i32, String) {
     if path.is_empty() {
-        return (0, "Choose the folder that holds sce_sys and eboot.elf.".into());
+        return (
+            0,
+            format!(
+                "Choose the decrypted folder for {}.",
+                game.spec().short_title
+            ),
+        );
     }
     let root = std::path::Path::new(path);
     if !root.is_dir() {
@@ -432,6 +447,24 @@ fn check_assets(path: &str) -> (i32, String) {
     let Some(app) = roots.iter().find(|dir| dir.join("sce_sys").is_dir()) else {
         return (2, "Invalid game files: sce_sys and eboot.elf are required.".into());
     };
+    let detected = std::fs::read(app.join("sce_sys/param.sfo"))
+        .ok()
+        .and_then(|bytes| divax_core::sfo::parse(&bytes).ok())
+        .map(|sfo| divax_core::sfo::AppInfo::from_sfo(&sfo))
+        .and_then(|info| GameId::from_title_id(&info.title_id));
+    if let Some(other) = detected
+        && other != game
+    {
+        return (
+            2,
+            format!(
+                "This folder is {} ({}), not {}.",
+                other.spec().short_title,
+                other.spec().title_id,
+                game.spec().short_title
+            ),
+        );
+    }
     let has_elf = app.join("eboot.elf").is_file() || root.join("exec/eboot.elf").is_file();
     if has_elf {
         (1, "Decrypted game found.".into())
@@ -458,16 +491,7 @@ fn refresh_bindings(ui: &MainWindow, launcher: &Launcher) {
         })
         .collect();
     ui.set_bindings(ModelRc::new(VecModel::from(rows)));
-    match &*launcher.pad.lock().unwrap() {
-        Some((name, family)) => {
-            ui.set_pad_name(name.as_str().into());
-            ui.set_pad_family(family.name().into());
-        }
-        None => {
-            ui.set_pad_name(SharedString::new());
-            ui.set_pad_family(SharedString::new());
-        }
-    }
+    ui.set_pad_connected(launcher.pad.lock().unwrap().is_some());
 }
 
 /// Wait for a press for `id` (`device` 1 keyboard, 2 gamepad), or stop waiting (`device` 0).
@@ -654,12 +678,7 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
             }
         })
         .collect();
-    let options: Vec<SharedString> = GAMES
-        .iter()
-        .map(|g| format!("{} ({})", g.title, g.title_id).into())
-        .collect();
     ui.set_games(ModelRc::new(VecModel::from(entries)));
-    ui.set_game_options(ModelRc::new(VecModel::from(options)));
     ui.set_selected_game(selected.index() as i32);
     ui.set_selected_game_title(spec.title.into());
     ui.set_selected_game_subtitle(
@@ -734,9 +753,11 @@ fn toast(ui: &MainWindow, text: String) {
 
 // ── Files ────────────────────────────────────────────────────────────────────────────────────────
 
-fn refresh_files(ui: &MainWindow, _launcher: &Launcher) {
-    let assets = ui.get_assets_path().to_string();
-    let (state, message) = check_assets(&assets);
+fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
+    let game = launcher.selected_game();
+    let assets = launcher.assets.lock().unwrap()[game.index()].clone();
+    let (state, message) = check_assets(&assets, game);
+    ui.set_assets_path(assets.into());
     ui.set_assets_state(state);
     ui.set_assets_message(message.into());
 }
@@ -976,7 +997,13 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     } else if rebuild {
         command.arg("--rebuild");
     } else {
-        command.args(["--assets", ui.get_assets_path().as_ref()]);
+        let stored = launcher.assets.lock().unwrap()[game.index()].clone();
+        let assets = if stored.is_empty() {
+            ui.get_assets_path().to_string()
+        } else {
+            stored
+        };
+        command.args(["--assets", assets.as_str()]);
     }
     // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
     command.env("PATH", toolchain::search_path(None));
