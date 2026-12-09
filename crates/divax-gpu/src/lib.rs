@@ -20,7 +20,12 @@ pub use divax_vulkan::{Outcome, Overlay, Renderer, WindowLayer, frame_stats, on_
 #[cfg(target_os = "android")]
 pub use divax_vulkan::WarmRenderer;
 #[cfg(windows)]
-pub use divax_d3d12::{Outcome, Renderer, WindowLayer, on_presented, present_latency, stay_awake};
+pub use divax_d3d12::{
+    Outcome, Renderer, WindowLayer, on_presented, present_latency, reset_context, stay_awake,
+};
+
+#[cfg(not(windows))]
+pub fn reset_context() {}
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
 mod other;
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]

@@ -25,6 +25,8 @@ mod renderer;
 pub use compile::compile;
 #[cfg(windows)]
 pub use context::adapter_info;
+#[cfg(windows)]
+pub use context::reset as reset_context;
 #[cfg(all(windows, not(target_vendor = "uwp")))]
 pub use d3d11::adapter_info as adapter_info_d3d11;
 #[cfg(windows)]
@@ -62,6 +64,10 @@ mod dispatch {
 
         pub fn set_vsync(&self, on: bool) {
             self.0.set_vsync(on);
+        }
+
+        pub fn reset_swapchain(&mut self) {
+            self.0.reset_swapchain();
         }
     }
 
@@ -264,6 +270,13 @@ mod dispatch {
             match self {
                 Self::D3d12(l) => l.set_vsync(on),
                 Self::D3d11(l) => l.set_vsync(on),
+            }
+        }
+
+        pub fn reset_swapchain(&mut self) {
+            match self {
+                Self::D3d12(l) => l.reset_swapchain(),
+                Self::D3d11(l) => l.reset_swapchain(),
             }
         }
     }

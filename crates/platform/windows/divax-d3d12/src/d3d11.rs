@@ -263,6 +263,10 @@ impl WindowLayer11 {
         }
     }
 
+    pub fn reset_swapchain(&mut self) {
+        self.swapchain = None;
+    }
+
     fn vsync(&self) -> bool {
         self.vsync.load(Ordering::Relaxed)
     }

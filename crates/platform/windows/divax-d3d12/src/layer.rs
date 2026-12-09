@@ -123,6 +123,12 @@ impl WindowLayer {
         }
     }
 
+    /// Drop the swapchain (its device is gone after Xbox suspend/resume); the
+    /// next `ensure` makes a fresh one on the same window with the new device.
+    pub fn reset_swapchain(&mut self) {
+        self.swapchain = None;
+    }
+
     pub(crate) fn vsync(&self) -> bool {
         self.vsync.load(Ordering::Relaxed)
     }

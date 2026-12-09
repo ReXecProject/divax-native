@@ -528,7 +528,7 @@ struct Ready {
 }
 
 pub struct Renderer {
-    cx: &'static Context,
+    cx: Arc<Context>,
     shader_cache: Option<ShaderCache>,
     /// Compiled shaders (DXBC), by the hash of their HLSL: `<shader cache>/d3d12`.
     dxbc_dir: Option<std::path::PathBuf>,
@@ -822,7 +822,7 @@ impl Renderer {
         };
         let mut arenas = Vec::new();
         for i in 0..IN_FLIGHT {
-            arenas.push(Arena::new(cx, i as u32 * DESCRIPTORS_PER_FRAME)?);
+            arenas.push(Arena::new(&cx, i as u32 * DESCRIPTORS_PER_FRAME)?);
         }
         Ok(Self {
             cx,
@@ -892,14 +892,14 @@ impl Renderer {
         if self.done.is_some() {
             return;
         }
-        let cx = self.cx;
+        let cx = self.cx.clone();
         let Ok(waiter) = Waiter::new() else { return };
         let (send, receive) = std::sync::mpsc::channel::<(u64, u64)>();
         let started = std::thread::Builder::new()
             .name("divax-gpu-done".into())
             .spawn(move || {
                 for (value, index) in receive {
-                    if (0..10).any(|_| waiter.wait(cx, value, 200)) {
+                    if (0..10).any(|_| waiter.wait(&cx, value, 200)) {
                         f(index);
                     }
                 }
@@ -1223,7 +1223,7 @@ impl Renderer {
     /// Copy tightly packed `raw` (every face in turn) into `image`, through this frame's upload
     /// memory laid out as the GPU takes it (rows on 256 bytes).
     fn upload_image(&mut self, image: &Image, raw: &[u8], faces: usize) -> Result<(), String> {
-        let cx = self.cx;
+        let cx = self.cx.clone();
         // SAFETY: a plain query of a live resource.
         let desc = unsafe { image.resource.GetDesc() };
         let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); faces];
@@ -1245,7 +1245,7 @@ impl Renderer {
         }
         let (staging, at) = self
             .arena()
-            .space(cx, total as usize, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize)?;
+            .space(&cx, total as usize, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize)?;
         let face = raw.len() / faces;
         for f in 0..faces {
             let (layout, rows, row) = (layouts[f], rows[f] as usize, row_bytes[f] as usize);
@@ -1754,8 +1754,8 @@ impl Renderer {
 
     /// Bytes for this frame's commands.
     fn upload(&mut self, data: &[u8]) -> Result<(Buf, usize), String> {
-        let cx = self.cx;
-        self.arena().alloc(cx, data, 256)
+        let cx = self.cx.clone();
+        self.arena().alloc(&cx, data, 256)
     }
 
     /// A blob of the frame in this frame's memory: buffer and offset of `address`.
@@ -2031,10 +2031,10 @@ impl Renderer {
             .retain(|_, s| frame.index.saturating_sub(s.drawn) <= surface_life());
         self.frame += 1;
         self.bound = None;
-        let cx = self.cx;
+        let cx = self.cx.clone();
         let waited = std::time::Instant::now();
         let arena = &mut self.arenas[self.frame % IN_FLIGHT];
-        let (done, begun) = arena.reset(cx, &self.waiter);
+        let (done, begun) = arena.reset(&cx, &self.waiter);
         WAITS.0.store(waited.elapsed().as_micros() as u32, Ordering::Relaxed);
         if let (Some(i), Some(f)) = (done, self.completed) {
             f(i);
@@ -2048,7 +2048,7 @@ impl Renderer {
 
     /// Close the list being recorded and hand it to the GPU; the fence value it signals.
     fn execute(&mut self) -> Result<u64, String> {
-        let cx = self.cx;
+        let cx = self.cx.clone();
         let arena = &mut self.arenas[self.frame % IN_FLIGHT];
         if !arena.recording {
             return Err("no command list".into());
@@ -2419,7 +2419,7 @@ impl Renderer {
 
     /// Run `record` on a one-off list and wait for the GPU to finish it.
     fn one_off(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<(), String> {
-        let cx = self.cx;
+        let cx = self.cx.clone();
         // SAFETY: a one-off allocator and list, waited for before returning.
         unsafe {
             let allocator: ID3D12CommandAllocator = cx
@@ -2439,7 +2439,7 @@ impl Renderer {
                 queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("command list"))?)]);
                 queue.Signal(&cx.fence, value).map_err(err("fence"))?;
             }
-            self.waiter.wait(cx, value, INFINITE);
+            self.waiter.wait(&cx, value, INFINITE);
         }
         Ok(())
     }
@@ -2451,7 +2451,7 @@ impl Renderer {
         let half = s.desc.format != 0;
         let (w, h) = (texture.width, texture.height);
         self.finish();
-        let cx = self.cx;
+        let cx = self.cx.clone();
         // SAFETY: a plain query of a live resource.
         let desc = unsafe { texture.resource.GetDesc() };
         let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -2461,7 +2461,7 @@ impl Renderer {
             cx.device
                 .GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut layout), None, None, Some(&mut total));
         }
-        let out = buffer(cx, total as usize, D3D12_HEAP_TYPE_READBACK)?;
+        let out = buffer(&cx, total as usize, D3D12_HEAP_TYPE_READBACK)?;
         let before = texture.state.replace(D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.one_off(|list| {
             // SAFETY: a list being recorded; both resources live until the GPU is done.
@@ -2525,7 +2525,7 @@ impl Renderer {
 
     /// Record drawing surface `address` into the window's next back buffer, its shape kept.
     fn encode_present(&mut self, address: u32, layer: &mut WindowLayer) -> Result<(), String> {
-        let cx = self.cx;
+        let cx = self.cx.clone();
         let s = self.surfaces.get(&address).ok_or("no surface")?;
         let (texture, w, h) = (
             s.texture.clone(),
@@ -2536,7 +2536,7 @@ impl Renderer {
         if layer.needs_resize() {
             self.idle();
         }
-        let Some(sc) = layer.ensure(cx)? else {
+        let Some(sc) = layer.ensure(&cx)? else {
             return Ok(());
         };
         let (chain, waitable, ww, wh) = (sc.chain.clone(), sc.waitable, sc.width, sc.height);
@@ -2624,16 +2624,16 @@ impl Renderer {
 
     /// Wait until the GPU has done everything asked so far, releasing what frames held.
     fn idle(&mut self) {
-        let cx = self.cx;
+        let cx = self.cx.clone();
         for i in 0..IN_FLIGHT {
             // The arena being recorded keeps what it holds.
             if i == self.frame % IN_FLIGHT && self.arenas[i].recording {
                 if self.arenas[i].fence != 0 {
-                    self.waiter.wait(cx, self.arenas[i].fence, INFINITE);
+                    self.waiter.wait(&cx, self.arenas[i].fence, INFINITE);
                 }
                 continue;
             }
-            if let Some(index) = self.arenas[i].wait(cx, &self.waiter)
+            if let Some(index) = self.arenas[i].wait(&cx, &self.waiter)
                 && let Some(f) = self.completed
             {
                 f(index);
@@ -2659,8 +2659,8 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        let cx = self.cx;
-        self.waiter.wait(cx, self.signalled, 5000);
+        let cx = self.cx.clone();
+        self.waiter.wait(&cx, self.signalled, 5000);
         divax_gfx::shader_cache::flush_writes();
         for a in &mut self.arenas {
             a.held.clear();

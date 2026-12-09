@@ -112,6 +112,11 @@ pub(crate) enum Target {
     /// [`Target::Layer`].
     #[cfg_attr(not(any(target_os = "android", target_vendor = "uwp")), allow(dead_code))]
     Lost(Sender<()>),
+    /// Xbox suspend/resume: the console takes the GPU device away with the
+    /// suspension. The renderer drops its device and makes a fresh one (the
+    /// swapchain is remade on the same window), then acknowledges.
+    #[cfg_attr(not(target_vendor = "uwp"), allow(dead_code))]
+    ResetDevice(Sender<()>),
 }
 
 /// The player's keyboard bindings: key (winit's `KeyCode` name) → action id.
@@ -685,6 +690,9 @@ pub(crate) fn render_gpu(
                 Ok(Target::Lost(done)) => {
                     let _ = done.send(());
                 }
+                Ok(Target::ResetDevice(done)) => {
+                    let _ = done.send(());
+                }
                 Err(_) => return Ok(()),
             }
         },
@@ -701,6 +709,29 @@ pub(crate) fn render_gpu(
         .filter(|&n| n > 0)
         .unwrap_or(1);
     let mut ceiling_q = initial_scale_q;
+    // A present failed with a removed device (Xbox suspend took it): reset at
+    // the top of the next frame, as a ResetDevice message would.
+    let mut reset_pending = false;
+    macro_rules! reset_device {
+        ($renderer:ident, $layer:ident, $ceiling:expr, $direct:expr) => {{
+            $renderer.finish();
+            if let Some(l) = &mut $layer {
+                l.reset_swapchain();
+            }
+            drop($renderer);
+            divax_gpu::reset_context();
+            $renderer = divax_gpu::Renderer::new()?;
+            $renderer.set_scale_q($ceiling);
+            if let Some(dir) = crate::shader_cache_dir() {
+                $renderer.set_shader_cache(&dir);
+            }
+            if $direct {
+                $renderer.on_completed(divax_boot::capture::frame_done);
+            }
+            #[cfg(target_vendor = "uwp")]
+            divax_xbone::log::line("[xbone] GPU device recreated");
+        }};
+    }
     let mut pacer = Pacer::default();
     let mut last_made: Option<Instant> = None;
     // Keep 2 requested frames ahead so the guest records frame N+1 while frame N renders,
@@ -710,6 +741,11 @@ pub(crate) fn render_gpu(
         let Ok(mut live) = frames.recv() else {
             return Ok(());
         };
+        if reset_pending {
+            #[cfg(windows)]
+            reset_device!(renderer, layer, ceiling_q, direct);
+            reset_pending = false;
+        }
         // Frames that came while the last was drawn and shown (the display holds presents to its
         // rate; a song may run at 120 or 240) are drawn too, not shown: the game draws some
         // layers only when they change, and a frame left out lost them (a flickering header, a
@@ -747,6 +783,12 @@ pub(crate) fn render_gpu(
             }
         }
         for told in early.drain(..).chain(target.try_iter()) {
+            if let Target::ResetDevice(done) = told {
+                #[cfg(windows)]
+                reset_device!(renderer, layer, ceiling_q, direct);
+                let _ = done.send(());
+                continue;
+            }
             if let Target::Lost(done) = told {
                 // Nothing may still draw into the old window's images.
                 renderer.finish();
@@ -823,6 +865,12 @@ pub(crate) fn render_gpu(
             }
             if let Err(e) = presented {
                 notes.add(index, &e);
+                // The device is gone (Xbox suspend): rebuild it next frame
+                // instead of failing every present from here on.
+                #[cfg(windows)]
+                if e.contains("887A0005") || e.contains("887A0006") || e.contains("887A0007") {
+                    reset_pending = true;
+                }
                 continue;
             }
             outcome
@@ -930,6 +978,9 @@ fn loading_screen(
                 renderer.finish();
                 *layer = None;
                 let _ = gone.send(());
+            }
+            Target::ResetDevice(done) => {
+                let _ = done.send(());
             }
             Target::Size(width, height) => {
                 if let Some(layer) = layer.as_mut() {

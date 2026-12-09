@@ -158,6 +158,17 @@ pub fn main_with_game(
     code
 }
 
+/// Ask the render thread to drop the GPU device and make a fresh one (the
+/// console takes the old device away with a suspension), waiting briefly for
+/// the swap so the deferral completes only once nothing draws into it.
+fn reset_device(tell: &std::sync::mpsc::Sender<Target>) {
+    let (done, wait) = std::sync::mpsc::channel();
+    if tell.send(Target::ResetDevice(done)).is_ok() {
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+    }
+    divax_xbone::log::line("[xbone] GPU device reset requested");
+}
+
 /// Run the game behind Xbox One's UWP `CoreWindow` (`CoreApplication::Run`).
 pub fn run(
     options: WindowOptions,
@@ -271,9 +282,21 @@ pub fn run(
         WindowEvent::Suspending => {
             divax_native::sound::set_audible(false);
             divax_boot::devices::release_buttons();
+            // Pause a song in-game so its clock stops with the music while the
+            // process is frozen; in menus Start would confirm items, so leave
+            // those alone.
+            if divax_rt::system::song_playing() {
+                divax_boot::devices::press_button("start", true);
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    divax_boot::devices::press_button("start", false);
+                });
+            }
+            reset_device(&tell_events);
         }
         WindowEvent::Resuming => {
             divax_native::sound::set_audible(true);
+            reset_device(&tell_events);
         }
         WindowEvent::Closed => {
             let (done, wait) = std::sync::mpsc::channel();

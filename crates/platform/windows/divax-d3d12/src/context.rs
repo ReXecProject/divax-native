@@ -2,7 +2,7 @@
 //! `divax-vulkan`'s context. The adapter is the high-performance one (`DIVAX_GPU=<part of the
 //! name>` picks another); `DIVAX_D3D12_DEBUG=1` turns on the debug layer.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_ARCHITECTURE1,
@@ -69,17 +69,27 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-static CONTEXT: OnceLock<Result<Context, String>> = OnceLock::new();
+static CONTEXT: Mutex<Option<Result<Arc<Context>, String>>> = Mutex::new(None);
 
 /// The process's Direct3D 12 context, made the first time it is asked for.
-pub fn get() -> Result<&'static Context, String> {
-    CONTEXT
-        .get_or_init(|| {
-            // SAFETY: COM calls with valid arguments; failures are returned.
-            unsafe { Context::new() }
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+pub fn get() -> Result<Arc<Context>, String> {
+    let mut slot = CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        // SAFETY: COM calls with valid arguments; failures are returned.
+        *slot = Some(unsafe { Context::new() }.map(Arc::new));
+    }
+    match slot.as_ref().expect("just set") {
+        Ok(cx) => Ok(cx.clone()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// Drop the process context, so the next [`get`] makes a fresh device. Xbox One
+/// suspends the GPU context with the app; after resume the old device is gone
+/// (presenting on it fails and resources come back corrupt), so the host resets
+/// it there and every holder drops its old resources first.
+pub fn reset() {
+    *CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// The adapter Direct3D 12 uses, its memory and its zero-copy support, for `divaxctl gpu-check`.
