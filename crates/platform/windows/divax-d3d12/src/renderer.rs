@@ -1027,7 +1027,7 @@ impl Renderer {
             let mut resource: Option<ID3D12Resource> = None;
             device
                 .CreateCommittedResource(
-                    &heap(D3D12_HEAP_TYPE_DEFAULT),
+                    &heap(&self.cx, D3D12_HEAP_TYPE_DEFAULT),
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     state,

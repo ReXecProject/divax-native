@@ -122,7 +122,6 @@ pub fn storage_kind(path: &std::path::Path) -> StorageKind {
     }
     #[cfg(not(target_vendor = "uwp"))]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 
         #[repr(C)]
@@ -266,7 +265,6 @@ pub fn storage_kind(path: &std::path::Path) -> StorageKind {
         }
         // SAFETY: closes handle opened above.
         unsafe { CloseHandle(handle) };
-        let _ = OsStrExt::encode_wide;
         kind
     }
 }
