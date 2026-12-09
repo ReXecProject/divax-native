@@ -999,17 +999,11 @@ export component MainWindow inherits Window {
                             open => { root.open-path(root.android-apk-path); }
                         }
                     }
-                    if root.page == 1: Section {
+                    if root.page == 1 && root.platform == "Windows": Section {
                         title: "Xbox One UWP";
                         subtitle: root.installed
                             ? "Build " + root.selected-game-title + " for Xbox One Dev Mode (AMD Jaguar btver2, pure Direct3D 12, 1080p @ 60 FPS) as a signed .msix package. Required UWP tools are set up automatically."
                             : "Install " + root.selected-game-title + " on this computer first, then build a signed Xbox One UWP .msix package here.";
-                        if root.platform != "Windows": Text {
-                            text: "Xbox One UWP MSIX builds require Windows (MSVC + Windows SDK).";
-                            color: Theme.muted;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
