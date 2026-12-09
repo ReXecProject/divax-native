@@ -27,6 +27,10 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
 ] }
 
+# Xbox One UWP diagnostic log for shader-cache misses (the console has no stderr).
+[target.'cfg(all(windows, target_vendor = "uwp"))'.dependencies]
+divax-xbone.workspace = true
+
 # Direct3D 11 fallback & desktop power APIs are desktop-Windows only; Xbox One UWP is pure D3D12.
 [target.'cfg(all(windows, not(target_vendor = "uwp")))'.dependencies]
 windows = { version = "0.62", features = [

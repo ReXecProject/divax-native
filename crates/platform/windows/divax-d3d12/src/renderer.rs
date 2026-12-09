@@ -2697,6 +2697,20 @@ fn compile_dxbc(
     if let Some(code) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
         return Ok(code);
     }
+    // A miss recompiles with FXC here: free on a desktop, a visible hitch on Xbox
+    // One's Jaguar cores, where the cache is seeded from the package instead.
+    // Report the first misses so an incomplete embedded cache is obvious in logs.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MISSES: AtomicU64 = AtomicU64::new(0);
+        let n = MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 20 {
+            let msg = format!("shader cache miss {key:016x} ({profile}): compiling at runtime");
+            eprintln!("[d3d12] {msg}");
+            #[cfg(target_vendor = "uwp")]
+            divax_xbone::log::line(&format!("[xbone] {msg}"));
+        }
+    }
     let code = crate::compile::compile(&hlsl, &name, profile)?;
     if let Some(file) = file {
         let code = code.clone();

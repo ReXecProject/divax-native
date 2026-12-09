@@ -870,9 +870,13 @@ pub(crate) fn render_gpu(
         }
         // Menus, character select, transitions and movies stay at the native output resolution.
         // Only song gameplay lowers the internal scale when the GPU cannot hold 60 FPS, and
-        // climbs back once there is headroom again.
+        // climbs back once there is headroom again. On Xbox One the internal scale is locked
+        // to the native 1080p output: the console build holds its resolution and lets the
+        // frame rate vary instead of downscaling.
         let movie = divax_boot::video::playing();
-        let in_song = divax_rt::system::song_playing() && !movie;
+        let in_song = !cfg!(target_vendor = "uwp")
+            && divax_rt::system::song_playing()
+            && !movie;
         if !in_song {
             if renderer.scale_q() != ceiling_q {
                 eprintln!(
