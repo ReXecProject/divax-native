@@ -11,11 +11,44 @@ use crate::kernel::platform;
 
 /// `sceDisplayGetRefreshRate(float *out)` -> 0.
 unsafe fn display_get_refresh_rate(c: &mut Cpu, m: &mut GuestMemory) {
+    trace_refresh(c.r[14]);
     let hz = (platform().refresh_rate)();
     if c.r[0] != 0 {
         w32(m, c.r[0], hz.to_bits());
     }
     c.r[0] = 0;
+}
+
+/// `DIVAX_TRACE_REFRESH=1`: count `sceDisplayGetRefreshRate` calls by return
+/// address and report the busiest callers every 3000 calls, to learn which
+/// engine clocks query the refresh rate (and how often) per game.
+fn trace_refresh(lr: u32) {
+    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_REFRESH").is_some()) {
+        return;
+    }
+    static COUNTS: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let counts = COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    *counts.lock().unwrap_or_else(|e| e.into_inner()).entry(lr & !1).or_insert(0) += 1;
+    if n % 3000 == 0 {
+        let mut v: Vec<(u32, u64)> = counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, c)| (*k, *c))
+            .collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        let top: Vec<String> = v
+            .iter()
+            .take(8)
+            .map(|(a, c)| format!("{a:#010x}:{c}"))
+            .collect();
+        eprintln!("[refresh-trace] total={n} top {}", top.join(" "));
+    }
 }
 
 /// `sceDisplaySetFrameBuf(const SceDisplayFrameBuf *pParam, int sync)` -> 0.
