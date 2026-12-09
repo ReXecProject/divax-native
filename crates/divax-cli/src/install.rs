@@ -543,6 +543,16 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Cores to build with: every core but one, capped by RAM so small machines do not swap.
+fn default_jobs() -> u32 {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
+    let free = cores.saturating_sub(1).max(1);
+    // One generated crate plus rustc's buffers is about 2 GiB at peak.
+    let memory = divax_core::toolchain::memory_bytes().unwrap_or(8 << 30);
+    let by_memory = (memory / (2 << 30)).max(1) as u32;
+    free.min(by_memory).max(1)
+}
+
 /// `divaxctl install --assets <decrypted folder> [--game divax|divaf2nd] [--jobs N] [--rebuild]`.
 pub fn command(args: &[String]) -> std::process::ExitCode {
     let value = |flag: &str| {
@@ -569,11 +579,9 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
         println!("@error --assets <folder> is required (or --rebuild)");
         return std::process::ExitCode::from(2);
     }
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
     let jobs = value("--jobs")
         .and_then(|v| v.parse().ok())
-        // Generated crates take ~1.5 GiB each to optimise; half the cores keeps 8 GiB machines safe.
-        .unwrap_or((cores / 2).max(1));
+        .unwrap_or_else(default_jobs);
     let request = Request {
         assets: assets.unwrap_or_default(),
         jobs,

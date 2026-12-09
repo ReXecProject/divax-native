@@ -398,34 +398,15 @@ impl Loop {
         if self.surface.is_some() { self.screen } else { (0, 0) }
     }
 
-    /// Let the window's buffers be about the game's size and the display scale them to the
-    /// screen: the GPU then draws the picture and the controls over 0.6 million pixels instead
-    /// of the screen's 2.4 million (a 2257 × 1080 phone), for nothing a player sees at 1x. The
-    /// game fills the buffers on one side whatever the screen's shape ([`window::fitted_buffers`]).
-    /// Returns the buffers' size. `DIVAX_SCALE` above 1 or `DIVAX_SCREEN_BUFFERS=1` keeps the
-    /// screen's size.
+    /// The window buffers use the screen's own pixels, so menus render natively.
     fn fit_buffers(&mut self) -> (u32, u32) {
         let Some(surface) = &self.surface else {
             return (0, 0);
         };
-        // The window's own size comes back once the buffers' is cleared.
         let _ = surface.0.set_buffers_geometry(0, 0, None);
         let (w, h) = (surface.0.width().max(0) as u32, surface.0.height().max(0) as u32);
         self.screen = (w, h);
-        let full = std::env::var("DIVAX_SCALE").is_ok_and(|v| v.parse::<u32>().is_ok_and(|n| n > 1))
-            || std::env::var_os("DIVAX_SCREEN_BUFFERS").is_some_and(|v| v != "0");
-        let game = (divax_core::resolution::VITA_WIDTH, divax_core::resolution::VITA_HEIGHT);
-        let (bw, bh) = window::fitted_buffers((w, h), game);
-        if full || (bw, bh) == (w, h) {
-            return (w, h);
-        }
-        match surface.0.set_buffers_geometry(bw as i32, bh as i32, None) {
-            Ok(()) => (bw, bh),
-            Err(e) => {
-                eprintln!("[android] buffers stay the screen's size: {e}");
-                (w, h)
-            }
-        }
+        (w, h)
     }
 
     fn main(&mut self, event: Main) {

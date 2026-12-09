@@ -582,7 +582,6 @@ impl Data<'_> {
 struct ShowShaders {
     vs: ID3D11VertexShader,
     ps_show: ID3D11PixelShader,
-    ps_back: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     blend: ID3D11BlendState,
     raster: ID3D11RasterizerState,
@@ -1906,7 +1905,6 @@ impl Renderer11 {
         if self.show.is_none() {
             let vcode = self.compile(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex)?;
             let fcode = self.compile(wgsl::SHOW, "fshow", naga::ShaderStage::Fragment)?;
-            let bcode = self.compile(wgsl::SHOW, "fback", naga::ShaderStage::Fragment)?;
             let blend = self.blend_state(None)?;
             let raster = self.raster_state(0)?;
             let depth = self.depth_state(None)?;
@@ -1922,11 +1920,6 @@ impl Renderer11 {
                     .device
                     .CreatePixelShader(&fcode, None, Some(&mut ps_show))
                     .map_err(err("fshow"))?;
-                let mut ps_back = None;
-                self.cx
-                    .device
-                    .CreatePixelShader(&bcode, None, Some(&mut ps_back))
-                    .map_err(err("fback"))?;
                 let sdesc = D3D11_SAMPLER_DESC {
                     Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                     AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -1944,7 +1937,6 @@ impl Renderer11 {
                 ShowShaders {
                     vs: vs.ok_or("vshow")?,
                     ps_show: ps_show.ok_or("fshow")?,
-                    ps_back: ps_back.ok_or("fback")?,
                     sampler: sampler.ok_or("show sampler")?,
                     blend,
                     raster,
@@ -1970,8 +1962,8 @@ impl Renderer11 {
             return Ok(());
         };
         let (ww, wh) = (f64::from(sc.width), f64::from(sc.height));
-        let fit = divax_gfx::screen::fit();
-        let rect = divax_gfx::screen::place(fit, (w, h), (ww, wh));
+        // The game picture always fills the output surface.
+        let rect = [0.0, 0.0, ww, wh];
         let ctx = &cx.immediate;
         // SAFETY: live swapchain RTV, shaders, and source texture SRV.
         unsafe {
@@ -1986,30 +1978,6 @@ impl Renderer11 {
             // `wgsl::SHOW`: binding 0 = texture (t0), binding 1 = sampler (s1).
             ctx.PSSetShaderResources(0, Some(std::slice::from_ref(&texture.srv)));
             ctx.PSSetSamplers(1, Some(&[Some(show.sampler.clone())]));
-            if fit == divax_gfx::screen::Fit::Ambient {
-                let bars = divax_gfx::screen::bars(rect, (ww, wh));
-                if !bars.is_empty() {
-                    let zoom = divax_gfx::screen::place(divax_gfx::screen::Fit::Zoom, (w, h), (ww, wh));
-                    ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                        TopLeftX: zoom[0] as f32,
-                        TopLeftY: zoom[1] as f32,
-                        Width: zoom[2] as f32,
-                        Height: zoom[3] as f32,
-                        MinDepth: 0.0,
-                        MaxDepth: 1.0,
-                    }]));
-                    ctx.PSSetShader(&show.ps_back, None);
-                    for [bx, by, bw, bh] in bars {
-                        ctx.RSSetScissorRects(Some(&[RECT {
-                            left: bx as i32,
-                            top: by as i32,
-                            right: (bx + bw) as i32,
-                            bottom: (by + bh) as i32,
-                        }]));
-                        ctx.Draw(3, 0);
-                    }
-                }
-            }
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: rect[0] as f32,
                 TopLeftY: rect[1] as f32,

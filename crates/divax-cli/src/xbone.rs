@@ -123,7 +123,6 @@ pub fn main_with_game(
     // SAFETY: set once at startup before any game/render threads exist.
     unsafe { std::env::set_var("DIVAX_DATA_DIR", &local) };
     // Pure Xbox One 1080p @ 60 FPS defaults (overridable via LocalFolder\env.txt).
-    set_default_env("DIVAX_SCALE", &divax_xbone::TARGET_SCALE.to_string());
     set_default_env("DIVAX_FPS", &divax_xbone::TARGET_FPS.to_string());
     set_default_env("DIVAX_VSYNC", "1");
     set_default_env("DIVAX_GAMEPAD_LAYOUT", "xbox");
@@ -253,9 +252,8 @@ pub fn run(
                         let _ = tell_events.send(Target::Layer(layer));
                         let _ = tell_events.send(Target::Size(width, height));
                         divax_xbone::log::line(&format!(
-                            "[xbone] GPU ready ({}, {width}x{height}, {}x scale, vsync {})",
+                            "[xbone] GPU ready ({}, {width}x{height}, vsync {})",
                             divax_gpu::api_name(),
-                            options.scale,
                             options.vsync
                         ));
                     }

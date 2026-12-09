@@ -35,7 +35,7 @@ use std::sync::Arc;
 pub use divax_core::GameId;
 use divax_core::display::DisplayInfo;
 use divax_core::paths::Paths;
-use divax_core::{ResolutionMode, Settings, resolution};
+use divax_core::Settings;
 
 /// The recompiled functions this program was built with (none in the plain `divaxctl`).
 static FUNCTIONS: std::sync::OnceLock<&'static [(u32, divax_rt::exec::GuestFn)]> =
@@ -142,12 +142,12 @@ fn help() {
          \n\
          PLAY:\n\
          \x20   run --file <eboot.elf> --app <app0> --modules <dir> [--window]\n\
-         \x20       [--fps <60|120|0>] [--scale <auto|1..8>] [--resolution <WxH>]\n\
+         \x20       [--fps <60|120|0>]\n\
          \x20       [--no-vsync] [--fullscreen]\n\
          \x20       [--gamepad-layout <auto|ps|xbox|switch>] [--software]\n\
          \n\
          INFORMATION:\n\
-         \x20   doctor                           Data folder, display and render resolution\n\
+         \x20   doctor                           Data folder, display and graphics settings\n\
          \x20   stages                           The install stages, in order\n\
          \x20   settings                         The saved settings\n\
          \n\
@@ -186,7 +186,6 @@ struct Options {
     fullscreen: bool,
     fps: Option<u32>,
     scale: Option<String>,
-    resolution: Option<(u32, u32)>,
     vsync: Option<bool>,
     gamepad_layout: Option<divax_core::GamepadLayout>,
 }
@@ -209,7 +208,6 @@ impl Options {
             fullscreen: false,
             fps: None,
             scale: None,
-            resolution: None,
             vsync: None,
             gamepad_layout: None,
         };
@@ -233,20 +231,6 @@ impl Options {
                     options.window = true;
                     index += 1;
                     continue;
-                }
-                "--resolution" => {
-                    let Some(v) = args.get(index + 1).map(String::as_str) else {
-                        eprintln!("--resolution needs WxH (for example 1920x1080)");
-                        return None;
-                    };
-                    let Some((w, h)) = v.split_once(['x', 'X'])
-                        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                    else {
-                        eprintln!("invalid --resolution value: {v}");
-                        return None;
-                    };
-                    options.resolution = Some((w, h));
                 }
                 "--fullscreen" => {
                     options.fullscreen = true;
@@ -556,12 +540,6 @@ fn doctor() -> ExitCode {
             Settings::default()
         }
     };
-    let scale = settings.effective_scale(&display);
-    let (width, height) = resolution::render_size(scale);
-    let mode = match settings.graphics.resolution {
-        ResolutionMode::Auto => "auto",
-        ResolutionMode::Fixed => "fixed",
-    };
 
     println!("DivaX Native {}", env!("CARGO_PKG_VERSION"));
     println!(
@@ -573,7 +551,7 @@ fn doctor() -> ExitCode {
     println!("  settings file    {}", paths.config.display());
     println!("  display          {}", display.describe());
     println!(
-        "  resolution       {width} × {height} ({scale}x, {mode})"
+        "  resolution       native window / monitor, dynamic in songs for 60 FPS"
     );
     println!(
         "  song frame rate  {} fps, vsync {}",
@@ -1532,57 +1510,6 @@ fn run_guest(args: &[String]) -> ExitCode {
         .or_else(|| std::env::var("DIVAX_FPS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(saved.graphics.target_fps);
     divax_boot::devices::set_target_fps(target_fps);
-    {
-        use divax_gfx::screen::{Fit, set_fit};
-        let fit = std::env::var("DIVAX_SCREEN").ok().and_then(|v| Fit::parse(&v)).unwrap_or(
-            match saved.graphics.screen_fit {
-                divax_core::config::ScreenFit::Original => Fit::Original,
-                divax_core::config::ScreenFit::Ambient => Fit::Ambient,
-                divax_core::config::ScreenFit::Zoom => Fit::Zoom,
-                divax_core::config::ScreenFit::Stretch => Fit::Stretch,
-            },
-        );
-        set_fit(fit);
-    }
-    let scale_arg = options.scale.or_else(|| std::env::var("DIVAX_SCALE").ok());
-    let display = DisplayInfo::primary_or_fallback();
-    let max_scale = saved
-        .graphics
-        .max_scale
-        .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE);
-    let ((scale, auto_scale), (target_width, target_height)) =
-        if let Some((rw, rh)) = options.resolution {
-            let s = resolution::scale_for_resolution(rw, rh);
-            ((s, false), (rw, rh))
-        } else {
-            let pair = match scale_arg.as_deref() {
-                Some("auto") => (resolution::auto_scale(&display, max_scale), true),
-                Some(s) => match s.parse::<u32>() {
-                    Ok(n) => (n.clamp(resolution::MIN_SCALE, resolution::MAX_SCALE), false),
-                    Err(_) => {
-                        eprintln!("invalid --scale value: {s}");
-                        return ExitCode::from(2);
-                    }
-                },
-                // Phones draw at the game's own resolution unless told otherwise (`DIVAX_SCALE`).
-                None if cfg!(target_os = "android") => (1, false),
-                // Xbox One targets crisp 1080p (2× Vita = 1920×1088) at 60 FPS.
-                None if cfg!(target_vendor = "uwp") => (divax_xbone::TARGET_SCALE, false),
-                None => (
-                    saved.effective_scale(&display),
-                    saved.graphics.resolution == ResolutionMode::Auto,
-                ),
-            };
-            let dims = if !pair.1
-                && saved.graphics.target_width > 0
-                && saved.graphics.target_height > 0
-            {
-                (saved.graphics.target_width, saved.graphics.target_height)
-            } else {
-                (0, 0)
-            };
-            (pair, dims)
-        };
     let vsync = options
         .vsync
         .or_else(|| {
@@ -1622,11 +1549,6 @@ fn run_guest(args: &[String]) -> ExitCode {
         run_window(
             window::WindowOptions {
                 software: options.software,
-                scale,
-                auto_scale,
-                max_scale,
-                target_width,
-                target_height,
                 vsync,
                 gamepad_layout,
                 deadzone: saved.input.deadzone,

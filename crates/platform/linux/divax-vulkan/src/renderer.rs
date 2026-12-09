@@ -1213,7 +1213,7 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     show_set_layout: vk::DescriptorSetLayout,
     show_layout: vk::PipelineLayout,
-    /// The present's pipelines by format and mode (`0 = fshow`, `1 = fback`).
+    /// The present pipeline by output format.
     show: HashMap<(vk::Format, u8), vk::Pipeline>,
     show_sampler: vk::Sampler,
     /// Texel for texel: surface copies drawn as a triangle (see `blit`).
@@ -4992,18 +4992,10 @@ impl Renderer {
     }
 
     fn show_pipeline(&mut self, format: vk::Format) -> Result<vk::Pipeline, String> {
-        self.present_pipeline(format, 0)
-    }
-
-    /// The present's pipelines: `0 = fshow`, `1 = fback` (ambient backdrop).
-    fn present_pipeline(&mut self, format: vk::Format, mode: u8) -> Result<vk::Pipeline, String> {
-        if let Some(p) = self.show.get(&(format, mode)) {
+        if let Some(p) = self.show.get(&(format, 0)) {
             return Ok(*p);
         }
-        let (entry, cname) = match mode {
-            1 => ("fback", c"fback"),
-            _ => ("fshow", c"fshow"),
-        };
+        let (entry, cname) = ("fshow", c"fshow");
         let device = &self.cx.device;
         let vertex = shader::module(
             device,
@@ -5031,7 +5023,7 @@ impl Renderer {
             device.destroy_shader_module(fragment, None);
         }
         let p = p?;
-        self.show.insert((format, mode), p);
+        self.show.insert((format, 0), p);
         Ok(p)
     }
 
@@ -5121,21 +5113,8 @@ impl Renderer {
             }]
         });
         let (ww, wh) = (f64::from(extent.width), f64::from(extent.height));
-        let (w, h) = game.as_ref().map_or((ww, wh), |g| (g.1, g.2));
-        let fit = divax_gfx::screen::fit();
-        let [px, py, fw, fh] = divax_gfx::screen::place(fit, (w, h), (ww, wh));
-        // The ambient backdrop, where the picture leaves bars: the picture zoomed to fill.
-        let backdrop = if fit == divax_gfx::screen::Fit::Ambient && game.is_some() {
-            let bars = divax_gfx::screen::bars([px, py, fw, fh], (ww, wh));
-            if bars.is_empty() {
-                None
-            } else {
-                let zoom = divax_gfx::screen::place(divax_gfx::screen::Fit::Zoom, (w, h), (ww, wh));
-                Some((self.present_pipeline(format, 1)?, zoom, bars))
-            }
-        } else {
-            None
-        };
+        // The game picture always fills the output surface.
+        let (px, py, fw, fh) = (0.0, 0.0, ww, wh);
         let to = |old, new, src_access, dst_access| {
             vk::ImageMemoryBarrier::default()
                 .src_access_mask(src_access)
@@ -5147,8 +5126,7 @@ impl Renderer {
                 .image(image)
                 .subresource_range(color_range())
         };
-        let covers_screen =
-            game.is_some() && backdrop.is_none() && px <= 0.0 && py <= 0.0 && fw >= ww && fh >= wh;
+        let covers_screen = game.is_some();
         let load_op = if covers_screen {
             vk::AttachmentLoadOp::DONT_CARE
         } else {
@@ -5229,48 +5207,6 @@ impl Renderer {
                         .layer_count(1)
                         .color_attachments(&color),
                 ),
-            }
-            if let Some((back, [zx, zy, zw, zh], bars)) = &backdrop {
-                cx.device
-                    .cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, *back);
-                if cx.dynamic {
-                    cx.device.cmd_set_cull_mode(commands, vk::CullModeFlags::NONE);
-                    cx.device.cmd_set_front_face(commands, self.front);
-                    cx.device.cmd_set_depth_test_enable(commands, false);
-                    cx.device.cmd_set_depth_write_enable(commands, false);
-                    cx.device.cmd_set_depth_compare_op(commands, vk::CompareOp::ALWAYS);
-                }
-                cx.device.cmd_set_viewport(
-                    commands,
-                    0,
-                    &[vk::Viewport {
-                        x: *zx as f32,
-                        y: *zy as f32,
-                        width: *zw as f32,
-                        height: *zh as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    }],
-                );
-                cx.device.cmd_bind_descriptor_sets(
-                    commands,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.show_layout,
-                    0,
-                    &[set],
-                    &[],
-                );
-                for &[bx, by, bw, bh] in bars {
-                    cx.device.cmd_set_scissor(
-                        commands,
-                        0,
-                        &[vk::Rect2D {
-                            offset: vk::Offset2D { x: bx as i32, y: by as i32 },
-                            extent: vk::Extent2D { width: bw as u32, height: bh as u32 },
-                        }],
-                    );
-                    cx.device.cmd_draw(commands, 3, 1, 0, 0);
-                }
             }
             cx.device
                 .cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);

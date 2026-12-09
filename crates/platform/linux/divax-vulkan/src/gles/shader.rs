@@ -139,7 +139,7 @@ pub fn lower_wgsl(source: &str, stage: naga::ShaderStage) -> String {
 ///
 /// `adjust_coords` should be `true` for offscreen GXM FBO draws (adjusts clip Z `[0,1] → [-1,1]`
 /// and flips Y so row 0 of every FBO matches Vita top-down coordinates) and `false` for the
-/// window present pass (`vshow`/`fshow`/`fback`/`fover`) where the screen is right-side-up.
+/// window present pass (`vshow`/`fshow`/`fover`) where the screen is right-side-up.
 pub fn translate(
     source: &str,
     entry: &str,
@@ -226,8 +226,7 @@ mod tests {
         let vs = translate(divax_gfx::wgsl::SHOW, "vshow", naga::ShaderStage::Vertex, false).unwrap();
         let fs = translate(divax_gfx::wgsl::SHOW, "fshow", naga::ShaderStage::Fragment, false).unwrap();
         let ov = translate(divax_gfx::wgsl::SHOW, "fover", naga::ShaderStage::Fragment, false).unwrap();
-        let bk = translate(divax_gfx::wgsl::SHOW, "fback", naga::ShaderStage::Fragment, false).unwrap();
-        for s in [&vs, &fs, &ov, &bk] {
+        for s in [&vs, &fs, &ov] {
             assert!(s.source.starts_with("#version 300 es"), "{}", s.source);
             assert!(!s.source.contains("buffer "), "no SSBOs in ES 3.0: {}", s.source);
         }

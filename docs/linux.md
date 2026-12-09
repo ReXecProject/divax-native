@@ -39,7 +39,7 @@ DivaX Native supports Steam Deck directly in both **SteamOS Game Mode** and **De
   vibration tuning (`Model::SteamDeck`) over `FF_RUMBLE`.
 - **Controls:** Face buttons follow physical Xbox/PlayStation positions automatically; clicking L3/R3
   or flicking sticks plays Star notes, and any input can be rebound under **Controls**.
-- **Display:** Wide-screen ambient side fill (or `original`/`zoom`/`stretch` via **Graphics → Wide screens**)
+- **Display:** native window resolution, stretched to the window; dynamic resolution only during songs
   fits the 16:10 `1280×800` panel cleanly.
 
 ## Graphics, sound, video, and I/O

@@ -60,7 +60,7 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `DIVAX_DATA_DIR` | Override DivaX data directory |
 | `DIVAX_RUNTIME` | Override staged runtime workspace path during `install` / `--xbone` / `--android` |
 | `DIVAX_SAVES`, `DIVAX_MODULES` | Override save or bundled module folder for `run` |
-| `DIVAX_FPS`, `DIVAX_SCALE`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT`, `DIVAX_SCREEN`, `DIVAX_FIXED_MENU_SCALE` | Runtime video/input overrides (`DIVAX_FIXED_MENU_SCALE=1` keeps menus at the native scale instead of adapting) |
+| `DIVAX_FPS`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT` | Runtime video/input overrides |
 | `DIVAX_RUN_SECONDS`, `DIVAX_PRESS` | Scripted run duration and timed button injections |
 | `DIVAX_LOG_FPS`, `DIVAX_GPU_TIME`, `DIVAX_TRACE_FRAMES`, `DIVAX_LOG_DRAWS` | FPS, GPU timing, frame pipeline diagnostics, and per-draw GPU timing (`[draws]`, slowest eight, with the fragment program hash) |
 | `DIVAX_D3D=11\|12`, `DIVAX_GPU=<name>` | Windows adapter & Direct3D backend selection (`11` unavailable on Xbox One UWP) |

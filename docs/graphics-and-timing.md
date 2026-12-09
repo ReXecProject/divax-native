@@ -17,16 +17,23 @@ aspect fitter, and `divax_gpu` frontend trait:
 - **Partial surface updates:** Self-referencing render targets track dirty scissor rectangles so only modified regions copy per draw.
 - **Compressed textures:** BC1–3 textures stay compressed on every GPU that can sample them, swizzled ones included (only block order is rewritten at upload), so memory and texture bandwidth stay at the console's quarter/half of an RGBA8 expansion.
 - **Feedback loops (opt-in):** `DIVAX_FEEDBACK_LOOP=1` uses `VK_EXT_attachment_feedback_loop_layout` to sample the surface a pass draws to inside that pass, merging the split passes and the per-scene surface copies. Off by default: the copy semantics ("the surface as the scene began") are what console engines expect, and the feedback layout costs Intel the lossless colour compression.
-- **Wide screens:** 16:9 game output renders at its exact aspect ratio with **Ambient** (blurred side fill), **Original** (letterbox/pillarbox), **Zoom**, or **Stretch** configured under **Graphics → Wide screens** (`DIVAX_SCREEN`).
 
 ## Resolution & scaling
 
-The PS Vita renders natively at `960 × 544`:
+The PS Vita renders at `960 × 544`, but DivaX does not expose integer `1×`/`2×` presets:
 
-- **Desktop / macOS / Linux:** Integer scales from `1×` (`960 × 544`) up to `6×` (`5760 × 3264`), with optional **Dynamic resolution** stepping scale to preserve target frame time and a **Low-end mode** for integrated GPUs. With automatic resolution, the scale adapts in **menus and songs alike**: a slow GPU (an Intel UHD 630 at 1080p renders a menu frame in ~28 ms) drops to the largest quarter-step that holds 60 FPS and climbs back once frames are fast again (`DIVAX_FIXED_MENU_SCALE=1` keeps menus at the native ceiling, as before).
-- **Hairline wide-screen bars:** Under **Ambient**, bars thinner than 8 pixels are snapped away by growing the picture by a fraction of a percent (the 1088-row 2× frame on a 1080-row display), so no full-screen backdrop blur and no swapchain clear run every frame.
-- **Xbox One (UWP):** Configured for `2×` (`1920 × 1088` crisp pixel-matched inside `1920 × 1080` TV output) at 60 FPS.
-- **Android:** Renders cleanly at `1×` (configurable via `DIVAX_SCALE`) with fitted window buffers to maximize GPU thermal headroom.
+- **Menus, character select, transitions and movies** render at the native resolution of the
+  window, or at the monitor's native resolution in full screen. The picture always fills the
+  surface (stretch); there is no wide-screen mode selector.
+- **Song gameplay only** may lower the internal render resolution when the GPU cannot hold
+  60 FPS, and raises it back once there is headroom. Menus never drop resolution.
+- **Desktop, macOS and Linux** choose their fixed window size from the monitor so the windowed
+  picture is pixel-matched. F11 switches between that window and borderless full screen.
+- **Xbox One (UWP)** renders at the TV's output resolution with the same song-only dynamic
+  resolution.
+- **Android** uses the screen's own buffer resolution, so menus are native and only songs adapt
+  under GPU load.
+
 
 ## Shader cache
 

@@ -2583,7 +2583,8 @@ impl Renderer {
             list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             let (ww, wh) = (f64::from(ww), f64::from(wh));
-            let [x, y, fw, fh] = divax_gfx::screen::place(divax_gfx::screen::fit(), (w, h), (ww, wh));
+            // The game picture always fills the output surface.
+            let (x, y, fw, fh) = (0.0, 0.0, ww, wh);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: x as f32,
                 TopLeftY: y as f32,

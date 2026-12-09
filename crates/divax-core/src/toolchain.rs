@@ -619,6 +619,10 @@ impl BuildSettings {
             summary.push(format!("LTO {lto}"));
             s.env.push(("CARGO_PROFILE_RELEASE_LTO".into(), lto));
         }
+        // Several codegen units per crate, alongside several crates in flight: rustc splits each
+        // translation unit further instead of leaving a core idle on one large crate.
+        s.env
+            .push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "16".into()));
         if cfg!(windows) {
             // The C runtime linked in: the game runs without the Visual C++ Redistributable,
             // which a fresh Windows does not have.

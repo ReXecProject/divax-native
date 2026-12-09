@@ -471,17 +471,8 @@ export component MainWindow inherits Window {
     in property <string> install-elapsed;
 
     // Graphics
-    in-out property <bool> auto-resolution: true;
-    in-out property <int> scale: 2;
-    in-out property <int> max-scale: 8;
-    in property <[string]> monitor-modes;
-    in-out property <int> monitor-mode-index: -1;
-    in property <string> scale-description;
-    in property <string> display-description;
     in-out property <int> fps-choice: 0; // 0: 60, 1: 120, 2: unlimited
     in-out property <bool> vsync: true;
-    in-out property <int> screen-fit: 0; // 0 ambient, 1 original, 2 zoom, 3 stretch
-    callback monitor-mode-selected(int);
 
     // Controls
     in-out property <float> deadzone: 0.15;
@@ -1062,33 +1053,8 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 2: Section {
                         title: "Resolution";
-                        subtitle: root.display-description;
-                        SwitchRow {
-                            label: "Automatic (Dynamic)";
-                            hint: "Full window / full-screen resolution in menus and transitions; dynamic internal resolution during song gameplay for 60 FPS.";
-                            checked <=> root.auto-resolution;
-                            toggled => { root.settings-changed(); }
-                        }
-                        if !root.auto-resolution: VerticalLayout {
-                            spacing: 10px;
-                            HorizontalLayout {
-                                spacing: 16px;
-                                Text {
-                                    text: "Monitor modes";
-                                    color: Theme.text;
-                                    width: 110px;
-                                    vertical-alignment: center;
-                                }
-                                ComboBox {
-                                    horizontal-stretch: 1;
-                                    model: root.monitor-modes;
-                                    current-index <=> root.monitor-mode-index;
-                                    selected => { root.monitor-mode-selected(self.current-index); }
-                                }
-                            }
-                        }
                         Text {
-                            text: root.scale-description;
+                            text: "Menus and transitions render at your window's resolution, or at the monitor's native resolution in full screen. During songs only, the internal resolution adapts to keep 60 FPS.";
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -1113,25 +1079,6 @@ export component MainWindow inherits Window {
                             hint: "Prevents tearing. 120 FPS needs a 120 Hz display.";
                             checked <=> root.vsync;
                             toggled => { root.settings-changed(); }
-                        }
-                        Divider { }
-                        Text {
-                            text: "Wide screens";
-                            color: Theme.text;
-                        }
-                        Segmented {
-                            options: ["Ambient", "Original", "Zoom", "Stretch"];
-                            selected <=> root.screen-fit;
-                            changed => { root.settings-changed(); }
-                        }
-                        Text {
-                            text: root.screen-fit == 0 ? "The picture keeps its shape; a blurred copy of it fills the sides instead of black bars."
-                                : root.screen-fit == 1 ? "The picture keeps its shape, with black bars."
-                                : root.screen-fit == 2 ? "The picture fills the screen; the top and bottom edges are cut off."
-                                : "The picture is stretched to the screen.";
-                            color: Theme.muted;
-                            font-size: 12px;
-                            wrap: word-wrap;
                         }
                     }
 

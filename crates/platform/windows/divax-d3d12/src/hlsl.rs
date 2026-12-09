@@ -199,8 +199,7 @@ mod tests {
         let source = divax_gfx::wgsl::SHOW;
         let (v, vname) = translate_sm50(source, "vshow", naga::ShaderStage::Vertex).unwrap();
         let (f, fname) = translate_sm50(source, "fshow", naga::ShaderStage::Fragment).unwrap();
-        let (b, bname) = translate_sm50(source, "fback", naga::ShaderStage::Fragment).unwrap();
-        assert!(v.contains(&vname) && f.contains(&fname) && b.contains(&bname));
+        assert!(v.contains(&vname) && f.contains(&fname));
         assert!(!f.contains("nagaSamplerHeap"), "{f}");
         assert!(f.contains("register(s1)"), "{f}");
 

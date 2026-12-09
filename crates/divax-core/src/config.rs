@@ -8,9 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::display::DisplayInfo;
 use crate::game::GameId;
-use crate::resolution;
 
 /// Everything the launcher persists.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -23,44 +21,10 @@ pub struct Settings {
     pub library: LibrarySettings,
 }
 
-/// How the picture fills a screen of another shape (`divax_gfx::screen::Fit`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ScreenFit {
-    /// Black bars around the picture.
-    Original,
-    /// A blurred, darkened copy of the picture fills the bars.
-    #[default]
-    Ambient,
-    /// The picture fills the screen; the edges that do not fit are cut off.
-    Zoom,
-    /// The picture is stretched to the screen.
-    Stretch,
-}
-
-/// How the render scale is chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ResolutionMode {
-    /// Derive the scale from the display.
-    Auto,
-    /// Use [`GraphicsSettings::scale`].
-    Fixed,
-}
-
 /// Graphics options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct GraphicsSettings {
-    pub resolution: ResolutionMode,
-    /// Manual render scale fallback, used when `resolution` is `Fixed` and no explicit resolution is set.
-    pub scale: u32,
-    /// Upper bound for the automatic scale.
-    pub max_scale: u32,
-    /// Target window/render width when `resolution` is `Fixed`.
-    pub target_width: u32,
-    /// Target window/render height when `resolution` is `Fixed`.
-    pub target_height: u32,
     /// Frame rate during songs: 60, 120 or 0 (unlimited). Menus and movies always run at 60.
     pub target_fps: u32,
     pub vsync: bool,
@@ -70,25 +34,17 @@ pub struct GraphicsSettings {
     pub fps_overlay: bool,
     /// Open the game window full screen (F11 / ⌘F toggles it while playing).
     pub fullscreen: bool,
-    /// How the picture fills a screen of another shape (a phone, an ultrawide monitor).
-    pub screen_fit: ScreenFit,
 }
 
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
-            resolution: ResolutionMode::Auto,
-            scale: 2,
-            max_scale: 8,
-            target_width: 1920,
-            target_height: 1080,
             target_fps: 60,
             vsync: true,
             shader_precompile: true,
             anisotropy: true,
             fps_overlay: false,
             fullscreen: false,
-            screen_fit: ScreenFit::Ambient,
         }
     }
 }
@@ -263,44 +219,16 @@ impl Settings {
         Ok(())
     }
 
-    /// Render scale in effect for `display`.
-    pub fn effective_scale(&self, display: &DisplayInfo) -> u32 {
-        match self.graphics.resolution {
-            ResolutionMode::Auto => {
-                resolution::auto_scale(display, self.graphics.max_scale.min(resolution::MAX_SCALE))
-            }
-            ResolutionMode::Fixed => {
-                if self.graphics.target_width > 0 && self.graphics.target_height > 0 {
-                    resolution::scale_for_resolution(
-                        self.graphics.target_width,
-                        self.graphics.target_height,
-                    )
-                } else {
-                    self.graphics
-                        .scale
-                        .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE)
-                }
-            }
-        }
-    }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn display(width_px: u32, height_px: u32) -> DisplayInfo {
-        DisplayInfo {
-            width_px,
-            height_px,
-            scale_factor: 1.0,
-        }
-    }
-
     #[test]
     fn defaults_are_sane() {
         let settings = Settings::default();
-        assert_eq!(settings.graphics.resolution, ResolutionMode::Auto);
         assert_eq!(settings.graphics.target_fps, 60);
         assert!(settings.graphics.shader_precompile);
         assert!(settings.saves.verify_on_restore);
@@ -317,8 +245,6 @@ mod tests {
     #[test]
     fn round_trips_through_toml() {
         let mut settings = Settings::default();
-        settings.graphics.resolution = ResolutionMode::Fixed;
-        settings.graphics.scale = 4;
         settings.graphics.vsync = false;
         settings.saves.keep_recent = 3;
 
@@ -331,35 +257,7 @@ mod tests {
     fn partial_file_keeps_defaults_for_missing_keys() {
         let parsed: Settings = toml::from_str("[graphics]\ntarget-fps = 30\n").expect("parse");
         assert_eq!(parsed.graphics.target_fps, 30);
-        assert_eq!(parsed.graphics.scale, Settings::default().graphics.scale);
         assert!(parsed.graphics.vsync);
-    }
-
-    #[test]
-    fn auto_scale_follows_the_display() {
-        let settings = Settings::default();
-        assert_eq!(settings.effective_scale(&display(3024, 1964)), 3);
-        assert_eq!(settings.effective_scale(&display(1280, 720)), 1);
-    }
-
-    #[test]
-    fn fixed_scale_ignores_the_display_and_is_clamped() {
-        let mut settings = Settings::default();
-        settings.graphics.resolution = ResolutionMode::Fixed;
-        settings.graphics.target_width = 0;
-        settings.graphics.target_height = 0;
-        settings.graphics.scale = 42;
-        assert_eq!(
-            settings.effective_scale(&display(1280, 720)),
-            resolution::MAX_SCALE
-        );
-
-        settings.graphics.scale = 2;
-        assert_eq!(settings.effective_scale(&display(1280, 720)), 2);
-
-        settings.graphics.target_width = 3840;
-        settings.graphics.target_height = 2160;
-        assert_eq!(settings.effective_scale(&display(1280, 720)), 4);
     }
 
     #[test]
@@ -377,7 +275,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
 
         let mut settings = Settings::default();
-        settings.graphics.scale = 5;
+        settings.graphics.target_fps = 120;
         settings.save(&path).expect("save");
         assert_eq!(Settings::load(&path).expect("load"), settings);
         assert!(!path.with_extension("toml.tmp").exists());

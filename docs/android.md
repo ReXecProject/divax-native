@@ -36,7 +36,6 @@ DIVAX_LOG_FPS=1
 | Sound & Video | **AAudio** (`libaaudio.so`, hot-reopened when routing changes) and **`AMediaCodec`** (`libmediandk.so`) H.264 decoding. |
 | Touch controls | Rendered over the game (`DIVAX_TOUCH_CONTROLS=0` disables), automatically hidden while a hardware gamepad is active and restored on touch. |
 | Controllers & Haptics | Bluetooth and USB controllers (Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck, Backbone, Razer Kishi, GameSir, 8BitDo, generic HID), including both `AXIS_Z`/`AXIS_RZ` and `AXIS_RX`/`AXIS_RY` right-stick layouts. Drives controller motors (`VibratorManager` on Android 12+, `Vibrator` on older releases) and falls back to phone vibration when needed. |
-| Wide screens | Ambient blurred side-fill by default (`DIVAX_SCREEN=original\|ambient\|zoom\|stretch`). |
 
 ## Diagnostics & profiling Switches
 

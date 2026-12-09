@@ -11,7 +11,7 @@
 use divax_core::bindings::{self, ACTIONS, PadFamily};
 use divax_core::game::{self, GAMES, GameId, Installed, Layout};
 use divax_core::toolchain::{self, SETUP_STEPS};
-use divax_core::{DisplayInfo, GamepadLayout, Paths, ResolutionMode, Settings, resolution};
+use divax_core::{GamepadLayout, Paths, Settings};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -48,8 +48,6 @@ struct Launcher {
     capture: Mutex<(String, i32)>,
     /// The first connected controller: its name and family.
     pad: Mutex<Option<(String, PadFamily)>>,
-    /// Supported display modes sorted from minimum to maximum.
-    monitor_modes: Vec<(u32, u32)>,
 }
 
 impl Launcher {
@@ -98,19 +96,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = UNPACKED.set(unpacked);
     }
     let settings = Settings::load(&paths.config).unwrap_or_default();
-    let monitor_modes = DisplayInfo::primary_or_fallback().supported_modes();
     let launcher = Arc::new(Launcher {
         paths,
         settings: Mutex::new(settings),
         shared: Mutex::new(Shared::default()),
         capture: Mutex::new((String::new(), 0)),
         pad: Mutex::new(None),
-        monitor_modes,
     });
     let ui = MainWindow::new()?;
 
-    load_settings_into(&ui, &launcher.settings.lock().unwrap(), &launcher.monitor_modes);
-    refresh_display(&ui, &launcher.settings.lock().unwrap(), &launcher.monitor_modes);
+    load_settings_into(&ui, &launcher.settings.lock().unwrap());
     refresh_library(&ui, &launcher);
     refresh_files(&ui, &launcher);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
@@ -211,7 +206,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = weak.unwrap();
             let mut settings = launcher.settings.lock().unwrap();
             store_settings_from(&ui, &mut settings);
-            refresh_display(&ui, &settings, &launcher.monitor_modes);
             drop(settings);
             refresh_bindings(&ui, &launcher);
             let settings = launcher.settings.lock().unwrap();
@@ -220,28 +214,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    ui.on_monitor_mode_selected({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move |idx| {
-            let Some(&(w, h)) = launcher.monitor_modes.get(idx.max(0) as usize) else {
-                return;
-            };
-            let ui = weak.unwrap();
-            let scale = resolution::scale_for_resolution(w, h);
-            let mut settings = launcher.settings.lock().unwrap();
-            settings.graphics.target_width = w;
-            settings.graphics.target_height = h;
-            settings.graphics.scale = scale;
-            ui.set_scale(scale as i32);
-            ui.set_monitor_mode_index(idx);
-            refresh_display(&ui, &settings, &launcher.monitor_modes);
-            if let Err(e) = settings.save(&launcher.paths.config) {
-                toast(&ui, format!("Could not save the settings: {e}"));
-            }
-        }
-    });
-
     // ── Files ────────────────────────────────────────────────────────────────────────────────────
     ui.on_pick_assets({
         let weak = ui.as_weak();
@@ -624,35 +596,14 @@ fn update_setting(launcher: &Launcher, change: impl FnOnce(&mut Settings)) {
     let _ = settings.save(&launcher.paths.config);
 }
 
-fn load_settings_into(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {
+fn load_settings_into(ui: &MainWindow, s: &Settings) {
     let g = &s.graphics;
-    ui.set_auto_resolution(g.resolution == ResolutionMode::Auto);
-    ui.set_scale(g.scale.clamp(resolution::MIN_SCALE, resolution::MAX_SCALE) as i32);
-    ui.set_max_scale(
-        g.max_scale
-            .clamp(resolution::MIN_SCALE, resolution::MAX_SCALE) as i32,
-    );
-    let mode_labels: Vec<SharedString> = modes.iter().map(|&(w, h)| format!("{w} × {h}").into()).collect();
-    ui.set_monitor_modes(ModelRc::new(VecModel::from(mode_labels)));
-    ui.set_monitor_mode_index(
-        modes
-            .iter()
-            .position(|&(mw, mh)| mw == g.target_width && mh == g.target_height)
-            .map(|i| i as i32)
-            .unwrap_or(-1),
-    );
     ui.set_fps_choice(match g.target_fps {
         0 => 2,
         f if f > 60 => 1,
         _ => 0,
     });
     ui.set_vsync(g.vsync);
-    ui.set_screen_fit(match s.graphics.screen_fit {
-        divax_core::config::ScreenFit::Ambient => 0,
-        divax_core::config::ScreenFit::Original => 1,
-        divax_core::config::ScreenFit::Zoom => 2,
-        divax_core::config::ScreenFit::Stretch => 3,
-    });
     ui.set_deadzone(s.input.deadzone);
     ui.set_rumble(s.input.rumble);
     ui.set_rumble_strength(s.input.rumble_strength);
@@ -660,61 +611,17 @@ fn load_settings_into(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {
 
 fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
     let g = &mut s.graphics;
-    g.resolution = if ui.get_auto_resolution() {
-        ResolutionMode::Auto
-    } else {
-        ResolutionMode::Fixed
-    };
-    g.scale = ui
-        .get_scale()
-        .clamp(resolution::MIN_SCALE as i32, resolution::MAX_SCALE as i32) as u32;
-    g.max_scale = ui
-        .get_max_scale()
-        .clamp(resolution::MIN_SCALE as i32, resolution::MAX_SCALE as i32) as u32;
     g.target_fps = match ui.get_fps_choice() {
         2 => 0,
         1 => 120,
         _ => 60,
     };
     g.vsync = ui.get_vsync();
-    g.screen_fit = match ui.get_screen_fit() {
-        1 => divax_core::config::ScreenFit::Original,
-        2 => divax_core::config::ScreenFit::Zoom,
-        3 => divax_core::config::ScreenFit::Stretch,
-        _ => divax_core::config::ScreenFit::Ambient,
-    };
     s.input.deadzone = ui.get_deadzone().clamp(0.0, 0.5);
     s.input.rumble = ui.get_rumble();
     s.input.rumble_strength = ui.get_rumble_strength().clamp(0.1, 1.0);
     // The pointer is always a touch screen: left click taps, right click two fingers.
     s.input.touch_enabled = true;
-}
-
-fn refresh_display(ui: &MainWindow, s: &Settings, modes: &[(u32, u32)]) {
-    let display = DisplayInfo::primary_or_fallback();
-    let ((min_w, min_h), (max_w, max_h)) = divax_core::display::min_max_modes(modes);
-    ui.set_display_description(
-        format!(
-            "Display {} × {} (range {min_w} × {min_h} – {max_w} × {max_h}). Drawn at whole multiples of 960 × 544.",
-            display.width_px, display.height_px
-        )
-        .into(),
-    );
-    let eff = s.effective_scale(&display);
-    let (ew, eh) = resolution::render_size(eff);
-    let text = if s.graphics.resolution == ResolutionMode::Auto {
-        format!(
-            "Menus/transitions: native window ({ew} × {eh}, {eff}× on display) · Song gameplay: dynamic 1×–{eff}× for 60 FPS."
-        )
-    } else if s.graphics.target_width > 0 && s.graphics.target_height > 0 {
-        format!(
-            "Target {} × {} → internal {ew} × {eh} ({eff}×).",
-            s.graphics.target_width, s.graphics.target_height
-        )
-    } else {
-        format!("Always {}.", resolution::describe(eff))
-    };
-    ui.set_scale_description(text.into());
 }
 
 // ── Library ──────────────────────────────────────────────────────────────────────────────────────

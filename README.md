@@ -75,8 +75,9 @@ native controllers and audio devices.
 - **Native recompilation:** the game's code becomes Rust once, then runs as compiled native code.
 - **Three games, one runtime:** *Project DIVA X*, *F 2nd*, and *f* share the same native platform
   layer, with separate saves, backups, and shader caches per title.
-- **High resolution and frame rate:** integer scaling on desktop, 60 FPS menus, and 60 / 120 /
-  unlimited FPS gameplay.
+- **Native resolution and frame rate:** menus render at the window's resolution (the monitor's in
+  full screen); only song gameplay adapts its internal resolution to hold 60 FPS. Songs can run at
+  60 / 120 / unlimited FPS.
 - **Native controllers:** macOS `GameController`, Windows XInput + `RawGameController`, Linux
   `evdev`, Android input, and Xbox One WinRT `Gamepad`.
 - **Desktop launcher:** sets up build tools, installs games, manages per-game saves and backups,

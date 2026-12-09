@@ -1904,7 +1904,8 @@ impl Renderer {
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("no render encoder")?;
         let (ww, wh) = layer.size();
-        let [x, y, fw, fh] = divax_gfx::screen::place(divax_gfx::screen::fit(), (w, h), (ww, wh));
+        // The game picture always fills the output surface.
+        let (x, y, fw, fh) = (0.0, 0.0, ww, wh);
         e.setViewport(MTLViewport {
             originX: x,
             originY: y,

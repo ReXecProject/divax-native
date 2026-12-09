@@ -351,7 +351,6 @@ impl Data<'_> {
 
 struct ShowPrograms {
     show: GLuint,
-    back: GLuint,
     over: GLuint,
     sampler: GLuint,
 }
@@ -1695,7 +1694,6 @@ impl RendererGles {
                 prog
             };
             let show = build("fshow")?;
-            let back = build("fback")?;
             let over = build("fover")?;
             let gl = &self.probe.gl;
             let mut sampler = 0;
@@ -1710,7 +1708,6 @@ impl RendererGles {
             }
             self.show = Some(ShowPrograms {
                 show,
-                back,
                 over,
                 sampler,
             });
@@ -1811,32 +1808,8 @@ impl RendererGles {
                 (gl.active_texture)(ffi::GL_TEXTURE0);
                 (gl.bind_texture)(ffi::GL_TEXTURE_2D, tex);
                 (gl.bind_sampler)(0, show.sampler);
-                let fit = divax_gfx::screen::fit();
-                let rect = divax_gfx::screen::place(fit, (gw, gh), (ww_f, wh_f));
-                if fit == divax_gfx::screen::Fit::Ambient {
-                    let bars = divax_gfx::screen::bars(rect, (ww_f, wh_f));
-                    if !bars.is_empty() {
-                        let [zx, zy, zw, zh] =
-                            divax_gfx::screen::place(divax_gfx::screen::Fit::Zoom, (gw, gh), (ww_f, wh_f));
-                        let gl_zy = wh_f - (zy + zh);
-                        (gl.viewport)(zx as GLint, gl_zy as GLint, zw as GLsizei, zh as GLsizei);
-                        (gl.enable)(ffi::GL_SCISSOR_TEST);
-                        (gl.use_program)(show.back);
-                        for [bx, by, bw, bh] in bars {
-                            let gl_by = wh as i32 - (by + bh) as i32;
-                            (gl.scissor)(bx as GLint, gl_by, bw as GLsizei, bh as GLsizei);
-                            (gl.draw_arrays)(ffi::GL_TRIANGLES, 0, 3);
-                        }
-                        (gl.disable)(ffi::GL_SCISSOR_TEST);
-                    }
-                }
-                let gl_ry = wh_f - (rect[1] + rect[3]);
-                (gl.viewport)(
-                    rect[0] as GLint,
-                    gl_ry as GLint,
-                    rect[2] as GLsizei,
-                    rect[3] as GLsizei,
-                );
+                // The game picture always fills the output surface.
+                (gl.viewport)(0, 0, ww as GLsizei, wh as GLsizei);
                 (gl.use_program)(show.show);
                 (gl.draw_arrays)(ffi::GL_TRIANGLES, 0, 3);
             }
@@ -1996,7 +1969,6 @@ impl Drop for RendererGles {
         if let Some(show) = self.show.take() {
             unsafe {
                 (gl.delete_program)(show.show);
-                (gl.delete_program)(show.back);
                 (gl.delete_program)(show.over);
                 (gl.delete_samplers)(1, &show.sampler);
             }

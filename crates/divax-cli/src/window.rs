@@ -73,11 +73,6 @@ fn game_icon() -> Option<winit::window::Icon> {
 #[derive(Clone, Copy)]
 pub struct WindowOptions {
     pub software: bool,
-    pub scale: u32,
-    pub auto_scale: bool,
-    pub max_scale: u32,
-    pub target_width: u32,
-    pub target_height: u32,
     pub vsync: bool,
     pub gamepad_layout: divax_core::GamepadLayout,
     pub deadzone: f32,
@@ -134,17 +129,12 @@ fn key_map(changed: &BTreeMap<String, String>) -> HashMap<String, &'static str> 
         .collect()
 }
 
-/// Where a `width`×`height` picture goes in a window, keeping its shape: x, y, width, height.
+/// Where a `width`×`height` picture goes in a window: it fills the whole surface.
 fn fit(width: u32, height: u32, window: (u32, u32)) -> (u32, u32, u32, u32) {
-    let (w, h) = (u64::from(width), u64::from(height));
-    let (ww, wh) = (u64::from(window.0), u64::from(window.1));
-    let (fw, fh) = if ww * h <= wh * w {
-        (ww, ww * h / w)
-    } else {
-        (wh * w / h, wh)
-    };
-    let part = |v: u64| v as u32;
-    (part((ww - fw) / 2), part((wh - fh) / 2), part(fw), part(fh))
+    if width == 0 || height == 0 || window.0 == 0 || window.1 == 0 {
+        return (0, 0, 0, 0);
+    }
+    (0, 0, window.0, window.1)
 }
 
 /// Scale `picture` into a window's `buffer`, black around it.
@@ -220,24 +210,17 @@ struct App {
     key_stick_dirs: u8,
     keys: HashMap<String, &'static str>,
     fullscreen: bool,
-    target_width: u32,
-    target_height: u32,
     mouse_touch: bool,
     modifiers: winit::keyboard::ModifiersState,
 }
 
 pub(crate) fn pointer_to_vita(pos: (f64, f64), win: (u32, u32)) -> (u16, u16) {
-    // Through the rectangle the picture is drawn in, whatever the screen fit.
-    let [x0, y0, fw, fh] = divax_gfx::screen::place(
-        divax_gfx::screen::fit(),
-        (960.0, 544.0),
-        (f64::from(win.0), f64::from(win.1)),
-    );
-    if fw < 1.0 || fh < 1.0 {
+    if win.0 == 0 || win.1 == 0 {
         return (960, 544);
     }
-    let nx = ((pos.0 - x0) / fw).clamp(0.0, 1.0);
-    let ny = ((pos.1 - y0) / fh).clamp(0.0, 1.0);
+    // The picture always fills the window.
+    let nx = (pos.0 / f64::from(win.0)).clamp(0.0, 1.0);
+    let ny = (pos.1 / f64::from(win.1)).clamp(0.0, 1.0);
     ((nx * 1919.0).round() as u16, (ny * 1087.0).round() as u16)
 }
 
@@ -309,37 +292,16 @@ impl ApplicationHandler<Event> for App {
         if self.screen.is_some() {
             return;
         }
-        // Sized from explicit resolution when fixed, else from the screen with the Vita's aspect.
-        let (width, height) = if !self.fullscreen && self.target_width > 0 && self.target_height > 0 {
-            if let Some(m) = events.primary_monitor() {
-                let sf = m.scale_factor();
-                let mon = m.size().to_logical::<f64>(sf);
-                let mut lw = f64::from(self.target_width) / sf;
-                let mut lh = f64::from(self.target_height) / sf;
-                let max_w = mon.width * 0.95;
-                let max_h = mon.height * 0.95;
-                if lw > max_w || lh > max_h {
-                    let k = (max_w / lw).min(max_h / lh);
-                    lw = (lw * k).round();
-                    lh = (lh * k).round();
-                }
-                (lw.max(480.0), lh.max(272.0))
-            } else {
-                (f64::from(self.target_width), f64::from(self.target_height))
-            }
-        } else {
-            events
-                .primary_monitor()
-                .map(|m| {
-                    let logical = m.size().to_logical::<f64>(m.scale_factor());
-                    divax_core::resolution::window_size((logical.width, logical.height), 0.8)
-                })
-                .unwrap_or((960.0, 544.0))
-        };
+        // A fixed window whose pixels match the rendered picture: menus are native, not upscaled.
+        let q = divax_core::resolution::window_scale_q(
+            &divax_core::display::DisplayInfo::primary_or_fallback(),
+            0.8,
+        );
+        let (width, height) = divax_core::resolution::render_size_q(q);
         let mut attributes = Window::default_attributes()
             .with_title(crate::active_game().spec().short_title)
-            .with_inner_size(winit::dpi::LogicalSize::new(width, height))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(480, 272))
+            .with_inner_size(winit::dpi::PhysicalSize::new(width, height))
+            .with_resizable(false)
             .with_window_icon(game_icon());
         if self.fullscreen {
             attributes =
@@ -522,12 +484,8 @@ struct Pacer {
 impl Pacer {
     /// Step quarter-step render scale (`4..=ceiling_q`) to hold target FPS during song gameplay.
     fn step_q(&mut self, seconds: f32, scale_q: u32, ceiling_q: u32) -> Option<u32> {
-        let fps = match divax_boot::devices::target_fps() {
-            // Menus and songs both pace against the game's own 60 Hz clock when unlimited.
-            0 => 60,
-            f => f,
-        };
-        let budget = 1.0 / fps as f32;
+        // Song gameplay targets 60 FPS even when the game is allowed to run faster.
+        let budget = 1.0 / 60.0;
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
@@ -666,16 +624,12 @@ pub(crate) fn render_gpu(
         divax_boot::capture::enable_direct();
         renderer.on_completed(divax_boot::capture::frame_done);
     }
-    let initial_scale_q = if options.auto_scale {
-        divax_core::resolution::auto_scale_q(
-            &divax_core::display::DisplayInfo::primary_or_fallback(),
-            options.max_scale,
-        )
+    let display = divax_core::display::DisplayInfo::primary_or_fallback();
+    let initial_scale_q = if cfg!(any(target_os = "android", target_vendor = "uwp")) {
+        // Handheld and console windows are full screen from the start.
+        divax_core::resolution::native_scale_q(display.width_px, display.height_px)
     } else {
-        (options.scale * divax_core::resolution::SCALE_SUBSTEPS).clamp(
-            divax_core::resolution::MIN_SCALE_Q,
-            divax_core::resolution::MAX_SCALE_Q,
-        )
+        divax_core::resolution::window_scale_q(&display, 0.8)
     };
     renderer.set_scale_q(initial_scale_q);
     // The window, when it comes while the shaders are built (a phone shows a loading screen in
@@ -808,15 +762,11 @@ pub(crate) fn render_gpu(
             }
             if let (Target::Size(width, height), Some(layer)) = (told, &layer) {
                 layer.resize(width, height);
-                if options.auto_scale && width > 0 && height > 0 {
-                    let info = divax_core::display::DisplayInfo {
-                        width_px: width,
-                        height_px: height,
-                        scale_factor: 1.0,
-                    };
-                    ceiling_q = divax_core::resolution::auto_scale_q(&info, options.max_scale);
+                if width > 0 && height > 0 {
+                    ceiling_q = divax_core::resolution::native_scale_q(width, height);
                     let in_song_now =
                         divax_rt::system::song_playing() && !divax_boot::video::playing();
+                    // Menus are always native; in a song keep a lower scale already in use.
                     if !in_song_now || renderer.scale_q() > ceiling_q {
                         renderer.set_scale_q(ceiling_q);
                         pacer = Pacer::default();
@@ -919,41 +869,35 @@ pub(crate) fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Menus, characters, transitions, and movies adapt the render scale too: on a slow GPU
-        // (an Intel UHD 630 at 1080p renders a menu frame in ~28 ms) holding the frame-rate
-        // target matters more than the last quarter-step of sharpness. The scale climbs back
-        // to `ceiling_q` once frames are comfortably fast again. `DIVAX_FIXED_MENU_SCALE=1`
-        // keeps menus at native resolution, as before.
+        // Menus, character select, transitions and movies stay at the native output resolution.
+        // Only song gameplay lowers the internal scale when the GPU cannot hold 60 FPS, and
+        // climbs back once there is headroom again.
         let movie = divax_boot::video::playing();
         let in_song = divax_rt::system::song_playing() && !movie;
-        let fixed_menu = std::env::var_os("DIVAX_FIXED_MENU_SCALE").is_some_and(|v| v != "0");
-        if options.auto_scale {
-            if !in_song && fixed_menu {
-                if renderer.scale_q() != ceiling_q {
-                    eprintln!(
-                        "[window] menu/transition resolution restored: {} → {}",
-                        divax_core::resolution::format_scale_q(renderer.scale_q()),
-                        divax_core::resolution::format_scale_q(ceiling_q),
-                    );
-                    renderer.set_scale_q(ceiling_q);
-                }
-                pacer = Pacer::default();
-            } else if let Some(next_q) = pacer.step_q(
-                // The scale is what the GPU pays for: judged on its time when there is one.
-                renderer.gpu_seconds().unwrap_or(seconds),
-                renderer.scale_q(),
-                ceiling_q,
-            ) {
+        if !in_song {
+            if renderer.scale_q() != ceiling_q {
                 eprintln!(
-                    "[window] {}dynamic resolution: {} → {} (GPU {:.1} ms)",
-                    if in_song { "gameplay " } else { "" },
+                    "[window] native resolution restored: {} → {}",
                     divax_core::resolution::format_scale_q(renderer.scale_q()),
-                    divax_core::resolution::format_scale_q(next_q),
-                    pacer.average * 1000.0,
+                    divax_core::resolution::format_scale_q(ceiling_q),
                 );
-                renderer.set_scale_q(next_q);
-                pacer = Pacer::default();
+                renderer.set_scale_q(ceiling_q);
             }
+            pacer = Pacer::default();
+        } else if let Some(next_q) = pacer.step_q(
+            // The scale is what the GPU pays for: judged on its time when there is one.
+            renderer.gpu_seconds().unwrap_or(seconds),
+            renderer.scale_q(),
+            ceiling_q,
+        ) {
+            eprintln!(
+                "[window] gameplay dynamic resolution: {} → {} (GPU {:.1} ms)",
+                divax_core::resolution::format_scale_q(renderer.scale_q()),
+                divax_core::resolution::format_scale_q(next_q),
+                pacer.average * 1000.0,
+            );
+            renderer.set_scale_q(next_q);
+            pacer = Pacer::default();
         }
         send(Shown {
             frame: index,
@@ -1035,32 +979,6 @@ pub(crate) fn wait_for_shaders() {
     }
 }
 
-/// The size a window of `screen` pixels draws at, for a game of `game` pixels shown at 1x: the
-/// screen's shape, shrunk until the game fills it on one side (its height on a wide phone,
-/// its width on a squarer one such as an unfolded Fold, a tablet or a portrait window). The
-/// display scales the buffers up to the screen. A screen no larger than the game keeps its
-/// size.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn fitted_buffers(screen: (u32, u32), game: (u32, u32)) -> (u32, u32) {
-    let ((w, h), (gw, gh)) = (screen, game);
-    if w == 0 || h == 0 || gw == 0 || gh == 0 {
-        return screen;
-    }
-    // The factor that fits the game on its limiting side: wide screens by height.
-    let (num, den) = if u64::from(w) * u64::from(gh) >= u64::from(h) * u64::from(gw) {
-        (gh, h)
-    } else {
-        (gw, w)
-    };
-    if num >= den {
-        return screen;
-    }
-    let scaled = |v: u32| (u64::from(v) * u64::from(num)).div_ceil(u64::from(den)) as u32;
-    // Even sizes: some displays' scalers want them.
-    let even = |v: u32| (v + 1) & !1;
-    (even(scaled(w)).max(gw.min(w)), even(scaled(h)).max(gh.min(h)))
-}
-
 /// Whether each frame's timeline is logged (`DIVAX_TRACE_FRAMES=1`).
 fn trace_frames() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1120,11 +1038,6 @@ pub fn run(
     });
     let log_fps = std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0");
     let (fullscreen, mouse_touch) = (options.fullscreen, options.mouse_touch);
-    let (target_width, target_height) = if options.auto_scale {
-        (0, 0)
-    } else {
-        (options.target_width, options.target_height)
-    };
     let mut app = App {
         backend,
         screen: None,
@@ -1141,8 +1054,6 @@ pub fn run(
         key_stick_dirs: 0,
         keys: key_map(&input.keyboard),
         fullscreen,
-        target_width,
-        target_height,
         mouse_touch,
         modifiers: Default::default(),
     };
@@ -1157,32 +1068,16 @@ mod tests {
     use winit::keyboard::KeyCode;
 
     #[test]
-    fn buffers_fit_the_game_on_any_screen_shape() {
-        let game = (960, 544);
-        // A wide phone (Galaxy A50, 19.5:9): by height, the sides left over.
-        assert_eq!(fitted_buffers((2256, 1080), game), (1138, 544));
-        // An unfolded Fold (nearly square): by width, room above and below.
-        assert_eq!(fitted_buffers((2176, 1812), game), (960, 800));
-        // A tablet at 16:10 and a portrait window.
-        assert_eq!(fitted_buffers((2560, 1600), game), (960, 600));
-        assert_eq!(fitted_buffers((1080, 2340), game), (960, 2080));
-        // Exactly the game's shape, and a screen smaller than the game.
-        assert_eq!(fitted_buffers((1920, 1088), game), (960, 544));
-        assert_eq!(fitted_buffers((800, 480), game), (800, 480));
+    fn a_picture_stretches_to_any_window() {
+        assert_eq!(fit(960, 544, (1920, 1088)), (0, 0, 1920, 1088));
+        assert_eq!(fit(960, 544, (960, 1000)), (0, 0, 960, 1000));
+        assert_eq!(fit(960, 544, (2000, 544)), (0, 0, 2000, 544));
     }
 
     use super::*;
 
     #[test]
-    fn a_picture_keeps_its_shape_in_any_window() {
-        assert_eq!(fit(960, 544, (1920, 1088)), (0, 0, 1920, 1088));
-        assert_eq!(fit(960, 544, (960, 1000)), (0, 228, 960, 544));
-        assert_eq!(fit(960, 544, (2000, 544)), (520, 0, 960, 544));
-        assert_eq!(fit(960, 544, (1, 1)), (0, 0, 1, 0));
-    }
-
-    #[test]
-    fn blitting_doubles_pixels_and_leaves_bars_black() {
+    fn blitting_stretches_to_fill() {
         let picture = Picture {
             width: 2,
             height: 1,
@@ -1190,9 +1085,8 @@ mod tests {
         };
         let mut buffer = vec![1; 4 * 4];
         blit(&picture, &mut buffer, (4, 4));
-        let bar = [0; 4];
         let row = [7, 7, 9, 9];
-        assert_eq!(buffer, [bar, row, row, bar].concat());
+        assert_eq!(buffer, [row, row, row, row].concat());
     }
 
     #[test]
