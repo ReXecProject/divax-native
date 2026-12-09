@@ -12,11 +12,12 @@ mod desktop {
     use crate::{Controller, ControllerKind, RawGamepad, detect_kind};
     use divax_core::GamepadLayout;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     use windows::Foundation::EventHandler;
     use windows::Gaming::Input::{
-        GameControllerSwitchPosition, Gamepad, IGameController, RawGameController,
+        GameControllerSwitchPosition, Gamepad, GamepadButtons, GamepadReading, GamepadVibration,
+        IGameController, RawGameController,
     };
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::core::Interface;
@@ -54,6 +55,9 @@ mod desktop {
             let _ = RawGameController::RawGameControllerAdded(&EventHandler::<RawGameController>::new(
                 |_, _| Ok(()),
             ));
+            // Also prime standard Gamepad discovery: on current Windows most
+            // non-Xbox pads are exposed there instead of as raw HID controllers.
+            let _ = Gamepad::GamepadAdded(&EventHandler::<Gamepad>::new(|_, _| Ok(())));
         });
     }
 
@@ -61,7 +65,34 @@ mod desktop {
         ensure_winrt();
     }
 
+    /// Gamepad-API pads seen during enumeration, by controller id, for vibration.
+    fn gamepads() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Gamepad>> {
+        static GAMEPADS: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Gamepad>>> =
+            OnceLock::new();
+        GAMEPADS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
     fn motors(slot: u64, strong: f32, weak: f32) -> bool {
+        // A standard Gamepad pad (registered by `read_raw_controllers`): vibrate it
+        // through the Gamepad API, impulse triggers included like on Xbox One.
+        {
+            let pads = gamepads().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pad) = pads.get(&slot) {
+                let trigger = if strong >= 0.6 {
+                    f64::from((strong * 0.35).clamp(0.0, 0.5))
+                } else {
+                    0.0
+                };
+                return pad
+                    .SetVibration(GamepadVibration {
+                        LeftMotor: f64::from(strong.clamp(0.0, 1.0)),
+                        RightMotor: f64::from(weak.clamp(0.0, 1.0)),
+                        LeftTrigger: trigger,
+                        RightTrigger: trigger,
+                    })
+                    .is_ok();
+            }
+        }
         let speed = |v: f32| (v.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
         let vibration = XINPUT_VIBRATION {
             wLeftMotorSpeed: speed(strong),
@@ -308,6 +339,91 @@ mod desktop {
         (r, kind)
     }
 
+    fn gamepad_raw(r: &GamepadReading) -> RawGamepad {
+        let on = |btn: GamepadButtons| (r.Buttons.0 & btn.0) != 0;
+        RawGamepad {
+            a: on(GamepadButtons::A),
+            b: on(GamepadButtons::B),
+            x: on(GamepadButtons::X),
+            y: on(GamepadButtons::Y),
+            up: on(GamepadButtons::DPadUp),
+            down: on(GamepadButtons::DPadDown),
+            left: on(GamepadButtons::DPadLeft),
+            right: on(GamepadButtons::DPadRight),
+            left_shoulder: on(GamepadButtons::LeftShoulder),
+            right_shoulder: on(GamepadButtons::RightShoulder),
+            left_trigger: (r.LeftTrigger as f32).clamp(0.0, 1.0),
+            right_trigger: (r.RightTrigger as f32).clamp(0.0, 1.0),
+            menu: on(GamepadButtons::Menu),
+            options: on(GamepadButtons::View),
+            left_stick_btn: on(GamepadButtons::LeftThumbstick),
+            right_stick_btn: on(GamepadButtons::RightThumbstick),
+            touchpad_btn: false,
+            lx: (r.LeftThumbstickX as f32).clamp(-1.0, 1.0),
+            ly: (r.LeftThumbstickY as f32).clamp(-1.0, 1.0),
+            rx: (r.RightThumbstickX as f32).clamp(-1.0, 1.0),
+            ry: (r.RightThumbstickY as f32).clamp(-1.0, 1.0),
+        }
+    }
+
+    /// The layout the enumeration worker uses, published by `controllers` callers.
+    static LAYOUT_CODE: AtomicU32 = AtomicU32::new(0);
+    /// When the current enumeration worker was spawned (ms since `start`).
+    static WORKER_SPAWNED_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn layout_from_code(code: u32) -> GamepadLayout {
+        match code {
+            1 => GamepadLayout::PlayStation,
+            2 => GamepadLayout::Xbox,
+            3 => GamepadLayout::Switch,
+            _ => GamepadLayout::Auto,
+        }
+    }
+
+    /// Latest WinRT enumeration from the background worker, and when it landed.
+    fn raw_snapshot() -> &'static std::sync::Mutex<(Vec<Controller>, Instant)> {
+        static SNAPSHOT: OnceLock<std::sync::Mutex<(Vec<Controller>, Instant)>> = OnceLock::new();
+        SNAPSHOT.get_or_init(|| {
+            std::sync::Mutex::new((Vec::new(), Instant::now() - Duration::from_secs(3600)))
+        })
+    }
+
+    /// Enumerate WinRT controllers on a worker thread. A controller removed or
+    /// replugged mid-enumeration can leave a WinRT call blocked in the driver
+    /// indefinitely; on the caller's thread that froze the whole game. Here the
+    /// snapshot simply goes stale (treated as "no raw pads"), and a fresh worker
+    /// is spawned to take over once the device settles.
+    fn ensure_raw_worker() {
+        let now_ms = start().elapsed().as_millis() as u64;
+        let spawned = WORKER_SPAWNED_MS.load(Ordering::Relaxed);
+        let stale = {
+            let snap = raw_snapshot().lock().unwrap_or_else(|e| e.into_inner());
+            snap.1.elapsed() > Duration::from_millis(400)
+        };
+        if spawned != 0 && (!stale || now_ms.saturating_sub(spawned) < 2000) {
+            return;
+        }
+        if WORKER_SPAWNED_MS
+            .compare_exchange(spawned, now_ms + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("divax-winrt-pads".into())
+            .spawn(|| {
+                ensure_winrt();
+                loop {
+                    let layout = layout_from_code(LAYOUT_CODE.load(Ordering::Relaxed));
+                    let mut found = Vec::new();
+                    read_raw_controllers(layout, &mut found);
+                    *raw_snapshot().lock().unwrap_or_else(|e| e.into_inner()) =
+                        (found, Instant::now());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+    }
+
     fn read_raw_controllers(layout: GamepadLayout, found: &mut Vec<Controller>) {
         ensure_winrt();
         let Ok(list) = RawGameController::RawGameControllers() else {
@@ -318,11 +434,41 @@ mod desktop {
             let Ok(raw_ctrl) = list.GetAt(i) else {
                 continue;
             };
-            // Skip controllers that XInput / Windows.Gaming.Input.Gamepad already handles so we
-            // never duplicate XInput devices or lose XInput rumble.
+            let vid = raw_ctrl.HardwareVendorId().unwrap_or(0);
+            let pid = raw_ctrl.HardwareProductId().unwrap_or(0);
+            let reported = raw_ctrl
+                .DisplayName()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let name = raw_display_name(vid, pid, &reported);
+            let roamable = raw_ctrl
+                .NonRoamableId()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let id = raw_controller_id(&roamable, vid, pid, i);
+            // Controllers Windows also exposes as a standard Gamepad (most modern
+            // DualShock/DualSense/Switch/generic pads on current Windows): read
+            // those through the Gamepad API's standardized layout instead of
+            // skipping them. An Xbox pad then also appears here beside its XInput
+            // entry; that only duplicates its state, which callers OR together.
             if let Ok(gc) = raw_ctrl.cast::<IGameController>()
-                && Gamepad::FromGameController(&gc).is_ok()
+                && let Ok(gp) = Gamepad::FromGameController(&gc)
             {
+                let Ok(reading) = gp.GetCurrentReading() else {
+                    continue;
+                };
+                let kind = detect_kind(layout, Some(&name), None);
+                gamepads()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, gp);
+                found.push(Controller {
+                    name,
+                    kind,
+                    raw: gamepad_raw(&reading),
+                    id,
+                    touch: false,
+                });
                 continue;
             }
             let button_count = raw_ctrl.ButtonCount().unwrap_or(0).max(0) as usize;
@@ -340,18 +486,6 @@ mod desktop {
             {
                 continue;
             }
-            let vid = raw_ctrl.HardwareVendorId().unwrap_or(0);
-            let pid = raw_ctrl.HardwareProductId().unwrap_or(0);
-            let reported = raw_ctrl
-                .DisplayName()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
-            let name = raw_display_name(vid, pid, &reported);
-            let roamable = raw_ctrl
-                .NonRoamableId()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
-            let id = raw_controller_id(&roamable, vid, pid, i);
             let (raw, kind) =
                 map_raw_controller(vid, pid, &name, layout, &buttons, &switches, &axes);
             found.push(Controller {
@@ -362,6 +496,11 @@ mod desktop {
                 touch: false,
             });
         }
+        // Forget Gamepad-API pads that are gone, so vibration cannot reach them.
+        gamepads()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| found.iter().any(|c| c.id == *id));
     }
 
     pub fn controllers(layout: GamepadLayout) -> Vec<Controller> {
@@ -391,7 +530,26 @@ mod desktop {
                 touch: false,
             });
         }
-        read_raw_controllers(layout, &mut found);
+        // WinRT pads come from the background enumeration worker's snapshot (see
+        // `ensure_raw_worker`): a snapshot that stopped refreshing means the
+        // worker is stuck in a COM call, and those pads read as disconnected
+        // instead of freezing this thread.
+        LAYOUT_CODE.store(
+            match layout {
+                GamepadLayout::Auto => 0,
+                GamepadLayout::PlayStation => 1,
+                GamepadLayout::Xbox => 2,
+                GamepadLayout::Switch => 3,
+            },
+            Ordering::Relaxed,
+        );
+        ensure_raw_worker();
+        {
+            let snap = raw_snapshot().lock().unwrap_or_else(|e| e.into_inner());
+            if snap.1.elapsed() <= Duration::from_millis(400) {
+                found.extend(snap.0.iter().cloned());
+            }
+        }
         found
     }
 

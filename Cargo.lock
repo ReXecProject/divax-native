@@ -1311,6 +1311,7 @@ name = "divax-d3d12"
 version = "0.3.0"
 dependencies = [
  "divax-gfx",
+ "divax-xbone",
  "naga",
  "raw-window-handle",
  "windows 0.62.2",
