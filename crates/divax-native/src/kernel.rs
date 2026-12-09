@@ -203,11 +203,17 @@ fn trace_time(lr: u32) {
     let counts = COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     *counts.lock().unwrap_or_else(|e| e.into_inner()).entry(lr & !1).or_insert(0) += 1;
     if n % 5000 == 0 {
-        let mut v: Vec<(u32, u64)> = counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // Report callers by calls since the last report, so a caller that only
+        // runs while a song plays (a few dozen calls per report) is visible
+        // next to the always-on ones, not buried under their totals.
+        static PREV: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
+        let prev = PREV.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let cur = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = prev.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(u32, u64)> = cur
             .iter()
-            .map(|(k, c)| (*k, *c))
+            .map(|(k, c)| (*k, c.saturating_sub(p.get(k).copied().unwrap_or(0))))
+            .filter(|(_, d)| *d > 0)
             .collect();
         v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         let top: Vec<String> = v
@@ -215,7 +221,8 @@ fn trace_time(lr: u32) {
             .take(8)
             .map(|(a, c)| format!("{a:#010x}:{c}"))
             .collect();
-        eprintln!("[time-trace] total={n} top {}", top.join(" "));
+        eprintln!("[time-trace] total={n} delta {}", top.join(" "));
+        *p = cur.clone();
     }
 }
 
