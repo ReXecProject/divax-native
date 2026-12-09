@@ -403,23 +403,6 @@ component FileRow inherits Rectangle {
     }
 }
 
-component Check inherits HorizontalLayout {
-    in property <int> state;
-    in property <string> text;
-    spacing: 10px;
-    StatusDot {
-        state: root.state;
-        y: 5px;
-    }
-    Text {
-        text: root.text;
-        color: root.state == 2 ? Theme.bad : Theme.muted;
-        font-size: 12px;
-        wrap: word-wrap;
-        horizontal-stretch: 1;
-    }
-}
-
 component Bar inherits Rectangle {
     in property <float> progress;
     height: 6px;
@@ -468,31 +451,12 @@ export component MainWindow inherits Window {
     in-out property <bool> remove-saves;
 
     // Install
-    // Where the game comes from: a decrypted folder (default), or a package unpacked and
-    // decrypted by the player's own tools.
-    in-out property <int> source-mode: 0;
+    // The decrypted game folder to import.
     in property <string> assets-path;
     in property <string> assets-message;
     in property <int> assets-state;
-    in property <string> pkg2zip-path;
-    in property <string> pkg2zip-message;
-    in property <int> pkg2zip-state;
-    in property <string> parser-path;
-    in property <string> parser-message;
-    in property <int> parser-state;
-    in-out property <string> f00d-arg;
     callback pick-assets();
-    callback pick-pkg2zip();
-    callback pick-psvpfsparser();
-    in property <string> pkg-path;
-    in property <string> pkg-message;
-    in property <int> pkg-state;
-    in property <string> license-path;
-    in property <string> license-message;
-    in property <int> license-state;
-    in property <string> keys-path;
-    in property <string> keys-message;
-    in property <int> keys-state;
+
     in property <string> cargo-message;
     in property <int> cargo-state; // 1 once every component is ready
     in property <bool> setting-up;
@@ -544,9 +508,6 @@ export component MainWindow inherits Window {
 
     callback nav(int);
     callback select-game(int);
-    callback pick-pkg();
-    callback pick-license();
-    callback pick-keys();
     callback start-install();
     callback start-setup();
     callback cancel-install();
@@ -698,7 +659,7 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 0 && !root.installed: Section {
                         title: root.selected-game-title + " is not installed yet";
-                        subtitle: "Choose your game package and licence. DivaX turns the game into a native " + (root.platform == "macOS" ? "Mac" : root.platform) + " program.";
+                        subtitle: "Choose the decrypted game folder. DivaX turns it into a native " + (root.platform == "macOS" ? "Mac" : root.platform) + " program.";
                         HorizontalLayout {
                             alignment: start;
                             Action {
@@ -876,79 +837,14 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 1: Section {
                         title: "Game files";
-                        Segmented {
-                            options: ["Decrypted folder", "Package (.pkg)"];
-                            selected <=> root.source-mode;
-                        }
-                        if root.source-mode == 0: FileRow {
+                        FileRow {
                             label: "Game folder";
-                            hint: "A folder holding sce_sys and eboot.elf (or eboot.bin plus your work.bin and keys)";
+                            hint: "A decrypted game folder: sce_sys, eboot.elf (or exec/eboot.elf) and the assets";
                             path: root.assets-path;
                             message: root.assets-message;
                             state: root.assets-state;
                             enabled: !root.installing;
                             pick => { root.pick-assets(); }
-                        }
-                        if root.source-mode == 1: FileRow {
-                            label: "Game package";
-                            hint: "A .pkg file";
-                            path: root.pkg-path;
-                            message: root.pkg-message;
-                            state: root.pkg-state;
-                            enabled: !root.installing;
-                            pick => { root.pick-pkg(); }
-                        }
-                        if root.source-mode == 1: FileRow {
-                            label: "Licence";
-                            hint: "work.bin or a .rif file";
-                            path: root.license-path;
-                            message: root.license-message;
-                            state: root.license-state;
-                            enabled: !root.installing;
-                            pick => { root.pick-license(); }
-                        }
-                        if root.source-mode == 1: FileRow {
-                            label: "pkg2zip";
-                            hint: "Found in PATH when installed; choose it otherwise";
-                            path: root.pkg2zip-path;
-                            message: root.pkg2zip-message;
-                            state: root.pkg2zip-state;
-                            enabled: !root.installing;
-                            pick => { root.pick-pkg2zip(); }
-                        }
-                        if root.source-mode == 1: FileRow {
-                            label: "psvpfsparser";
-                            hint: "Found in PATH when installed; choose it otherwise";
-                            path: root.parser-path;
-                            message: root.parser-message;
-                            state: root.parser-state;
-                            enabled: !root.installing;
-                            pick => { root.pick-psvpfsparser(); }
-                        }
-                        if root.source-mode == 1: HorizontalLayout {
-                            spacing: 16px;
-                            Text {
-                                text: "F00D (-f)";
-                                color: Theme.text;
-                                width: 110px;
-                                vertical-alignment: center;
-                            }
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                text <=> root.f00d-arg;
-                                placeholder-text: "Your F00D cache file or endpoint (optional)";
-                            }
-                        }
-                        Divider { }
-                        Check { state: root.keys-state; text: root.keys-message; }
-                        if root.keys-state != 1: HorizontalLayout {
-                            alignment: start;
-                            Action {
-                                text: "Choose keys.txt…";
-                                quiet: true;
-                                enabled: !root.installing;
-                                clicked => { root.pick-keys(); }
-                            }
                         }
                         HorizontalLayout {
                             spacing: 10px;
@@ -958,9 +854,8 @@ export component MainWindow inherits Window {
                                 text: root.installed ? "Reinstall" : "Install";
                                 primary: true;
                                 min-width: 120px;
-                                enabled: !root.installing && !root.setting-up && !root.running && root.cargo-state == 1
-                                    && ((root.source-mode == 0 && root.assets-state == 1)
-                                        || (root.source-mode == 1 && root.pkg-state == 1 && root.license-state == 1 && root.keys-state == 1));
+                                enabled: !root.installing && !root.setting-up && !root.running
+                                    && root.cargo-state == 1 && root.assets-state == 1;
                                 clicked => { root.start-install(); }
                             }
                             if root.installing: Action {

@@ -26,7 +26,7 @@ offline.
 CLI installation works directly from the AppImage as well:
 
 ```sh
-./DivaX_Native-*-x86_64.AppImage divaxctl install --pkg game.pkg --license work.bin
+./DivaX_Native-*-x86_64.AppImage divaxctl install --assets <decrypted-folder>
 ```
 
 ## Steam Deck support

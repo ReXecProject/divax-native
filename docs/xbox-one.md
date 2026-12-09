@@ -39,7 +39,7 @@ First install the game on the Windows PC, then build the Xbox One UWP package fr
 ### From the CLI
 
 ```powershell
-divaxctl install --game divax --pkg <game.pkg> --license <work.bin>
+divaxctl install --game divax --assets <decrypted-folder>
 divaxctl install --xbone --game divax
 ```
 

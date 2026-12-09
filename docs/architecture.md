@@ -3,11 +3,11 @@
 ## The pipeline
 
 ```text
-your .pkg + work.bin + keys.txt
+your decrypted game folder (app0/ + exec/eboot.elf)
             │
             ▼
- ┌──────────────────────┐   PKG → PFS → app0/; eboot.bin & bundled modules (SELF) → ELF
- │ divax-container      │   keys read strictly from user's external keys.txt
+ ┌──────────────────────┐   param.sfo, eboot.elf, guest modules; no decryption here
+ │ divax-container      │   (PKG/PFS/RIF/SELF readers remain for `divaxctl` diagnostics)
  └──────────┬───────────┘
             ▼
  ┌──────────────────────┐   ELF/PRX segments, SCE module info, NID imports & exports
@@ -34,7 +34,7 @@ your .pkg + work.bin + keys.txt
 | Crate | Role |
 | :--- | :--- |
 | `divax-core` | Shared game catalog (`DivaX`, `DivaF2nd`, `DivaF`), TOML settings, cross-OS data paths, install stages, toolchain detection |
-| `divax-container` | Pure-Rust PKG, PFS, SFO, RIF (`work.bin`), and SELF→ELF readers using user-supplied keys |
+| `divax-container` | SFO reader for the installer; PKG/PFS/RIF and SELF→ELF readers for the advanced `divaxctl` utilities |
 | `divax-loader` | ELF/PRX segment loader, `sceModuleInfo` parser, VitaSDK system NID map (`nidmap.tsv`) |
 | `divax-analyze` | Static ARM/Thumb-2 control-flow discovery and exact function body range solver |
 | `divax-codegen` | Thumb-2 / VFPv3 / NEON decoder, IR builder, reference IR executor, sharded Rust code generator |

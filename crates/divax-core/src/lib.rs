@@ -14,7 +14,7 @@ pub mod resolution;
 pub mod toolchain;
 
 pub use config::{
-    AudioSettings, GameLibraryFiles, GamepadLayout, GraphicsSettings, InputSettings,
+    AudioSettings, GamepadLayout, GraphicsSettings, InputSettings,
     LibrarySettings, ResolutionMode, SaveSettings, Settings, SettingsError,
 };
 pub use display::DisplayInfo;

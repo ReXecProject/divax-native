@@ -183,11 +183,8 @@ fn help() {
          \n\
          SET UP AND INSTALL:\n\
          \x20   setup                            Get the developer tools, Rust, the runtime and its crates\n\
-         \x20   install --pkg <.pkg> --license <work.bin> [--jobs <n>]\n\
-         \x20                                    Decrypt, recompile, build and pre-cache the game\n\
-         \x20   install --assets <folder>        Build from an already-decrypted game folder\n\
-         \x20   install --pkg <pkg> --license <work.bin> --pkg2zip <bin> --psvpfsparser <bin>\n\
-         \x20       [--f00d <file|endpoint>]     Unpack and decrypt with the player's own tools\n\
+         \x20   install --assets <folder> [--jobs <n>]\n\
+         \x20                                    Recompile, build and pre-cache a decrypted game folder\n\
          \x20   install --rebuild                Recompile and rebuild the installed game\n\
          \x20   install --android [--jobs <n>]  Build the installed game as a signed arm64 APK\n\
          \x20                                    (the NDK is downloaded and set up as needed)\n\

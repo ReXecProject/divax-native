@@ -46,9 +46,9 @@ and controllers.
 - **Cross-platform launcher:** one Slint desktop app sets up toolchains, installs games, manages
   per-game save backups, and packages Android APKs and Xbox One UWP `.msix` builds.
 
-> **Bring your own game files & keys.** DivaX contains no copyrighted game data, firmware, or
-> cryptographic keys. Decrypting a `.pkg` + `work.bin` requires your own external `keys.txt`
-> ([Installing & Keys](docs/installing.md#keys)).
+> **Bring your own game files.** DivaX contains no copyrighted game data, firmware, or keys, and
+> does not decrypt anything: prepare a decrypted game folder with your own tools
+> ([Installing](docs/installing.md)).
 
 ---
 
@@ -115,11 +115,8 @@ on the dedicated Xbox One controller profile.
 1. **Download or build** the launcher for your OS (**macOS**, **Windows**, or **Linux**).
 2. **Set up build tools (`divaxctl setup`):** on first launch, the launcher configures Rust (`>= 1.88`)
    and native C/C++ build tools automatically.
-3. **Prepare your files:** the default is a **decrypted game folder** (`sce_sys` and `eboot.elf`,
-   or `eboot.bin` together with `work.bin` and your `keys.txt`). For a package, select
-   **Package (.pkg)** and give the `.pkg` and its `work.bin`; DivaX then runs your own
-   `pkg2zip` and `psvpfsparser` (found in `PATH` or chosen in the UI) and passes your F00D
-   argument to `-f`. No Sony keys or services are part of DivaX.
+3. **Prepare your files:** a **decrypted game folder** with `sce_sys`, `eboot.elf` (or
+   `exec/eboot.elf`) and the assets. DivaX performs no unpacking or decryption itself.
 4. **Install:** pick the game on the **Install** page and press **Install**. Static recompilation
    and shader pre-caching run once per game.
 5. **Target mobile or console (optional):**
@@ -145,7 +142,6 @@ DivaX/
 ├── Game/<TitleId>/     app0/, exec/, bin/ (native executable), shaders/, install.toml
 ├── Toolchain/          Rust, Windows/Android/UWP SDK cache, runtime source
 ├── Logs/               runtime & install logs
-├── keys.txt            user-supplied decryption keys (never bundled)
 └── settings.toml       shared graphics, controls, and audio settings
 ```
 
@@ -175,9 +171,7 @@ cargo test --workspace --release
 Install games from the command line:
 
 ```sh
-./target/release/divaxctl install --game divax    --pkg <divax.pkg>    --license <work.bin>
-./target/release/divaxctl install --game divaf2nd --pkg <divaf2nd.pkg> --license <work.bin>
-./target/release/divaxctl install --game divaf    --pkg <divaf.pkg>    --license <work.bin>
+./target/release/divaxctl install --game divax --assets <decrypted-folder>
 ./target/release/divaxctl install --android --game divax
 ```
 

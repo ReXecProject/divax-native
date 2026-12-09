@@ -31,7 +31,7 @@ divaxctl install --xbone   --game <divax|divaf2nd|divaf>   # Windows PC required
 
 When developing `divax-native`, `divax-boot`, `divax-rt`, `divax-gpu`, `divax-gfx`, `divax-audio`,
 `divax-input`, `divax-d3d12`, `divax-vulkan`, `divax-metal`, or `divax-xbone`, rebuild an existing
-installation cleanly without re-extracting the `.pkg`:
+installation cleanly from the decrypted folder it was installed from:
 
 ```sh
 cargo run --release -p divax-cli -- install --rebuild --game divax

@@ -113,7 +113,6 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_display(&ui, &launcher.settings.lock().unwrap(), &launcher.monitor_modes);
     refresh_library(&ui, &launcher);
     refresh_files(&ui, &launcher);
-    refresh_sources(&ui);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let (platform, api) = match std::env::consts::OS {
         "macos" => ("macOS", "Metal"),
@@ -244,74 +243,6 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // ── Files ────────────────────────────────────────────────────────────────────────────────────
-    ui.on_pick_pkg({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            let current_game = launcher.selected_game();
-            let title = format!("Choose the {} (EU) package", current_game.spec().title);
-            if let Some(path) = desktop::choose_file(&title, &["pkg"]) {
-                // Auto-switch to the matching supported game if the user picked another title's PKG.
-                let target_game = divax_container::pkg::identify(&path)
-                    .ok()
-                    .and_then(|info| GameId::from_title_id(&info.title_id))
-                    .unwrap_or(current_game);
-                update_setting(&launcher, |s| {
-                    s.library.selected_game = target_game;
-                    s.library
-                        .set_pkg_for(target_game, path.display().to_string());
-                });
-                let ui = weak.unwrap();
-                refresh_library(&ui, &launcher);
-                refresh_files(&ui, &launcher);
-            }
-        }
-    });
-    ui.on_pick_license({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            let current_game = launcher.selected_game();
-            if let Some(path) =
-                desktop::choose_file("Choose the licence (work.bin)", &["bin", "rif"])
-            {
-                let target_game = divax_container::rif::Licence::read(&path)
-                    .ok()
-                    .and_then(|l| GameId::from_title_id(&l.title_id))
-                    .unwrap_or(current_game);
-                update_setting(&launcher, |s| {
-                    s.library.selected_game = target_game;
-                    s.library
-                        .set_license_for(target_game, path.display().to_string());
-                });
-                let ui = weak.unwrap();
-                refresh_library(&ui, &launcher);
-                refresh_files(&ui, &launcher);
-            }
-        }
-    });
-    ui.on_pick_keys({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            if let Some(path) = desktop::choose_file(
-                "Choose your keys.txt",
-                &["txt"],
-            ) {
-                // Kept in the data folder's keys.txt, readable by its owner only.
-                let kept = launcher.paths.root.join(divax_container::keys::FILE_NAME);
-                let file = match divax_container::keys::add_to_file(&path, &kept) {
-                    Ok(_) => kept,
-                    Err(_) => path,
-                };
-                update_setting(&launcher, |s| {
-                    s.library.keys_file = file.display().to_string()
-                });
-                refresh_files(&weak.unwrap(), &launcher);
-            }
-        }
-    });
-
     ui.on_pick_assets({
         let weak = ui.as_weak();
         move || {
@@ -324,29 +255,6 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    ui.on_pick_pkg2zip({
-        let weak = ui.as_weak();
-        move || {
-            if let Some(path) = desktop::choose_file("Choose pkg2zip", &[]) {
-                let ui = weak.unwrap();
-                ui.set_pkg2zip_state(1);
-                ui.set_pkg2zip_message("Ready".into());
-                ui.set_pkg2zip_path(path.display().to_string().into());
-            }
-        }
-    });
-    ui.on_pick_psvpfsparser({
-        let weak = ui.as_weak();
-        move || {
-            if let Some(path) = desktop::choose_file("Choose psvpfsparser", &[]) {
-                let ui = weak.unwrap();
-                ui.set_parser_state(1);
-                ui.set_parser_message("Ready".into());
-                ui.set_parser_path(path.display().to_string().into());
-            }
-        }
-    });
-
     // ── Install ──────────────────────────────────────────────────────────────────────────────────
     ui.on_start_install({
         let weak = ui.as_weak();
@@ -539,14 +447,6 @@ fn pad_family(launcher: &Launcher) -> PadFamily {
 }
 
 /// The Controls page's rows, from the settings.
-/// `name` in `PATH` (`.exe` on Windows), for the player's unpacking tools.
-fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
-    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(&exe))
-        .find(|path| path.is_file())
-}
-
 /// Whether `path` holds a game the importer can read: `sce_sys` and `eboot.elf`, or
 /// `eboot.bin` (decrypted then with the licence and keys), under it or under `app0/`.
 fn check_assets(path: &str) -> (i32, String) {
@@ -570,40 +470,6 @@ fn check_assets(path: &str) -> (i32, String) {
     } else {
         (2, "No eboot.bin or eboot.elf in this folder.".into())
     }
-}
-
-/// Find the external tools in `PATH` once, and say so in their rows.
-fn refresh_sources(ui: &MainWindow) {
-    for (name, set_path, set_state, set_message) in [
-        (
-            "pkg2zip",
-            MainWindow::set_pkg2zip_path as fn(&MainWindow, SharedString),
-            MainWindow::set_pkg2zip_state as fn(&MainWindow, i32),
-            MainWindow::set_pkg2zip_message as fn(&MainWindow, SharedString),
-        ),
-        (
-            "psvpfsparser",
-            MainWindow::set_parser_path as fn(&MainWindow, SharedString),
-            MainWindow::set_parser_state as fn(&MainWindow, i32),
-            MainWindow::set_parser_message as fn(&MainWindow, SharedString),
-        ),
-    ] {
-        if let Some(found) = find_in_path(name) {
-            set_path(ui, found.display().to_string().into());
-            set_state(ui, 1);
-            set_message(ui, "Found in PATH".into());
-        } else {
-            set_state(ui, 0);
-            set_message(
-                ui,
-                format!("{name} was not found: install it and put it in PATH, or choose it").into(),
-            );
-        }
-    }
-    let assets = ui.get_assets_path().to_string();
-    let (state, message) = check_assets(&assets);
-    ui.set_assets_state(state);
-    ui.set_assets_message(message.into());
 }
 
 fn refresh_bindings(ui: &MainWindow, launcher: &Launcher) {
@@ -965,128 +831,11 @@ fn toast(ui: &MainWindow, text: String) {
 
 // ── Files ────────────────────────────────────────────────────────────────────────────────────────
 
-fn refresh_files(ui: &MainWindow, launcher: &Launcher) {
-    // Keys are found, not asked for: the file picked before, `keys.txt` in the data folder, or a
-    // `keys.txt` beside the package or the licence (copied into the data folder once).
-    let kept = launcher.paths.root.join(divax_container::keys::FILE_NAME);
-    let current = launcher.settings.lock().unwrap().library.clone();
-    let selected = current.selected_game;
-    let cur_pkg = current.pkg_for(selected).to_string();
-    let cur_lic = current.license_for(selected).to_string();
-    if !Path::new(&current.keys_file).is_file() {
-        let beside = |file: &str| {
-            Path::new(file)
-                .parent()
-                .map(|d| d.join(divax_container::keys::FILE_NAME))
-                .filter(|k| !file.is_empty() && k.is_file())
-        };
-        let found = Some(kept.clone()).filter(|k| k.is_file()).or_else(|| {
-            let from = beside(&cur_pkg).or_else(|| beside(&cur_lic))?;
-            Some(
-                if divax_container::keys::add_to_file(&from, &kept).is_ok() {
-                    kept.clone()
-                } else {
-                    from
-                },
-            )
-        });
-        update_setting(launcher, |s| {
-            s.library.keys_file = found.map(|k| k.display().to_string()).unwrap_or_default();
-        });
-    }
-    let s = launcher.settings.lock().unwrap().clone();
-    let pkg_path = s.library.pkg_for(selected).to_string();
-    let license_path = s.library.license_for(selected).to_string();
-    ui.set_pkg_path(pkg_path.clone().into());
-    ui.set_license_path(license_path.clone().into());
-    ui.set_keys_path(s.library.keys_file.clone().into());
-
-    // Package: identity from the plaintext header; no keys needed.
-    let mut key_revision = None;
-    let mut content_id = None;
-    let (state, message) = if pkg_path.is_empty() {
-        (0, String::new())
-    } else {
-        match divax_container::pkg::identify(Path::new(&pkg_path)) {
-            Ok(info) => {
-                key_revision = Some(info.key_type);
-                content_id = Some(info.content_id.clone());
-                match game::check_identity_for(
-                    selected,
-                    &info.title_id,
-                    &info.content_id,
-                    &info.app_version,
-                    info.kind == divax_container::pkg::Kind::Patch,
-                ) {
-                    Ok(()) => (
-                        1,
-                        format!(
-                            "{} · {} · v{} · Europe · {:.2} GiB",
-                            info.title,
-                            info.content_id,
-                            info.app_version,
-                            info.total_size as f64 / (1u64 << 30) as f64
-                        ),
-                    ),
-                    Err(e) => (2, e),
-                }
-            }
-            Err(e) => (2, format!("Not a valid Vita package: {e}")),
-        }
-    };
-    ui.set_pkg_state(state);
-    ui.set_pkg_message(message.into());
-
-    let (state, message) = if license_path.is_empty() {
-        (0, String::new())
-    } else {
-        match divax_container::rif::Licence::read(Path::new(&license_path)) {
-            Ok(l) => match &content_id {
-                Some(c) if *c != l.content_id => (
-                    2,
-                    format!("This licence is for other content: {}", l.content_id),
-                ),
-                _ => (1, format!("Licence {}", l.content_id)),
-            },
-            Err(e) => (2, format!("Could not read the licence: {e}")),
-        }
-    };
-    ui.set_license_state(state);
-    ui.set_license_message(message.into());
-
-    let (state, message) = if s.library.keys_file.is_empty() {
-        (
-            2,
-            "Decryption keys not found. Put your keys.txt next to the package, or choose it."
-                .to_string(),
-        )
-    } else {
-        match divax_container::keys::KeySet::from_path(Path::new(&s.library.keys_file)) {
-            Ok(keys) => match key_revision {
-                Some(r) if !keys.package_revisions().contains(&r) => (
-                    2,
-                    format!(
-                        "No package key for revision {r}, which this package needs. Add it to your keys.txt."
-                    ),
-                ),
-                _ if !keys.decrypts_programs() => (
-                    2,
-                    "The package can be opened, but the game's programs need SELF and NPDRM keys too. Add them to your keys.txt."
-                        .to_string(),
-                ),
-                _ => (
-                    1,
-                    format!(
-                        "Decryption keys found · {} SELF keys",
-                        keys.self_key_count()
-                    ),
-                ),
-            },
-            Err(e) => (2, format!("Could not read the key file: {e}")),
-        }
-    };
-    ui.set_keys_state(state);
-    ui.set_keys_message(message.into());
+fn refresh_files(ui: &MainWindow, _launcher: &Launcher) {
+    let assets = ui.get_assets_path().to_string();
+    let (state, message) = check_assets(&assets);
+    ui.set_assets_state(state);
+    ui.set_assets_message(message.into());
 }
 
 /// Windows: where the launcher's own payload was unpacked ([`bundle::unpacked`]).
@@ -1323,34 +1072,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
         command.arg("--xbone");
     } else if rebuild {
         command.arg("--rebuild");
-    } else if ui.get_source_mode() == 0 {
-        command.args(["--assets", ui.get_assets_path().as_ref()]);
-        let licence = s.library.license_for(game);
-        if !licence.is_empty() {
-            command.args(["--license", licence]);
-        }
     } else {
-        command.args([
-            "--pkg",
-            s.library.pkg_for(game),
-            "--license",
-            s.library.license_for(game),
-        ]);
-        let pkg2zip = ui.get_pkg2zip_path().to_string();
-        let parser = ui.get_parser_path().to_string();
-        if !pkg2zip.is_empty() {
-            command.args(["--pkg2zip", &pkg2zip]);
-        }
-        if !parser.is_empty() {
-            command.args(["--psvpfsparser", &parser]);
-        }
-        let f00d = ui.get_f00d_arg().to_string();
-        if !f00d.is_empty() {
-            command.args(["--f00d", &f00d]);
-        }
-    }
-    if !s.library.keys_file.is_empty() && !android && !xbone {
-        command.args(["--keys", &s.library.keys_file]);
+        command.args(["--assets", ui.get_assets_path().as_ref()]);
     }
     // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
     command.env("PATH", toolchain::search_path(None));

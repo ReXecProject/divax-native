@@ -207,14 +207,6 @@ impl Default for SaveSettings {
     }
 }
 
-/// Remembered package and licence paths for one game.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-pub struct GameLibraryFiles {
-    pub pkg: String,
-    pub license: String,
-}
-
 /// Library options.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -223,62 +215,10 @@ pub struct LibrarySettings {
     pub extra_scan_dir: String,
     /// Folders the library never scans.
     pub ignored_dirs: Vec<String>,
-    /// The user's own key file (`key = value` lines) for PKG and SELF decryption.
+    /// The user's own key file (`key = value` lines), for the advanced SELF utilities.
     pub keys_file: String,
     /// Active game selected in the launcher.
     pub selected_game: GameId,
-    /// Last package and licence picked (legacy DivaX fallback).
-    pub last_pkg: String,
-    pub last_license: String,
-    /// Per-game remembered package and licence paths, keyed by `GameSpec::slug`.
-    pub games: std::collections::BTreeMap<String, GameLibraryFiles>,
-}
-
-impl LibrarySettings {
-    /// Last chosen `.pkg` path for `game`.
-    pub fn pkg_for(&self, game: GameId) -> &str {
-        if let Some(entry) = self.games.get(game.spec().slug)
-            && !entry.pkg.is_empty()
-        {
-            return &entry.pkg;
-        }
-        if game == GameId::DivaX {
-            return &self.last_pkg;
-        }
-        ""
-    }
-
-    /// Last chosen licence (`work.bin`/`.rif`) path for `game`.
-    pub fn license_for(&self, game: GameId) -> &str {
-        if let Some(entry) = self.games.get(game.spec().slug)
-            && !entry.license.is_empty()
-        {
-            return &entry.license;
-        }
-        if game == GameId::DivaX {
-            return &self.last_license;
-        }
-        ""
-    }
-
-    /// Remember the `.pkg` path for `game`.
-    pub fn set_pkg_for(&mut self, game: GameId, path: String) {
-        if game == GameId::DivaX {
-            self.last_pkg = path.clone();
-        }
-        self.games.entry(game.spec().slug.to_string()).or_default().pkg = path;
-    }
-
-    /// Remember the licence path for `game`.
-    pub fn set_license_for(&mut self, game: GameId, path: String) {
-        if game == GameId::DivaX {
-            self.last_license = path.clone();
-        }
-        self.games
-            .entry(game.spec().slug.to_string())
-            .or_default()
-            .license = path;
-    }
 }
 
 /// A settings file that exists but cannot be read or parsed.

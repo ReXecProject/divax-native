@@ -14,7 +14,7 @@ library into `Toolchain/` by itself; no `adb`, SDK manager or Java is involved.
 From the CLI:
 
 ```sh
-divaxctl install --game divax --pkg <game.pkg> --license <work.bin>
+divaxctl install --game divax --assets <decrypted-folder>
 divaxctl install --android --game divax
 ```
 

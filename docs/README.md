@@ -11,7 +11,7 @@ into native Rust programs for **macOS**, **Windows**, **Linux / Steam Deck**, **
 | [Recompiler](recompiler.md) | ARMv7 Thumb-2 / VFPv3 / NEON discovery, IR, Rust emission, and verification |
 | [Native runtime](runtime.md) | Shared PS Vita OS/library layer and optional per-game native fast paths |
 | [Graphics, sound and timing](graphics-and-timing.md) | Metal, Vulkan, OpenGL ES, Direct3D 12/11, shader cache, audio, movies, and frame pacing |
-| [Installing and the data folder](installing.md) | Toolchain setup, install stages, external `keys.txt`, and per-OS data folders |
+| [Installing and the data folder](installing.md) | Toolchain setup, installing from a decrypted folder, and per-OS data folders |
 | [Windows](windows.md) | Desktop Windows builds (D3D12/D3D11, XInput + HID controllers) and Xbox One host setup |
 | [Linux and Steam Deck](linux.md) | Vulkan 1.3, ALSA/PipeWire, FFmpeg, evdev & Steam Deck support, AppImage |
 | [Android](android.md) | On-device APK packaging, Vulkan/GLES3 rendering, AAudio, touch controls, controllers |
@@ -23,7 +23,7 @@ into native Rust programs for **macOS**, **Windows**, **Linux / Steam Deck**, **
 
 - **Strict clean-room implementation:** no Sony SDK files, no game assets or copyrighted code, and no
   decryption keys exist anywhere in the repository. Keys are supplied externally by the user via
-  `keys.txt`.
+  a decrypted game folder.
 - **No binary patching of guest code:** runtime behaviour rules (frame pacing, display fit, input
   bindings, haptics) live cleanly in the native runtime.
 - **No dynamic syscall VM:** imports are statically resolved either to translated bundled modules,

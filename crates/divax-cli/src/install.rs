@@ -15,31 +15,24 @@
 //! `@error <text>`; everything else on stdout and stderr is a log line.
 
 use divax_container::sfo::{self, AppInfo};
-use divax_container::{keys, pfs, pkg, rif};
 use divax_core::Paths;
 use divax_core::game::{self, GameId, Installed, Layout};
 use divax_core::toolchain::{self, Toolchain};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use divax_core::game::INSTALL_STAGES as STAGES;
 
 pub struct Request {
-    pub pkg: PathBuf,
-    pub license: PathBuf,
-    /// A folder of an already-decrypted game, used instead of a package.
-    pub assets: Option<PathBuf>,
-    /// External unpacking and decryption tools (never bundled: the player brings them).
-    pub pkg2zip: Option<PathBuf>,
-    pub psvpfsparser: Option<PathBuf>,
-    /// What `psvpfsparser -f` takes: the player's F00D cache file or endpoint.
-    pub f00d: Option<String>,
+    /// A folder holding the game's decrypted files: `sce_sys`, `eboot.elf` (or `exec/` with it)
+    /// and the assets.
+    pub assets: PathBuf,
     pub jobs: u32,
     /// Only stages 4–7, from the decrypted files a previous install left.
     pub rebuild: bool,
-    /// Target game (`--game divax|divaf2nd`). For full installs, inferred from the PKG if omitted.
+    /// Target game (`--game divax|divaf2nd`). Read from the folder's `param.sfo` when omitted.
     pub game: Option<GameId>,
 }
 
@@ -83,127 +76,79 @@ pub fn install(request: &Request) -> Result<(), String> {
         let layout = Layout::for_game(&paths, game);
         return rebuild(request, &layout);
     }
-    if request.assets.is_some() || request.pkg2zip.is_some() {
-        return install_from_source(request, &paths);
-    }
-    let started = Instant::now();
-
-    // 0. check
-    stage(0);
-    let info =
-        pkg::identify(&request.pkg).map_err(|e| format!("Could not read the package: {e}"))?;
-    println!("{}", info.summary());
-    let detected = game::check_identity(
-        &info.title_id,
-        &info.content_id,
-        &info.app_version,
-        info.kind == pkg::Kind::Patch,
-    )?;
-    if let Some(expected) = request.game
-        && expected != detected
-    {
-        game::check_identity_for(
-            expected,
-            &info.title_id,
-            &info.content_id,
-            &info.app_version,
-            info.kind == pkg::Kind::Patch,
-        )?;
-    }
-    let layout = Layout::for_game(&paths, detected);
-    let licence = rif::Licence::read(&request.license)
-        .map_err(|e| format!("Could not read the licence (work.bin): {e}"))?;
-    if licence.content_id != info.content_id {
-        return Err(format!(
-            "The licence is for another package: licence {}, package {}",
-            licence.content_id, info.content_id
-        ));
-    }
-    if keys::pkg_vita_key(info.key_type).is_none() {
-        return Err(format!(
-            "No package key for revision {}. Put your keys.txt next to the package or in the data folder, or pass it with `--keys <file>`.",
-            info.key_type
-        ));
-    }
-    if let Some(file) = std::env::var_os("DIVAX_KEYS_FILE")
-        && let Ok(found) = keys::KeySet::from_path(Path::new(&file))
-        && !found.decrypts_programs()
-    {
-        return Err("The keys open the package but not the game's programs: SELF and NPDRM keys are missing from your keys.txt.".into());
-    }
-    let cargo = toolchain(&paths)?;
-    if !toolchain::developer_tools() {
-        return Err(if cfg!(target_os = "macos") {
-            "Apple's developer tools are missing. Open the launcher to set them up, or run `divaxctl setup`."
-        } else {
-            "No linker is set up. Open the launcher to set it up, or run `divaxctl setup`."
-        }
-        .into());
-    }
-    {
-        // Peak space is either raw + app0 during unpack (~2x package size) or app0 + Cargo
-        // build artefacts (~3 GiB) during compilation, plus 1 GiB of headroom.
-        let need = (info.total_size * 2).max(info.total_size + (3u64 << 30)) + (1u64 << 30);
-        if let Some(free) = free_space(&paths.library)
-            && free < need
-        {
-            return Err(format!(
-                "Not enough disk space: {:.1} GiB free, {:.1} GiB needed.",
-                gib(free),
-                gib(need)
-            ));
-        }
-    }
-    progress(0, 1.0, &format!("{} · v{}", info.title, info.app_version));
-
-    {
-        for dir in [
-            &layout.raw,
-            &layout.app0,
-            &layout.exec,
-            &layout.bin,
-            &layout.workspace,
-        ] {
-            if dir.exists() {
-                std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            }
-        }
-        let _ = std::fs::remove_file(&layout.manifest);
-        extract(request, &layout)?;
-        decrypt_pfs(&layout, &licence)?;
-        decrypt_selfs(&layout, &licence)?;
-        stage(4);
-        progress(4, 0.05, "analysing code");
-        let functions = crate::recompile::recompile(
-            &layout.eboot(),
-            Some(&layout.modules()),
-            &layout.workspace,
-            layout.game,
-        )?;
-        progress(4, 1.0, &format!("{functions} functions translated to Rust"));
-    }
-
-    build(&cargo, &layout, request.jobs)?;
-
-    finish(
-        &layout,
-        Installed {
-            title: info.title.clone(),
-            title_id: info.title_id.clone(),
-            content_id: info.content_id.clone(),
-            version: info.app_version.clone(),
-            ..Installed::default()
-        },
-        started,
-    )?;
-    shader_cache(&layout)
+    install_from_folder(request, &paths)
 }
 
-/// A game from a decrypted folder, or from a package unpacked by `pkg2zip` and decrypted by
-/// `psvpfsparser` (the player's own tools; nothing of Sony's is in DivaX).
-fn install_from_source(request: &Request, paths: &Paths) -> Result<(), String> {
+/// Install from a folder of decrypted game files: the only source DivaX takes.
+fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
     let started = Instant::now();
     stage(0);
+    let source = &request.assets;
+    if !source.is_dir() {
+        return Err(format!("{} is not a folder.", source.display()));
+    }
+
+    // The application tree is the folder itself or its `app0/`.
+    let app0_src = if source.join("app0/sce_sys").is_dir() {
+        source.join("app0")
+    } else {
+        source.clone()
+    };
+    let sfo_path = app0_src.join("sce_sys/param.sfo");
+    if !sfo_path.is_file() {
+        return Err(format!(
+            "{} has no sce_sys/param.sfo: point at a decrypted game folder.",
+            app0_src.display()
+        ));
+    }
+    let info = std::fs::read(&sfo_path)
+        .ok()
+        .and_then(|bytes| sfo::parse(&bytes).ok())
+        .map(|sfo| AppInfo::from_sfo(&sfo));
+    let detected = info
+        .as_ref()
+        .and_then(|i| GameId::from_title_id(&i.title_id))
+        .unwrap_or(GameId::DivaX);
+    let game = match request.game {
+        Some(expected) if expected != detected => {
+            return Err(format!(
+                "This folder is {} ({}), not {}.",
+                detected.spec().short_title,
+                detected.spec().title_id,
+                expected.spec().short_title
+            ));
+        }
+        Some(expected) => expected,
+        None => detected,
+    };
+    let layout = Layout::for_game(paths, game);
+
+    // The code: `exec/eboot.elf` beside the application, or an `eboot.elf` next to `sce_sys`.
+    let elf_dir = [source.clone(), source.join("exec")]
+        .into_iter()
+        .find(|dir| dir.join("eboot.elf").is_file())
+        .ok_or_else(|| {
+            format!(
+                "{} has no eboot.elf: give a folder with the decrypted program (exec/eboot.elf).",
+                source.display()
+            )
+        })?;
+
+    let pick = |value: Option<String>, fallback: String| {
+        value.filter(|v| !v.is_empty()).unwrap_or(fallback)
+    };
+    let title = pick(
+        info.as_ref().map(|i| i.title.clone()),
+        game.spec().title.to_string(),
+    );
+    let title_id = pick(
+        info.as_ref().map(|i| i.title_id.clone()),
+        game.spec().title_id.to_string(),
+    );
+    let version = info.as_ref().map(|i| i.app_version.clone()).unwrap_or_default();
+    let content_id = info.as_ref().map(|i| i.content_id.clone()).unwrap_or_default();
+    println!("{title} {title_id} · v{version}");
+
     let cargo = toolchain(paths)?;
     if !toolchain::developer_tools() {
         return Err(if cfg!(target_os = "macos") {
@@ -213,84 +158,17 @@ fn install_from_source(request: &Request, paths: &Paths) -> Result<(), String> {
         }
         .into());
     }
-
-    let mut staging: Option<PathBuf> = None;
-    let source = if let Some(folder) = &request.assets {
-        if !folder.is_dir() {
-            return Err(format!("{} is not a folder.", folder.display()));
-        }
-        folder.clone()
-    } else {
-        let pkg2zip = request
-            .pkg2zip
-            .as_ref()
-            .ok_or("--pkg2zip is needed to unpack a package")?;
-        let parser = request
-            .psvpfsparser
-            .as_ref()
-            .ok_or("--psvpfsparser is needed to decrypt a package")?;
-        if request.pkg.as_os_str().is_empty() || request.license.as_os_str().is_empty() {
-            return Err("A package needs both --pkg and --license".into());
-        }
-        let root = std::env::temp_dir().join(format!("divax-unpack-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        progress(0, 0.10, "extracting the package (pkg2zip)");
-        run_tool(pkg2zip, &["-x".into(), request.pkg.clone().into_os_string()], &root)?;
-        let extracted = single_dir(&root)?;
-        let package_dir = extracted.join("sce_sys/package");
-        std::fs::create_dir_all(&package_dir).map_err(|e| e.to_string())?;
-        std::fs::copy(&request.license, package_dir.join("work.bin"))
-            .map_err(|e| format!("Could not place work.bin: {e}"))?;
-        let decrypted = root.join("decrypted");
-        progress(0, 0.55, "decrypting the file system (psvpfsparser)");
-        let mut args: Vec<std::ffi::OsString> = vec![
-            "-i".into(),
-            extracted.clone().into_os_string(),
-            "-o".into(),
-            decrypted.clone().into_os_string(),
-        ];
-        if let Some(f00d) = &request.f00d
-            && !f00d.is_empty()
-        {
-            args.push("-f".into());
-            args.push(f00d.into());
-        }
-        run_tool(parser, &args, &root)?;
-        if !decrypted.is_dir() {
-            return Err(format!("psvpfsparser wrote no {} folder.", decrypted.display()));
-        }
-        staging = Some(root);
-        decrypted
-    };
-
-    // The folder may be the application itself or hold it under `app0/`.
-    let app0_src = if source.join("app0/sce_sys").is_dir() {
-        source.join("app0")
-    } else {
-        source.clone()
-    };
-    if !app0_src.join("sce_sys").exists()
-        && !app0_src.join("eboot.bin").exists()
-        && !app0_src.join("eboot.elf").exists()
+    let need = (3u64 << 30) + (1u64 << 30);
+    if let Some(free) = free_space(&paths.library)
+        && free < need
     {
         return Err(format!(
-            "{} does not look like a game folder (no sce_sys, eboot.bin or eboot.elf).",
-            app0_src.display()
+            "Not enough disk space: {:.1} GiB free, {:.1} GiB needed.",
+            gib(free),
+            gib(need)
         ));
     }
-    let game = request.game.unwrap_or(GameId::DivaX);
-    let layout = Layout::for_game(paths, game);
-    let info = std::fs::read(app0_src.join("sce_sys/param.sfo"))
-        .ok()
-        .and_then(|bytes| sfo::parse(&bytes).ok())
-        .map(|sfo| AppInfo::from_sfo(&sfo));
-    let pick = |value: Option<String>, fallback: String| value.filter(|v| !v.is_empty()).unwrap_or(fallback);
-    let title = pick(info.as_ref().map(|i| i.title.clone()), game.spec().title.to_string());
-    let title_id = pick(info.as_ref().map(|i| i.title_id.clone()), game.spec().title_id.to_string());
-    let version = info.as_ref().map(|i| i.app_version.clone()).unwrap_or_default();
-    let content_id = info.as_ref().map(|i| i.content_id.clone()).unwrap_or_default();
-    println!("{title} {title_id} · v{version}");
+    progress(0, 1.0, &format!("{title} · v{version}"));
 
     for dir in [
         &layout.raw,
@@ -305,17 +183,25 @@ fn install_from_source(request: &Request, paths: &Paths) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&layout.manifest);
     game::copy_tree(&app0_src, &layout.app0).map_err(|e| e.to_string())?;
-    let exec_src = source.join("exec");
-    if exec_src.join("eboot.elf").is_file() {
-        game::copy_tree(&exec_src, &layout.exec).map_err(|e| e.to_string())?;
-    } else {
-        if request.license.as_os_str().is_empty() {
-            return Err("This folder still holds an encrypted eboot.bin: point at a folder with exec/eboot.elf, or give the work.bin licence and your keys.".into());
+    std::fs::create_dir_all(&layout.exec).map_err(|e| e.to_string())?;
+    std::fs::copy(elf_dir.join("eboot.elf"), layout.eboot())
+        .map_err(|e| format!("{}: {e}", layout.eboot().display()))?;
+    let modules = [elf_dir.join("modules"), app0_src.clone()]
+        .into_iter()
+        .find(|dir| dir.join("modules").is_dir() || dir.join("sce_module").is_dir());
+    let modules = modules.map(|dir| {
+        if dir.join("modules").is_dir() {
+            dir.join("modules")
+        } else {
+            dir.join("sce_module")
         }
-        let licence = rif::Licence::read(&request.license)
-            .map_err(|e| format!("Could not read the licence (work.bin): {e}"))?;
-        decrypt_selfs(&layout, &licence)?;
+    });
+    if let Some(modules) = modules
+        && modules.is_dir()
+    {
+        game::copy_tree(&modules, &layout.modules()).map_err(|e| e.to_string())?;
     }
+
     stage(4);
     progress(4, 0.05, "analysing code");
     let functions = crate::recompile::recompile(
@@ -337,42 +223,7 @@ fn install_from_source(request: &Request, paths: &Paths) -> Result<(), String> {
         },
         started,
     )?;
-    if let Some(root) = staging {
-        let _ = std::fs::remove_dir_all(root);
-    }
     shader_cache(&layout)
-}
-
-/// Run one of the player's tools in `cwd`, failing on a non-zero exit.
-fn run_tool(exe: &Path, args: &[std::ffi::OsString], cwd: &Path) -> Result<(), String> {
-    let out = Command::new(exe)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("Could not run {}: {e}", exe.display()))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} failed: {}",
-            exe.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
-}
-
-/// The one folder a tool wrote into `root`.
-fn single_dir(root: &Path) -> Result<PathBuf, String> {
-    let mut dirs = std::fs::read_dir(root)
-        .map_err(|e| format!("{}: {e}", root.display()))?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir());
-    let first = dirs.next().ok_or("pkg2zip wrote no folder")?;
-    if dirs.next().is_some() {
-        return Err("pkg2zip wrote more than one folder; clear the temporary folder and retry".into());
-    }
-    Ok(first)
 }
 
 /// Only the native build, from the workspace and manifest an earlier install left.
@@ -582,92 +433,6 @@ fn finish(layout: &Layout, mut installed: Installed, started: Instant) -> Result
     Ok(())
 }
 
-fn extract(request: &Request, layout: &Layout) -> Result<(), String> {
-    stage(1);
-    let mut package = pkg::Pkg::open(&request.pkg).map_err(|e| {
-        format!("Could not decrypt the package; the pkg_rev key may be wrong for it ({e})")
-    })?;
-    let total: u64 = package.entries().iter().map(|e| e.size).sum::<u64>().max(1);
-    let mut done = 0u64;
-    let mut last = Instant::now();
-    let licence = std::fs::read(&request.license).map_err(|e| e.to_string())?;
-    let report = package
-        .extract(&layout.raw, Some(&licence), None, |entry, size| {
-            done += size;
-            if last.elapsed() > Duration::from_millis(200) {
-                last = Instant::now();
-                progress(1, done as f64 / total as f64, &entry.name);
-            }
-        })
-        .map_err(|e| format!("Could not extract the package: {e}"))?;
-    progress(
-        1,
-        1.0,
-        &format!("{} files, {:.2} GiB", report.files, gib(report.bytes)),
-    );
-    Ok(())
-}
-
-fn decrypt_pfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> {
-    stage(2);
-    let total = game::tree_size(&layout.raw).max(1);
-    if !pfs::is_pfs_image(&layout.raw) {
-        // Not PFS-protected: the extracted tree is the application.
-        std::fs::rename(&layout.raw, &layout.app0).map_err(|e| e.to_string())?;
-        progress(2, 1.0, "no PFS");
-        return Ok(());
-    }
-    let (raw, app0, key) = (layout.raw.clone(), layout.app0.clone(), licence.klicensee);
-    let worker = std::thread::spawn(move || pfs::decrypt_tree(&raw, &app0, &key));
-    while !worker.is_finished() {
-        std::thread::sleep(Duration::from_millis(700));
-        let done = game::tree_size(&layout.app0);
-        progress(
-            2,
-            done as f64 / total as f64,
-            &format!("{:.2} GiB", gib(done)),
-        );
-    }
-    let report = worker
-        .join()
-        .map_err(|_| "the PFS thread crashed".to_string())?
-        .map_err(|e| format!("Could not decrypt the file system: {e}"))?;
-    let _ = std::fs::remove_dir_all(&layout.raw);
-    progress(
-        2,
-        1.0,
-        &format!(
-            "{} files decrypted, {} copied",
-            report.decrypted, report.copied
-        ),
-    );
-    Ok(())
-}
-
-fn decrypt_selfs(layout: &Layout, licence: &rif::Licence) -> Result<(), String> {
-    stage(3);
-    let mut jobs = vec![(layout.app0.join("eboot.bin"), layout.eboot())];
-    for name in layout.game.spec().guest_modules {
-        let src = layout.app0.join(format!("sce_module/{name}.suprx"));
-        if src.is_file() {
-            jobs.push((src, layout.modules().join(format!("{name}.elf"))));
-        }
-    }
-    let count = jobs.len();
-    for (i, (from, to)) in jobs.into_iter().enumerate() {
-        let name = from
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        divax_container::self_decrypt::decrypt_file(&from, &to, Some(&licence.klicensee)).map_err(
-            |e| format!("Could not decrypt {name}: {e} (the key file may lack SELF keys)"),
-        )?;
-        progress(3, (i + 1) as f64 / count as f64, &name);
-    }
-    Ok(())
-}
-
 /// Packages cargo will compile for the generated program, for the progress bar.
 fn crate_count(cargo: &Toolchain, settings: &toolchain::BuildSettings, manifest: &Path) -> usize {
     let mut command = cargo.cargo();
@@ -792,37 +557,19 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
         None => None,
     };
     let fallback_game = game.unwrap_or(settings.library.selected_game);
-    let pkg = value("--pkg")
-        .or_else(|| Some(settings.library.pkg_for(fallback_game).to_string()).filter(|s| !s.is_empty()));
-    let license = value("--license")
-        .or_else(|| Some(settings.library.license_for(fallback_game).to_string()).filter(|s| !s.is_empty()));
     let rebuild = args.iter().any(|a| a == "--rebuild");
     let assets = value("--assets").map(PathBuf::from);
-    let pkg2zip = value("--pkg2zip").map(PathBuf::from);
-    let psvpfsparser = value("--psvpfsparser").map(PathBuf::from);
-    let f00d = value("--f00d");
-    let from_source = assets.is_some() || pkg2zip.is_some();
-    let (pkg, license) = if rebuild || from_source {
-        (pkg.unwrap_or_default(), license.unwrap_or_default())
-    } else {
-        let (Some(pkg), Some(license)) = (pkg, license) else {
-            println!("@error --pkg and --license are required (or --assets <folder>)");
-            return std::process::ExitCode::from(2);
-        };
-        (pkg, license)
-    };
+    if !rebuild && assets.is_none() {
+        println!("@error --assets <folder> is required (or --rebuild)");
+        return std::process::ExitCode::from(2);
+    }
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get() as u32);
     let jobs = value("--jobs")
         .and_then(|v| v.parse().ok())
         // Generated crates take ~1.5 GiB each to optimise; half the cores keeps 8 GiB machines safe.
         .unwrap_or((cores / 2).max(1));
     let request = Request {
-        pkg: pkg.into(),
-        license: license.into(),
-        assets,
-        pkg2zip,
-        psvpfsparser,
-        f00d,
+        assets: assets.unwrap_or_default(),
         jobs,
         rebuild,
         game: if rebuild { Some(fallback_game) } else { game },
