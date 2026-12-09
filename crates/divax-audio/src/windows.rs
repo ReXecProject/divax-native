@@ -71,18 +71,45 @@ impl Device {
             .spawn({
                 let shared = shared.clone();
                 move || {
-                    // SAFETY: COM calls with valid arguments on this thread; failures are
-                    // reported and end the thread.
-                    match unsafe { Stream::open(rate, channels) } {
-                        Ok(stream) => {
-                            shared.cycle.store(stream.period, Ordering::Relaxed);
-                            let _ = ready.send(true);
-                            // SAFETY: as above.
-                            unsafe { stream.run(&ring, channels, &shared) };
+                    // A device that goes away (default output switched, headset
+                    // unplugged) ends the stream run; reopen the then-default
+                    // device and carry on instead of staying silent for good.
+                    // Only a failure before the first successful open is final:
+                    // `start` reports it and this thread ends, as before.
+                    let mut announced = false;
+                    loop {
+                        if shared.stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Err(e) => {
-                            eprintln!("[audio] no sound device: {e}");
-                            let _ = ready.send(false);
+                        // SAFETY: COM calls with valid arguments on this thread.
+                        match unsafe { Stream::open(rate, channels) } {
+                            Ok(stream) => {
+                                shared.cycle.store(stream.period, Ordering::Relaxed);
+                                shared.delay.store(stream.latency, Ordering::Relaxed);
+                                if !announced {
+                                    let _ = ready.send(true);
+                                    announced = true;
+                                }
+                                // SAFETY: as above.
+                                unsafe { stream.run(&ring, channels, &shared) };
+                            }
+                            Err(e) => {
+                                eprintln!("[audio] no sound device: {e}");
+                                if !announced {
+                                    let _ = ready.send(false);
+                                    break;
+                                }
+                                eprintln!("[audio] reopening the sound device");
+                            }
+                        }
+                        if shared.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        for _ in 0..10 {
+                            if shared.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
                         }
                     }
                     // Let a waiting producer go.
