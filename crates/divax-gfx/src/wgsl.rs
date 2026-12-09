@@ -147,6 +147,9 @@ struct Gen {
     fragment: bool,
     blocks: bool,
     loads: bool,
+    /// Per-instruction counter: temporary names carry it so instructions need
+    /// no bare `{ }` scoping blocks (FXC mishandles those inside switch cases).
+    serial: u32,
 }
 
 type Fetched = Result<(String, Type), f32>;
@@ -277,8 +280,9 @@ impl Gen {
         steps: &Steps,
         name: &str,
     ) -> Result<(), String> {
+        let s = self.serial;
         let src: Vec<(Operand, i32)> = exec::operands(inst)
-            .map(|(slot, s)| (*s, step(inst, s, slot, i, steps)))
+            .map(|(slot, s2)| (*s2, step(inst, s2, slot, i, steps)))
             .collect();
         let get = |g: &mut Self, n: usize, lane: usize| -> Result<String, String> {
             let (s, shift) = src.get(n).ok_or("missing source")?;
@@ -297,8 +301,8 @@ impl Gen {
                     };
                     sum = format!("({sum} + {a} * {b})");
                 }
-                let _ = write!(self.body, "let t{name}: f32 = {sum};");
-                out = std::array::from_fn(|_| format!("t{name}"));
+                let _ = write!(self.body, "let t{s}{name}: f32 = {sum};");
+                out = std::array::from_fn(|_| format!("t{s}{name}"));
             }
             Alu::Mad => {
                 for lane in lanes(inst.src_mask) {
@@ -309,8 +313,8 @@ impl Gen {
             Alu::Rcp | Alu::Rsq | Alu::Log | Alu::Exp => {
                 let lane = lanes(inst.src_mask).next().unwrap_or(0);
                 let v = binary(op, &get(self, 0, lane)?, "0.0")?;
-                let _ = write!(self.body, "let t{name}: f32 = {v};");
-                out = std::array::from_fn(|_| format!("t{name}"));
+                let _ = write!(self.body, "let t{s}{name}: f32 = {v};");
+                out = std::array::from_fn(|_| format!("t{s}{name}"));
             }
             _ => {
                 let two = src.len() > 1;
@@ -333,12 +337,13 @@ impl Gen {
             }
         }
         for (lane, v) in out.iter().enumerate() {
-            let _ = write!(self.body, "let t{name}{lane}: f32 = {v};");
+            let _ = write!(self.body, "let t{s}{name}{lane}: f32 = {v};");
         }
         Ok(())
     }
 
     fn instruction(&mut self, inst: &Inst, steps: &Steps) -> Result<(), String> {
+        self.serial += 1;
         if let Op::Dual { first, second } = &inst.op {
             for (half, name) in [(first, "a"), (second, "b")] {
                 let Op::Alu { op, .. } = half.op else {
@@ -349,7 +354,7 @@ impl Gen {
             for (half, name) in [(first, "a"), (second, "b")] {
                 if let Some(d) = &half.dest {
                     for lane in lanes(half.mask) {
-                        self.store(d, lane, 0, &format!("t{name}{lane}"))?;
+                        self.store(d, lane, 0, &format!("t{s}{name}{lane}", s = self.serial))?;
                     }
                 }
             }
@@ -359,13 +364,14 @@ impl Gen {
         for i in 0..inst.repeat.count {
             let shift = |op: &Operand, slot: usize| step(inst, op, slot, i, steps);
             let dest = inst.dest.as_ref();
-            self.body.push('{');
+            self.serial += 1;
+            let ser = self.serial;
             match &inst.op {
                 Op::Alu { op, .. } => {
                     self.alu(inst, *op, i, steps, "a")?;
                     if let Some(d) = dest {
                         for lane in lanes(mask) {
-                            self.store(d, lane, shift(d, 3), &format!("ta{lane}"))?;
+                            self.store(d, lane, shift(d, 3), &format!("t{}a{lane}", self.serial))?;
                         }
                     }
                 }
@@ -373,7 +379,7 @@ impl Gen {
                     self.alu(inst, Alu::Dot, i, steps, "a")?;
                     if let Some(d) = dest {
                         for lane in lanes(mask) {
-                            self.store(d, lane, 0, &format!("ta{lane}"))?;
+                            self.store(d, lane, 0, &format!("t{}a{lane}", self.serial))?;
                         }
                     }
                     mask = ((mask << 1) | (mask >> 3)) & 0xF;
@@ -405,10 +411,10 @@ impl Gen {
                                 symbol(*cond)
                             );
                         }
-                        let _ = write!(self.body, "let t{lane}: {ty} = {v};");
+                        let _ = write!(self.body, "let t{}_{lane}: {ty} = {v};", self.serial);
                     }
                     for lane in lanes(mask) {
-                        let name = format!("t{lane}");
+                        let name = format!("t{}_{lane}", self.serial);
                         if a.ty.is_float() {
                             self.store(d, lane, shift(d, 3), &name)?;
                         } else {
@@ -529,32 +535,32 @@ impl Gen {
                     let (a, b, c) = (self.int(a, 0, 0)?, self.int(b, 0, 0)?, self.int(c, 0, 0)?);
                     let extra = if *moe_expand { 0 } else { 4 };
                     let fixed = (extra as u32).wrapping_sub(bias).wrapping_sub(POINTER_BASE);
-                    let _ = write!(self.body, "let at: u32 = {a} + {b} + {c} + {fixed}u;");
+                    let _ = write!(self.body, "let at{ser}: u32 = {a} + {b} + {c} + {fixed}u;");
                     self.loads = true;
                     let n = i32::from(*count);
                     if n > 1 {
                         // One bounds check for the whole run, then plain reads the driver can
                         // merge (a bone's matrix is twelve words): per-word checks cost phone
                         // GPUs a branch and a compare for every word of every vertex.
-                        let _ = write!(self.body, "let lw: u32 = at >> 2u;");
+                        let _ = write!(self.body, "let lw{ser}: u32 = at{ser} >> 2u;");
                         for k in 0..n {
-                            let _ = write!(self.body, "var ld{k}: u32;");
+                            let _ = write!(self.body, "var ld{ser}_{k}: u32;");
                         }
-                        let _ = write!(self.body, "if (lw + {n}u <= words) {{");
+                        let _ = write!(self.body, "if (lw{ser} + {n}u <= words) {{");
                         for k in 0..n {
-                            let _ = write!(self.body, "ld{k} = ub[ub_base + lw + {k}u];");
+                            let _ = write!(self.body, "ld{ser}_{k} = ub[ub_base + lw{ser} + {k}u];");
                         }
                         let _ = write!(self.body, "}} else {{");
                         for k in 0..n {
-                            let _ = write!(self.body, "ld{k} = load(ub_base, words, at + {}u);", 4 * k);
+                            let _ = write!(self.body, "ld{ser}_{k} = load(ub_base, words, at{ser} + {}u);", 4 * k);
                         }
                         let _ = write!(self.body, "}}");
                         for k in 0..n {
-                            self.store_bits(d, 0, k, &format!("ld{k}"))?;
+                            self.store_bits(d, 0, k, &format!("ld{ser}_{k}"))?;
                         }
                     } else {
-                        let v = "load(ub_base, words, at)";
-                        self.store_bits(d, 0, 0, v)?;
+                        let v = format!("load(ub_base, words, at{ser})");
+                        self.store_bits(d, 0, 0, &v)?;
                     }
                 }
                 Op::Sample { dim, sb_mode, .. } => {
@@ -582,9 +588,9 @@ impl Gen {
                     if d.ty == Type::Sampler {
                         d.ty = self.natural(unit);
                     }
-                    let _ = write!(self.body, "let x = {};", sample(unit, &at));
+                    let _ = write!(self.body, "let x{ser} = {};", sample(unit, &at));
                     for lane in 0..4 {
-                        let v = format!("x[{lane}]");
+                        let v = format!("x{ser}[{lane}]");
                         let v = if d.ty.is_float() {
                             v
                         } else {
@@ -600,7 +606,6 @@ impl Gen {
                 }
                 _ => return Err(unsupported(inst.form)),
             }
-            self.body.push('}');
         }
         Ok(())
     }
@@ -661,10 +666,10 @@ impl Gen {
                 self.int(&s, lane, shift(&s, slot))?
             };
             let ty = if float[lane] { "f32" } else { "u32" };
-            let _ = write!(self.body, "let t{lane}: {ty} = {v};");
+            let _ = write!(self.body, "let t{}_{lane}: {ty} = {v};", self.serial);
         }
         for lane in lanes(mask) {
-            let name = format!("t{lane}");
+            let name = format!("t{}_{lane}", self.serial);
             if float[lane] {
                 self.store(d, lane, shift(d, 3), &name)?;
             } else {
@@ -697,21 +702,33 @@ impl Gen {
         self.blocks = !leaders.is_empty();
         if self.blocks {
             leaders.insert(0);
+            // Blocks assign the next pc to `npc`, copied to `pc` after the chain.
+            // An if-else chain, not a switch: FXC fails ("internal error:
+            // l-value expected") on assignments inside switch cases in a loop
+            // in the large translated programs these loops become.
             let _ = write!(
                 self.body,
-                "var pc: u32 = 0u;\nfor (var guard: u32 = 0u; guard < 100000u && pc < {count}u; guard++) {{ switch pc {{\n"
+                "var pc: u32 = 0u;\nfor (var guard: u32 = 0u; guard < 100000u && pc < {count}u; guard++) {{ var npc: u32 = pc;\n"
             );
         }
         // Register steps are fixed at each instruction; a branch must not bring others along.
         let mut steps = exec::default_steps();
         let mut steps_at: Vec<Steps> = Vec::with_capacity(count + 1);
+        // Whether the current case already ends in a branch (so the fallthrough
+        // assignment at the next leader must not be emitted again).
+        let mut terminated = false;
         for (pc, inst) in code.0.iter().enumerate() {
             steps_at.push(steps);
             if self.blocks && leaders.contains(&pc) {
                 if pc != 0 {
-                    let _ = writeln!(self.body, "pc = {pc}u; break; }}");
+                    if !terminated {
+                        let _ = writeln!(self.body, "npc = {pc}u;");
+                    }
+                    let _ = writeln!(self.body, "}} else if (pc == {pc}u) {{");
+                } else {
+                    let _ = writeln!(self.body, "if (pc == 0u) {{");
                 }
-                let _ = writeln!(self.body, "case {pc}u: {{");
+                terminated = false;
             }
             let guard = match inst.pred {
                 Pred::Always => None,
@@ -730,18 +747,35 @@ impl Gen {
                 Op::Phase | Op::Nop | Op::Spec => continue,
                 _ => {}
             }
-            if let Some(g) = &guard {
-                let _ = write!(self.body, "if ({g}) ");
-            }
-            self.body.push('{');
-            match &inst.op {
-                Op::Branch { offset, .. } => {
-                    let _ = write!(self.body, "pc = {}u; break;", target(pc, *offset)?);
+            if let Op::Branch { offset, .. } = &inst.op {
+                // A predicated branch assigns the next pc on both paths with a
+                // select; the if-else chain then needs no break or fallthrough.
+                let t = target(pc, *offset)?;
+                match &guard {
+                    None => {
+                        let _ = write!(self.body, "npc = {t}u;\n");
+                    }
+                    Some(g) => {
+                        let next = leaders.range(pc + 1..).next().copied().unwrap_or(count);
+                        let _ = write!(
+                            self.body,
+                            "npc = select({next}u, {t}u, {g});\n"
+                        );
+                    }
                 }
+                terminated = true;
+                continue;
+            }
+            if let Some(g) = &guard {
+                let _ = write!(self.body, "if ({g}) {{");
+            }
+            match &inst.op {
                 Op::Kill => self.body.push_str(quit),
                 _ => self.instruction(inst, &steps)?,
             }
-            self.body.push_str("}\n");
+            if guard.is_some() {
+                self.body.push_str("}\n");
+            }
         }
         steps_at.push(steps);
         for (pc, inst) in code.0.iter().enumerate() {
@@ -753,9 +787,12 @@ impl Gen {
             }
         }
         if self.blocks {
+            if !terminated {
+                let _ = write!(self.body, "npc = {count}u; ");
+            }
             let _ = write!(
                 self.body,
-                "pc = {count}u; break; }}\ndefault: {{ pc = {count}u; }}\n}} }}\n"
+                "}} else {{ npc = {count}u; }} pc = npc; }}\n"
             );
         }
         Ok(())
