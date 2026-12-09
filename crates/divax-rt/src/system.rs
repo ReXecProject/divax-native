@@ -42,6 +42,20 @@ pub fn song_tick() {
 /// Whether a song is being played: its picture clock moved in the last half second. Pauses and
 /// the result screen count as not playing.
 pub fn song_playing() -> bool {
+    if FORCE_SONG_FPS.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
     let last = SONG_TICK_MICROS.load(Ordering::Relaxed);
     last != 0 && process_micros().saturating_sub(last) < 500_000
+}
+
+/// F/F2nd have no PV-clock refresh query to tick from (their engines never call
+/// `sceDisplayGetRefreshRate` per frame, traced), so the song gate that holds
+/// menus at 60 would cap their songs there too. For those games the target
+/// rate applies everywhere instead; their UI animation is delta-timed, unlike
+/// DivaX's frame-stepped menus.
+static FORCE_SONG_FPS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_force_song_fps(on: bool) {
+    FORCE_SONG_FPS.store(u64::from(on), Ordering::Relaxed);
 }

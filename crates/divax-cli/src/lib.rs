@@ -46,6 +46,7 @@ static ACTIVE_GAME: std::sync::OnceLock<GameId> = std::sync::OnceLock::new();
 
 pub(crate) fn set_active_game(game: GameId) {
     let _ = ACTIVE_GAME.set(game);
+    divax_rt::system::set_force_song_fps(game != GameId::DivaX);
 }
 
 /// The game this binary runs (defaults to DivaX when invoked via `divaxctl`).
