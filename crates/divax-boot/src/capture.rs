@@ -833,6 +833,68 @@ pub(crate) fn draw(mem: &GuestMemory, call: DrawCall) {
     }
 }
 
+/// Remove the guest depth-of-field chain, when the frame has one: a run of
+/// single-draw downsample scenes feeding from the main scene, then a composite
+/// scene mixing the sharp main scene with the last blur. The blur and composite
+/// scenes are dropped and every texture they fed is rebound to the sharp main
+/// scene, so the picture stays sharp on every backend (the composite blits
+/// simply mix the sharp texture with itself). `DIVAX_KEEP_DOF=1` restores it.
+fn strip_dof(frame: &mut divax_gfx::stream::Frame) {
+    if std::env::var_os("DIVAX_KEEP_DOF").is_some_and(|v| v != "0") {
+        return;
+    }
+    let area = |s: &divax_gfx::stream::Scene| u64::from(s.color.width) * u64::from(s.color.height);
+    for m in 0..frame.scenes.len() {
+        let main_data = frame.scenes[m].color.data;
+        if main_data == 0 {
+            continue;
+        }
+        let mut j = m + 1;
+        let mut prev_area = area(&frame.scenes[m]);
+        while j < frame.scenes.len() && frame.scenes[j].draws.len() == 1 {
+            let a = area(&frame.scenes[j]);
+            let samples_prev = frame.scenes[j].draws[0]
+                .textures
+                .iter()
+                .any(|(_, t)| t.data == frame.scenes[j - 1].color.data);
+            if !samples_prev || a > prev_area || (j == m + 1 && a >= prev_area) {
+                break;
+            }
+            prev_area = a;
+            j += 1;
+        }
+        if j == m + 1 || j >= frame.scenes.len() {
+            continue;
+        }
+        let last_blur = frame.scenes[j - 1].color.data;
+        let is_composite = frame.scenes[j]
+            .draws
+            .iter()
+            .any(|d| {
+                d.textures.iter().any(|(_, t)| t.data == main_data)
+                    && d.textures.iter().any(|(_, t)| t.data == last_blur)
+            });
+        if !is_composite {
+            continue;
+        }
+        let removed: Vec<u32> = frame.scenes[m + 1..=j]
+            .iter()
+            .map(|s| s.color.data)
+            .collect();
+        for s in frame.scenes.iter_mut() {
+            for d in &mut s.draws {
+                for (_, t) in &mut d.textures {
+                    if removed.contains(&t.data) {
+                        t.data = main_data;
+                    }
+                }
+            }
+        }
+        frame.scenes.drain(m + 1..=j);
+        return;
+    }
+}
+
 /// A display-queue entry: the frame ends. Dumped if asked for.
 pub(crate) fn end_frame(index: u64, displayed: u32) {
     let mut c = capture();
@@ -853,6 +915,7 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
     {
         eprintln!("[gxm] cannot dump frame {index}: {e}");
     }
+    strip_dof(&mut frame);
     if let Some(recording) = c.recording.take() {
         let cap = &mut *c;
         let kept_bytes = &mut cap.kept_bytes;
@@ -1009,6 +1072,92 @@ mod tests {
         write(address + 5, 0xee);
         let seen = (4..4 + 61).any(|f| texture_version(address, size, f) != v1);
         assert!(seen);
+    }
+
+    fn dof_scene(
+        data: u32,
+        w: u32,
+        h: u32,
+        draws: &[&[u32]],
+    ) -> divax_gfx::stream::Scene {
+        use divax_gfx::stream::{ColorSurface, Draw, State, Texture};
+        divax_gfx::stream::Scene {
+            color: ColorSurface {
+                format: 0,
+                surface_type: 0,
+                scale_mode: 0,
+                output_register_size: 0,
+                width: w,
+                height: h,
+                stride_pixels: w,
+                data,
+            },
+            depth: None,
+            draws: draws
+                .iter()
+                .map(|tex| Draw {
+                    vertex: None,
+                    fragment: None,
+                    vertex_streams: Vec::new(),
+                    primitive: 0,
+                    index_format: 0,
+                    indices: 0,
+                    index_count: 0,
+                    vertex_uniforms: (0, 0),
+                    fragment_uniforms: (0, 0),
+                    textures: tex
+                        .iter()
+                        .enumerate()
+                        .map(|(unit, &data)| {
+                            (
+                                unit as u32,
+                                Texture {
+                                    data,
+                                    width: w,
+                                    height: h,
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect(),
+                    state: State::default(),
+                    data: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn strip_dof_removes_blur_chain_and_rebinds_to_sharp() {
+        let mut frame = divax_gfx::stream::Frame {
+            index: 0,
+            displayed: 500,
+            scenes: vec![
+                dof_scene(100, 1024, 512, &[&[900], &[901]]),
+                dof_scene(200, 256, 128, &[&[100]]),
+                dof_scene(300, 128, 64, &[&[200]]),
+                dof_scene(400, 1024, 512, &[&[300], &[100, 300]]),
+                dof_scene(500, 960, 544, &[&[400, 300]]),
+            ],
+        };
+        strip_dof(&mut frame);
+        assert_eq!(frame.scenes.len(), 2);
+        assert_eq!(frame.scenes[0].color.data, 100);
+        assert_eq!(frame.scenes[1].color.data, 500);
+        for (_, t) in &frame.scenes[1].draws[0].textures {
+            assert_eq!(t.data, 100);
+        }
+        // No chain: untouched.
+        let mut plain = divax_gfx::stream::Frame {
+            index: 0,
+            displayed: 500,
+            scenes: vec![
+                dof_scene(100, 1024, 512, &[&[900]]),
+                dof_scene(500, 960, 544, &[&[100]]),
+            ],
+        };
+        strip_dof(&mut plain);
+        assert_eq!(plain.scenes.len(), 2);
     }
 
     #[test]
