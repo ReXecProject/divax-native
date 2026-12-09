@@ -180,10 +180,43 @@ pub unsafe fn g_e01225a4(c: &mut Cpu, _: &mut GuestMemory) {
 
 /// A timer: start time (µs, `u64`) at `+0`, a scale (`f64`) at `+8`.
 fn now(c: &mut Cpu) -> u64 {
+    trace_time(c.r[14]);
     let t = process_micros();
     c.r[0] = t as u32;
     c.r[1] = (t >> 32) as u32;
     t
+}
+
+/// `DIVAX_TRACE_TIME=1`: count process-clock calls by return address and
+/// report the busiest callers every 5000 calls, to learn which engine clocks
+/// read the process time (the PV clock among them) per game.
+fn trace_time(lr: u32) {
+    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_TIME").is_some()) {
+        return;
+    }
+    static COUNTS: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let counts = COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    *counts.lock().unwrap_or_else(|e| e.into_inner()).entry(lr & !1).or_insert(0) += 1;
+    if n % 5000 == 0 {
+        let mut v: Vec<(u32, u64)> = counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, c)| (*k, *c))
+            .collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        let top: Vec<String> = v
+            .iter()
+            .take(8)
+            .map(|(a, c)| format!("{a:#010x}:{c}"))
+            .collect();
+        eprintln!("[time-trace] total={n} top {}", top.join(" "));
+    }
 }
 
 fn r64(m: &GuestMemory, a: u32) -> u64 {
