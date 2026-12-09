@@ -19,6 +19,7 @@ members = [
     "crates/divax-audio",
     "crates/divax-native",
     "crates/divax-input",
+    "crates/rexec-vpk",
 ]
 
 [workspace.package]

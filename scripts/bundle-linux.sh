@@ -151,9 +151,10 @@ fi
 # 5b. The same FFmpeg with GPU (VA-API) H.264 decoding, when libva's headers are here to build
 #     it: `usr/lib/ffmpeg-hw/` is tried before `usr/lib/`, and a machine whose driver cannot
 #     load it (no libva, an unsupported GPU) falls back to the software pair.
-if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva 2>/dev/null; then
+hwbuild="$cache/ffmpeg-$ffmpeg_version-hw"
+# A cached VA-API build is enough on its own: the headers are only needed to make a new one.
+if [ -f "$hwbuild/.done" ] || { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva 2>/dev/null; }; then
   say "FFmpeg $ffmpeg_version (H.264 decoder, VA-API)"
-  hwbuild="$cache/ffmpeg-$ffmpeg_version-hw"
   if [ ! -f "$hwbuild/.done" ]; then
     rm -rf "$hwbuild"
     (

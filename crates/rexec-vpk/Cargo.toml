@@ -1,0 +1,15 @@
+[package]
+name = "rexec-vpk"
+description = "Package an unencrypted PS Vita application folder into a .vpk (ZIP) archive, in pure Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[[bin]]
+name = "rexec-vpk"
+path = "src/main.rs"
