@@ -186,20 +186,26 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
     std::fs::create_dir_all(&layout.exec).map_err(|e| e.to_string())?;
     std::fs::copy(elf_dir.join("eboot.elf"), layout.eboot())
         .map_err(|e| format!("{}: {e}", layout.eboot().display()))?;
-    let modules = [elf_dir.join("modules"), app0_src.clone()]
-        .into_iter()
-        .find(|dir| dir.join("modules").is_dir() || dir.join("sce_module").is_dir());
-    let modules = modules.map(|dir| {
-        if dir.join("modules").is_dir() {
-            dir.join("modules")
-        } else {
-            dir.join("sce_module")
+    // Guest modules, when the folder has them decrypted: only ELF files are copied, never the
+    // console's encrypted `.suprx` wrappers.
+    std::fs::create_dir_all(layout.modules()).map_err(|e| e.to_string())?;
+    let module_dir = [
+        elf_dir.join("modules"),
+        elf_dir.join("sce_module"),
+        app0_src.join("sce_module"),
+    ]
+    .into_iter()
+    .find(|dir| dir.is_dir());
+    if let Some(dir) = module_dir {
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "elf") && path.is_file() {
+                let name = entry.file_name();
+                std::fs::copy(&path, layout.modules().join(&name))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
         }
-    });
-    if let Some(modules) = modules
-        && modules.is_dir()
-    {
-        game::copy_tree(&modules, &layout.modules()).map_err(|e| e.to_string())?;
     }
 
     stage(4);
