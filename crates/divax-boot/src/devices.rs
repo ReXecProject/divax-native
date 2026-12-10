@@ -1100,9 +1100,8 @@ mod press_tests {
         assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333));
         // A rate that fits no whole number of refreshes does not lock.
         assert_eq!(display_lock(now, 90), None);
-        // 60 fps on 120 Hz: two refreshes a frame.
-        DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
-        assert_eq!(display_lock(now, 60).map(|l| l.0), Some(8_333_333));
+        // 60 fps on 120 Hz: two refreshes a frame (the whole frame period).
+        assert_eq!(display_lock(now, 60).map(|l| l.0), Some(16_666_666));
         // A stale clock does not lock.
         assert_eq!(display_lock(now + 300_000_000, 60), None);
         set_vsync(false);
