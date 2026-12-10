@@ -14,7 +14,8 @@
 use divax_rt::exec::GuestFn;
 use divax_rt::{Cpu, GuestMemory};
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use divax_rt::exec::FastMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -50,8 +51,8 @@ fn me() -> u32 {
     })
 }
 
-fn names() -> &'static Mutex<HashMap<u32, String>> {
-    static NAMES: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+fn names() -> &'static Mutex<FastMap<u32, String>> {
+    static NAMES: OnceLock<Mutex<FastMap<u32, String>>> = OnceLock::new();
     NAMES.get_or_init(Default::default)
 }
 
@@ -103,7 +104,7 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-type Table<T> = RwLock<HashMap<u32, Arc<T>>>;
+type Table<T> = RwLock<FastMap<u32, Arc<T>>>;
 
 fn mutexes() -> &'static Table<LwMutex> {
     static T: OnceLock<Table<LwMutex>> = OnceLock::new();

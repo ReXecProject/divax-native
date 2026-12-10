@@ -260,7 +260,7 @@ struct VertexKey {
 impl VertexKey {
     fn new(v: &VertexProgram) -> Self {
         let mut layout = Vec::new();
-        for a in &v.attributes {
+        for a in v.attributes.iter() {
             layout.extend([
                 u32::from(a.stream),
                 u32::from(a.offset),
@@ -269,7 +269,7 @@ impl VertexKey {
             ]);
         }
         layout.push(u32::MAX);
-        for s in &v.streams {
+        for s in v.streams.iter() {
             layout.push(u32::from(s.stride) << 16 | u32::from(s.index_source));
         }
         Self {

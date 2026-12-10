@@ -15,7 +15,15 @@ use crate::shader;
 use ash::vk;
 use divax_gfx::gxp::{Category, Kind, Program};
 use divax_gfx::raster::{Store, secondary_attributes, surface_life};
-use divax_gfx::screen::{scale_coord, scale_dim};
+/// `dim` texels at render scale `scale`.
+fn scaled(dim: u32, scale: f32) -> u32 {
+    ((dim as f32 * scale).round() as u32).max(1)
+}
+
+/// A coordinate at render scale `scale`.
+fn scaled_at(coord: u32, scale: f32) -> u32 {
+    (coord as f32 * scale) as u32
+}
 use divax_gfx::shader_cache::{ShaderCache, Variant};
 use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
 use divax_gfx::texture;
@@ -52,7 +60,7 @@ fn vkerr(what: &str) -> impl Fn(vk::Result) -> String + '_ {
 /// A GPU image and its view. Destroyed when the last holder lets go.
 struct Image {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    memory: crate::heap::Allocation,
     view: vk::ImageView,
     format: vk::Format,
     width: u32,
@@ -69,8 +77,8 @@ impl Drop for Image {
             unsafe {
                 cx.device.destroy_image_view(self.view, None);
                 cx.device.destroy_image(self.image, None);
-                cx.device.free_memory(self.memory, None);
             }
+            crate::heap::free(cx, self.memory);
         }
     }
 }
@@ -335,7 +343,7 @@ struct VertexKey {
 impl VertexKey {
     fn new(v: &VertexProgram) -> Self {
         let mut layout = Vec::new();
-        for a in &v.attributes {
+        for a in v.attributes.iter() {
             layout.extend([
                 u32::from(a.stream),
                 u32::from(a.offset),
@@ -344,7 +352,7 @@ impl VertexKey {
             ]);
         }
         layout.push(u32::MAX);
-        for s in &v.streams {
+        for s in v.streams.iter() {
             layout.push(u32::from(s.stride) << 16 | u32::from(s.index_source));
         }
         Self {
@@ -591,6 +599,18 @@ const CACHED_TEXTURES: usize = 1024;
 const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
 /// Descriptor sets per pool; a frame takes another pool when one runs out.
 const SETS_PER_POOL: u32 = 2048;
+/// The bytes a dynamic binding of a draw's set covers: the most a draw's attribute words
+/// (256) take, which also covers its `info` words.
+const DYNAMIC_RANGE: u64 = 1024;
+/// The draw set's bindings with dynamic offsets, in binding order: what each draw uploads anew
+/// (attribute words and `info`), so draws that differ only in those share a set.
+const DYNAMIC_BINDINGS: [u32; 5] = [
+    0,
+    1,
+    FRAGMENT_BINDINGS,
+    FRAGMENT_BINDINGS + 1,
+    wgsl::FRAGMENT_UNIFORM_SA,
+];
 
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
@@ -665,6 +685,8 @@ struct Arena {
     acquired: vk::Semaphore,
     descriptors: Vec<vk::DescriptorPool>,
     descriptor: usize,
+    /// Draw sets already written this frame, by what they hold ([`Renderer::draw_set`]).
+    sets: HashMap<Box<[u64]>, vk::DescriptorSet>,
     /// What the frame's commands use, until the GPU is done with them.
     held: Vec<Rc<dyn Any>>,
     /// The game's frame index, told to `completed` once done.
@@ -723,6 +745,7 @@ impl Arena {
                     .map_err(vkerr("semaphore"))?,
                 descriptors: Vec::new(),
                 descriptor: 0,
+                sets: HashMap::default(),
                 held: Vec::new(),
                 index: None,
                 submitted: false,
@@ -787,6 +810,7 @@ impl Arena {
             *used = 0;
         }
         self.descriptor = 0;
+        self.sets.clear();
         // SAFETY: nothing recorded from these pools is pending (the fence was waited for).
         let begun = unsafe {
             for &p in &self.descriptors {
@@ -1019,7 +1043,8 @@ impl Arena {
         let size = data.len().next_multiple_of(16).max(16);
         while let Some((buffer, used)) = self.chunks.get_mut(self.current) {
             let at = used.next_multiple_of(256);
-            if at + size <= buffer.size {
+            // Dynamic bindings read a fixed range from wherever their data is: keep it inside.
+            if at + size.max(DYNAMIC_RANGE as usize) <= buffer.size {
                 *used = at + size;
                 // SAFETY: mapped memory of `size` bytes; the range was just checked, and the
                 // GPU is not reading it (the arena was reset after its last frame completed).
@@ -1045,6 +1070,14 @@ impl Arena {
                     },
                     vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::UNIFORM_BUFFER,
+                        descriptor_count: SETS_PER_POOL,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+                        descriptor_count: SETS_PER_POOL * 4,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
                         descriptor_count: SETS_PER_POOL,
                     },
                     vk::DescriptorPoolSize {
@@ -1210,6 +1243,8 @@ pub struct Renderer {
     pipelines_made: usize,
     completed: Option<Completed>,
     set_layout: vk::DescriptorSetLayout,
+    /// [`DYNAMIC_BINDINGS`] take their offsets when bound (the device allows that many).
+    dynamic_offsets: bool,
     layout: vk::PipelineLayout,
     show_set_layout: vk::DescriptorSetLayout,
     show_layout: vk::PipelineLayout,
@@ -1224,6 +1259,8 @@ pub struct Renderer {
     conv_set_layout: vk::DescriptorSetLayout,
     conv_layout: vk::PipelineLayout,
     convs: HashMap<(vk::Format, u8), vk::Pipeline>,
+    /// Decoder surfaces imported as planes (luma, chroma), by surface id and texture size.
+    video_planes: HashMap<(u64, u32, u32), (Tex, Tex)>,
     programs: HashMap<u64, Result<Arc<Parsed>, String>>,
     vertex: HashMap<VertexKey, Result<Rc<Compiled>, String>>,
     fragment: HashMap<(u64, u32), Result<Rc<Compiled>, String>>,
@@ -1242,11 +1279,17 @@ pub struct Renderer {
     stale: HashMap<(u32, u32, u32, u32), Vec<Rect>>,
     depths: HashMap<(u32, u32), Tex>,
     surfaces: BTreeMap<u32, Target>,
+    /// Surfaces drawn at the previous render scale: each is redrawn into its new size the first
+    /// time the game draws to or samples it, so a layer the game draws only when it changes
+    /// (a header, a background) survives the scale change.
+    rescaled: BTreeMap<u32, Target>,
     arenas: Vec<Arena>,
     kept: Kept,
     frame: usize,
     /// Render scale in quarter-steps (`4` = `1.0x`, `8` = `2.0x`, `32` = `8.0x`).
     scale_q: u32,
+    /// The scale of the surface being drawn ([`Renderer::surface_scale`]).
+    drawing_scale: f32,
     /// Front face of the console's back-face rule. The shaders flip y (Metal's clip space to
     /// Vulkan's), which mirrors the winding: Metal's clockwise is counter-clockwise here.
     /// `DIVAX_FRONT_FACE=cw` flips it back.
@@ -1517,6 +1560,216 @@ fn layout_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFl
     }
 }
 
+/// One plane of a DMA-BUF as a sampled image of `format`, laid out by `modifier`.
+fn import_plane(
+    cx: &Context,
+    plane: &divax_gfx::video_frames::Plane,
+    modifier: u64,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> Result<Tex, String> {
+    use std::os::fd::IntoRawFd;
+    let dma = cx.dma_buf.as_ref().ok_or("no DMA-BUF import on this GPU")?;
+    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    // SAFETY: plain queries and object creation; what was made is destroyed on failure, and
+    // the file descriptor passes to Vulkan only when the import succeeds.
+    unsafe {
+        let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(modifier)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut external_info =
+            vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+        let query = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .push_next(&mut external_info)
+            .push_next(&mut modifier_info);
+        let mut external_props = vk::ExternalImageFormatProperties::default();
+        let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
+        cx.instance
+            .get_physical_device_image_format_properties2(cx.physical, &query, &mut props)
+            .map_err(|e| format!("{format:?} with modifier 0x{modifier:x}: {e}"))?;
+        if !external_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        {
+            return Err(format!("{format:?} with modifier 0x{modifier:x} is not importable"));
+        }
+        let layouts = [vk::SubresourceLayout {
+            offset: u64::from(plane.offset),
+            size: 0,
+            row_pitch: u64::from(plane.pitch),
+            array_pitch: 0,
+            depth_pitch: 0,
+        }];
+        let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(modifier)
+            .plane_layouts(&layouts);
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
+        let image = cx
+            .device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .usage(vk::ImageUsageFlags::SAMPLED)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .push_next(&mut external)
+                    .push_next(&mut explicit),
+                None,
+            )
+            .map_err(vkerr("video plane"))?;
+        let fail = |e: String| {
+            cx.device.destroy_image(image, None);
+            e
+        };
+        let fd = plane
+            .fd
+            .try_clone()
+            .map_err(|e| fail(format!("video plane: {e}")))?
+            .into_raw_fd();
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        let needs = cx.device.get_image_memory_requirements(image);
+        let kinds = match dma.get_memory_fd_properties(handle, fd, &mut fd_props) {
+            Ok(()) => needs.memory_type_bits & fd_props.memory_type_bits,
+            Err(_) => 0,
+        };
+        if kinds == 0 {
+            libc::close(fd);
+            return Err(fail("no memory type takes the decoder's buffer".into()));
+        }
+        let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(handle).fd(fd);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let memory = match cx.device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(needs.size)
+                .memory_type_index(kinds.trailing_zeros())
+                .push_next(&mut import)
+                .push_next(&mut dedicated),
+            None,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                libc::close(fd);
+                return Err(fail(format!("importing the decoder's buffer: {e}")));
+            }
+        };
+        let view = cx
+            .device
+            .bind_image_memory(image, memory, 0)
+            .and_then(|()| {
+                cx.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+            });
+        match view {
+            Ok(view) => Ok(Rc::new(Image {
+                image,
+                memory: crate::heap::imported(memory),
+                view,
+                format,
+                width,
+                height,
+                aspect: vk::ImageAspectFlags::COLOR,
+                layers: 1,
+                layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
+            })),
+            Err(e) => {
+                cx.device.free_memory(memory, None);
+                Err(fail(format!("video plane view: {e}")))
+            }
+        }
+    }
+}
+
+/// Take imported `images` from the queue family `family` that wrote them (`acquire`), or give
+/// them back to it. A decoder leaves its surfaces in `GENERAL`; they are read in the fragment
+/// stage in between.
+fn ownership(cx: &Context, commands: vk::CommandBuffer, images: &[&Image], family: u32, acquire: bool) {
+    let ours = cx.queue_family;
+    let barriers: Vec<vk::ImageMemoryBarrier> = images
+        .iter()
+        .map(|img| {
+            let (old, new, from, to) = if acquire {
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    family,
+                    ours,
+                )
+            } else {
+                (img.layout.get(), vk::ImageLayout::GENERAL, ours, family)
+            };
+            img.layout.set(new);
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(if acquire {
+                    vk::AccessFlags::empty()
+                } else {
+                    vk::AccessFlags::SHADER_READ
+                })
+                .dst_access_mask(if acquire {
+                    vk::AccessFlags::SHADER_READ
+                } else {
+                    vk::AccessFlags::empty()
+                })
+                .old_layout(old)
+                .new_layout(new)
+                .src_queue_family_index(from)
+                .dst_queue_family_index(to)
+                .image(img.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        })
+        .collect();
+    let (src, dst) = if acquire {
+        (vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::FRAGMENT_SHADER)
+    } else {
+        (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::BOTTOM_OF_PIPE)
+    };
+    // SAFETY: a command buffer being recorded; the images are held by the arena.
+    unsafe {
+        cx.device.cmd_pipeline_barrier(
+            commands,
+            src,
+            dst,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barriers,
+        );
+    }
+}
+
 /// Transition `img` to `wanted` (or `GENERAL` when `DIVAX_GENERAL_LAYOUT=1`) if its layout
 /// changed, returning the active layout.
 fn use_layout(
@@ -1603,6 +1856,18 @@ impl Renderer {
                 .descriptor_count(1)
                 .stage_flags(stage)
         };
+        let limits = &cx.properties.limits;
+        let dynamic_offsets = limits.max_descriptor_set_storage_buffers_dynamic >= 4
+            && limits.max_descriptor_set_uniform_buffers_dynamic >= 1
+            && std::env::var_os("DIVAX_VULKAN_STATIC_SETS").is_none();
+        let storage = |binding: u32, stage: vk::ShaderStageFlags| {
+            let ty = if dynamic_offsets && DYNAMIC_BINDINGS.contains(&binding) {
+                vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+            } else {
+                vk::DescriptorType::STORAGE_BUFFER
+            };
+            storage(binding, stage).descriptor_type(ty)
+        };
         for b in 0..STREAM_BINDINGS + wgsl::MAX_STREAMS {
             bindings.push(storage(b, vk::ShaderStageFlags::VERTEX));
         }
@@ -1612,7 +1877,11 @@ impl Renderer {
         bindings.push(
             vk::DescriptorSetLayoutBinding::default()
                 .binding(wgsl::FRAGMENT_UNIFORM_SA)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_type(if dynamic_offsets {
+                    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                })
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         );
@@ -1764,6 +2033,10 @@ impl Renderer {
         for _ in 0..IN_FLIGHT {
             arenas.push(Arena::new(cx)?);
         }
+        // Hardware-decoded video stays on the GPU when its surfaces can be imported here.
+        if cx.dma_buf.is_some() && cx.dynamic {
+            divax_gfx::video_frames::attach();
+        }
         let front = if std::env::var("DIVAX_FRONT_FACE").is_ok_and(|v| v == "cw") {
             vk::FrontFace::CLOCKWISE
         } else {
@@ -1774,12 +2047,14 @@ impl Renderer {
             conv_set_layout,
             conv_layout,
             convs: HashMap::default(),
+            video_planes: HashMap::default(),
             shader_cache: None,
             cache_dir: None,
             pipeline_cache: vk::PipelineCache::null(),
             pipelines_made: 0,
             completed: None,
             set_layout,
+            dynamic_offsets,
             layout,
             show_set_layout,
             show_layout,
@@ -1801,10 +2076,12 @@ impl Renderer {
             stale: HashMap::default(),
             depths: HashMap::default(),
             surfaces: BTreeMap::new(),
+            rescaled: BTreeMap::new(),
             arenas,
             kept: Kept::default(),
             frame: 0,
             scale_q: 4,
+            drawing_scale: 1.0,
             front,
             pending: None,
             guest: None,
@@ -1930,11 +2207,35 @@ impl Renderer {
     }
 
     /// Set the internal render scale in quarter-steps (`4..=32`), reallocating render targets on change.
+    /// The render scale of a `width` × `height` surface. A surface the game draws its scene
+    /// into below the screen's size (720 × 408 for a 960 × 544 screen, as many PS Vita games
+    /// do to save the handheld's GPU) is drawn at the output's size instead, not stretched up
+    /// to it: the picture has the output's pixels, as a PC game would. `DIVAX_GAME_RESOLUTION=1`
+    /// keeps the game's own sizes.
+    fn surface_scale(&self, width: u32, height: u32) -> f32 {
+        static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let base = self.scale_q as f32 / 4.0;
+        let game = *GAME.get_or_init(|| {
+            std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
+        });
+        let (sw, sh) = (960, 544);
+        if game || width >= sw || height >= sh || width * 2 < sw || height * 2 < sh {
+            return base;
+        }
+        // The scene's aspect is the screen's: scaled so the larger share fills it.
+        let fill = (sw as f32 / width as f32).min(sh as f32 / height as f32);
+        if (width as f32 * fill / sw as f32 - height as f32 * fill / sh as f32).abs() > 0.02 {
+            return base;
+        }
+        base * fill
+    }
+
     pub fn set_scale_q(&mut self, scale_q: u32) {
         let scale_q = scale_q.clamp(4, 32);
         if self.scale_q != scale_q {
             self.scale_q = scale_q;
-            self.surfaces.clear();
+            let old = std::mem::take(&mut self.surfaces);
+            self.rescaled.extend(old);
             self.depths.clear();
             self.copies.clear();
             self.stale.clear();
@@ -2050,21 +2351,13 @@ impl Renderer {
             let kind = cx
                 .memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .or_else(|| cx.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::empty()));
-            let memory = kind.and_then(|k| {
-                cx.device
-                    .allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(needs.size)
-                            .memory_type_index(k),
-                        None,
-                    )
-                    .ok()
-            });
+            let memory = kind.and_then(|k| crate::heap::alloc(cx, needs, k).ok());
             let Some(memory) = memory else {
                 cx.device.destroy_image(image, None);
                 return Err("cannot allocate a GPU texture".into());
             };
-            let view = cx.device.bind_image_memory(image, memory, 0).and_then(|()| {
+            let bound = cx.device.bind_image_memory(image, memory.memory, memory.offset);
+            let view = bound.and_then(|()| {
                 cx.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
@@ -2098,7 +2391,7 @@ impl Renderer {
                 }),
                 Err(e) => {
                     cx.device.destroy_image(image, None);
-                    cx.device.free_memory(memory, None);
+                    crate::heap::free(cx, memory);
                     return Err(format!("cannot allocate a GPU texture: {e}"));
                 }
             }
@@ -2174,7 +2467,8 @@ impl Renderer {
     fn uploaded(&mut self, t: &Texture, data: &Data) -> Result<Tex, String> {
         let size = texture::top_level_size(t).map_err(|e| e.to_string())?;
         let hash = match data.direct() {
-            Some(g) => (g.version)(t.data, size, data.frame),
+            Some(g) => divax_gfx::video_frames::key_at(t.data)
+                .unwrap_or_else(|| (g.version)(t.data, size, data.frame)),
             None => {
                 data.find(t.data, size)
                     .filter(|(_, at)| *at == 0)
@@ -2188,6 +2482,9 @@ impl Renderer {
             let tex = found.0.clone();
             self.hold(tex.clone());
             return Ok(tex);
+        }
+        if let Some(frame) = divax_gfx::video_frames::frame(hash) {
+            return self.video_frame(t, &frame, (hash, *t), now, size);
         }
         let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
         let base = t.format >> 24;
@@ -2352,6 +2649,87 @@ impl Renderer {
         Ok(made)
     }
 
+    /// A hardware-decoded picture that stayed on the GPU: its surface's planes, imported once,
+    /// go through the same conversion as uploaded NV12. A picture this cannot take turns the
+    /// decoders back to writing the game's memory.
+    fn video_frame(
+        &mut self,
+        t: &Texture,
+        frame: &Arc<divax_gfx::video_frames::GpuFrame>,
+        key: (u64, Texture),
+        now: u64,
+        size: u32,
+    ) -> Result<Tex, String> {
+        let s = &frame.surface;
+        let fits = t.format >> 24 == texture::YUV420P2
+            && !t.is_cube()
+            && self.cx.dynamic
+            && t.width.is_multiple_of(2)
+            && t.height.is_multiple_of(2)
+            && t.width <= s.width
+            && t.height <= s.height;
+        let planes = if fits {
+            match self.video_planes.get(&(s.id, t.width, t.height)) {
+                Some(p) => Ok(p.clone()),
+                None => self.import_planes(s, t.width, t.height),
+            }
+        } else {
+            Err(format!(
+                "a {}x{} texture of format 0x{:08x} over a {}x{} picture",
+                t.width, t.height, t.format, s.width, s.height
+            ))
+        };
+        let (luma, chroma) = match planes {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[vulkan] video stays in the game's memory: {e}");
+                divax_gfx::video_frames::refuse();
+                return Err(e);
+            }
+        };
+        static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if SAID.set(()).is_ok() {
+            eprintln!(
+                "[vulkan] video: the decoder's surfaces are sampled in place ({}x{}, modifier 0x{:x}): no copy",
+                s.width, s.height, s.modifier
+            );
+        }
+        // The decoder does not reuse the surface while this frame's commands may read it.
+        self.hold(Rc::new(frame.clone()));
+        self.hold(luma.clone());
+        self.hold(chroma.clone());
+        let family = if self.cx.foreign_queue {
+            vk::QUEUE_FAMILY_FOREIGN_EXT
+        } else {
+            vk::QUEUE_FAMILY_EXTERNAL
+        };
+        self.convert_yuv(t, &luma, &chroma, None, Some(family), key, now, size)
+    }
+
+    /// Import the luma (R8) and chroma (RG8) planes of `s`, `width` × `height` of it.
+    fn import_planes(
+        &mut self,
+        s: &divax_gfx::video_frames::Surface,
+        width: u32,
+        height: u32,
+    ) -> Result<(Tex, Tex), String> {
+        if self.video_planes.len() >= 64 {
+            self.video_planes.clear();
+        }
+        let luma = import_plane(self.cx, &s.luma, s.modifier, vk::Format::R8_UNORM, width, height)?;
+        let chroma = import_plane(
+            self.cx,
+            &s.chroma,
+            s.modifier,
+            vk::Format::R8G8_UNORM,
+            width / 2,
+            height / 2,
+        )?;
+        self.video_planes
+            .insert((s.id, width, height), (luma.clone(), chroma.clone()));
+        Ok((luma, chroma))
+    }
+
     /// Convert an NV12 (`YUV420P2`) or I420 (`YUV420P3`) texture to RGBA8 on the GPU: the
     /// planes go up untouched and one full-screen pass does the colour conversion, so a video
     /// frame never takes a CPU pass over its pixels.
@@ -2477,6 +2855,29 @@ impl Renderer {
                 );
             }
         }
+        self.convert_yuv(t, &luma, &first, second.as_ref(), None, key, now, size)
+    }
+
+    /// One pass from the YUV planes to an RGBA8 texture, cached under `key`. `foreign`: the
+    /// planes are imported (a decoder's surface) and are taken from, and given back to, the
+    /// queue family that wrote them around the pass.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_yuv(
+        &mut self,
+        t: &Texture,
+        luma: &Tex,
+        first: &Tex,
+        second: Option<&Tex>,
+        foreign: Option<u32>,
+        key: (u64, Texture),
+        now: u64,
+        size: u32,
+    ) -> Result<Tex, String> {
+        let cx = self.cx;
+        let (w, h) = (t.width, t.height);
+        if let Some(family) = foreign {
+            ownership(cx, self.commands(), &[luma, first], family, true);
+        }
         let out = self.image(
             vk::Format::R8G8B8A8_UNORM,
             w,
@@ -2490,9 +2891,9 @@ impl Renderer {
         let timed = self.arena().time_pass(cx, w, h, UPLOAD_PASS);
         let commands = self.commands();
         barrier(cx, commands);
-        let y_l = use_layout(cx, commands, &luma, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let u_l = use_layout(cx, commands, &first, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let v_img = second.as_ref().unwrap_or(&first);
+        let y_l = use_layout(cx, commands, luma, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let u_l = use_layout(cx, commands, first, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let v_img = second.unwrap_or(first);
         let v_l = use_layout(cx, commands, v_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let out_l = use_layout(cx, commands, &out, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         let (conv_set_layout, conv_layout, sampler) =
@@ -2612,6 +3013,9 @@ impl Renderer {
         }
         use_layout(cx, commands, &out, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         self.arena().pass_done(cx, timed);
+        if let Some(family) = foreign {
+            ownership(cx, self.commands(), &[luma, first], family, false);
+        }
         self.cache_texture(key, out.clone(), now, size as usize);
         Ok(out)
     }
@@ -2694,6 +3098,12 @@ impl Renderer {
         data: &Data,
         copied: &mut HashMap<(u32, u32, u32), Tex>,
     ) -> Result<Tex, String> {
+        if !self.surfaces.contains_key(&t.data)
+            && let Some(old) = self.rescaled.get(&t.data)
+        {
+            let (desc, drawn) = (old.desc, old.drawn);
+            self.target(desc, drawn)?;
+        }
         let Some(s) = self.surfaces.get(&t.data) else {
             return self.uploaded(t, data);
         };
@@ -2711,6 +3121,7 @@ impl Renderer {
             return Ok(tex);
         }
         let (source, desc) = (s.texture.clone(), s.desc);
+        let scale = self.surface_scale(desc.width, desc.height);
         // One copy per scene: everything it samples is as it was when the scene began.
         let key = (t.data, t.width, t.height);
         if let Some(c) = copied.get(&key) {
@@ -2727,8 +3138,8 @@ impl Renderer {
                 self.stale.insert(full, vec![EVERYWHERE]);
                 let c = self.image(
                     source.format,
-                    scale_dim(t.width, self.scale_q),
-                    scale_dim(t.height, self.scale_q),
+                    scaled(t.width, scale),
+                    scaled(t.height, scale),
                     vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::TRANSFER_DST
                         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -2744,8 +3155,8 @@ impl Renderer {
         self.hold(source.clone());
         // Only what was drawn since the copy was last taken.
         let (width, height) = (
-            scale_dim(t.width.min(desc.width), self.scale_q) as usize,
-            scale_dim(t.height.min(desc.height), self.scale_q) as usize,
+            scaled(t.width.min(desc.width), scale) as usize,
+            scaled(t.height.min(desc.height), scale) as usize,
         );
         let rects: Vec<Rect> = self
             .stale
@@ -3585,14 +3996,15 @@ impl Renderer {
         Ok((b, offset + at))
     }
 
-    /// A storage binding of `buffer` from `offset`, at an offset the device takes.
+    /// A storage binding of `buffer` for data at `offset`: the whole buffer, with the offset
+    /// left to the shader (`info`'s bases). Draws reading different places of one buffer then
+    /// share a descriptor set ([`Renderer::draw_set`]); the game rewrites its uniforms and
+    /// vertices for nearly every draw, so binding at the data would make every set different.
     fn binding(&self, buffer: Buf, offset: usize) -> Binding {
-        let align = self.cx.storage_alignment() as usize;
-        let aligned = offset / align * align;
         Binding {
             buffer,
-            offset: aligned as u64,
-            rest: (offset - aligned) as u32,
+            offset: 0,
+            rest: offset as u32,
         }
     }
 
@@ -3762,7 +4174,7 @@ impl Renderer {
         }
         let mut finfo = [0u32; fragment_info::LEN];
         finfo[fragment_info::WORDS] = fwords;
-        finfo[fragment_info::INV_SCALE] = (4.0 / self.scale_q as f32).to_bits();
+        finfo[fragment_info::INV_SCALE] = (1.0 / self.drawing_scale).to_bits();
         finfo[fragment_info::UB_BASE] = fragment_uniforms.rest / 4;
         let sa_len = |c: &Compiled| (c.info.sa_words.max(4) as usize).min(256);
         let vertex_sa = self.upload(&words_bytes(&vertex_sa[..sa_len(&vertex)]))?;
@@ -3810,14 +4222,14 @@ impl Renderer {
             },
             scissor: vk::Rect2D {
                 offset: vk::Offset2D {
-                    x: scale_coord(left, self.scale_q) as i32,
-                    y: scale_coord(top, self.scale_q) as i32,
+                    x: scaled_at(left, self.drawing_scale) as i32,
+                    y: scaled_at(top, self.drawing_scale) as i32,
                 },
                 extent: vk::Extent2D {
-                    width: scale_dim(right, self.scale_q)
-                        .saturating_sub(scale_coord(left, self.scale_q)),
-                    height: scale_dim(bottom, self.scale_q)
-                        .saturating_sub(scale_coord(top, self.scale_q)),
+                    width: scaled(right, self.drawing_scale)
+                        .saturating_sub(scaled_at(left, self.drawing_scale)),
+                    height: scaled(bottom, self.drawing_scale)
+                        .saturating_sub(scaled_at(top, self.drawing_scale)),
                 },
             },
             indices,
@@ -3837,10 +4249,11 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
+        let scale = self.surface_scale(desc.width, desc.height);
         let texture = self.image(
             format,
-            scale_dim(desc.width, self.scale_q),
-            scale_dim(desc.height, self.scale_q),
+            scaled(desc.width, scale),
+            scaled(desc.height, scale),
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
@@ -3853,8 +4266,15 @@ impl Renderer {
                 },
             false,
         )?;
-        // Now, not at its first draw: the scene may sample it before.
-        self.black(&texture);
+        // Now, not at its first draw: the scene may sample it before. A surface drawn at the
+        // previous scale keeps its picture, resized.
+        match self.rescaled.remove(&desc.data) {
+            Some(old)
+                if (old.desc.width, old.desc.height, old.desc.format)
+                    == (desc.width, desc.height, desc.format)
+                    && self.stretch(&old.texture, &texture).is_ok() => {}
+            _ => self.black(&texture),
+        }
         self.touched(desc.data, EVERYWHERE);
         self.surfaces.insert(
             desc.data,
@@ -3870,6 +4290,8 @@ impl Renderer {
     /// Start a frame: wait for its arena and begin recording.
     fn begin(&mut self, frame: &Frame) -> Result<(), String> {
         self.surfaces
+            .retain(|_, s| frame.index.saturating_sub(s.drawn) <= surface_life());
+        self.rescaled
             .retain(|_, s| frame.index.saturating_sub(s.drawn) <= surface_life());
         self.frame += 1;
         self.bound = vk::Pipeline::null();
@@ -4219,11 +4641,9 @@ impl Renderer {
             info = info.depth_attachment(d);
         }
         let mut sets = Vec::with_capacity(batch.len());
+        let mut key = Vec::new();
         for r in batch {
-            let layout = self.set_layout;
-            let set = self.arena().set(cx, layout)?;
-            self.write_set(set, r);
-            sets.push(set);
+            sets.push(self.draw_set(r, &mut key)?);
         }
         // Without dynamic state, each draw's pipeline has its state baked in.
         let pipelines: Vec<vk::Pipeline> = batch
@@ -4314,6 +4734,7 @@ impl Renderer {
             let mut last_cull: Option<vk::CullModeFlags> = None;
             let mut last_scissor: Option<vk::Rect2D> = None;
             let mut last_index: Option<(vk::Buffer, u64, vk::IndexType)> = None;
+            let mut last_set: Option<(vk::DescriptorSet, [u32; 5])> = None;
             for ((r, set), pipeline) in batch.iter().zip(sets).zip(pipelines) {
                 if pipeline == vk::Pipeline::null() {
                     continue;
@@ -4343,14 +4764,18 @@ impl Renderer {
                     cx.device.cmd_set_scissor(commands, 0, &[r.scissor]);
                     last_scissor = Some(r.scissor);
                 }
-                cx.device.cmd_bind_descriptor_sets(
-                    commands,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.layout,
-                    0,
-                    &[set],
-                    &[],
-                );
+                if last_set != Some(set) {
+                    let offsets: &[u32] = if self.dynamic_offsets { &set.1 } else { &[] };
+                    cx.device.cmd_bind_descriptor_sets(
+                        commands,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.layout,
+                        0,
+                        &[set.0],
+                        offsets,
+                    );
+                    last_set = Some(set);
+                }
                 let (b, at, ty, count) = &r.indices;
                 if *count != 0 {
                     let key = (b.buffer, *at as u64, *ty);
@@ -4408,6 +4833,75 @@ impl Renderer {
         Ok(())
     }
 
+    /// The draw's descriptor set and its dynamic offsets. A set written earlier in the frame
+    /// with the same contents is used again: most draws differ only in what they upload anew
+    /// (attribute words, `info`), which the dynamic offsets carry, so the driver's per-draw set
+    /// writes become one bind. `key` is scratch space kept between calls.
+    fn draw_set(
+        &mut self,
+        r: &Ready,
+        key: &mut Vec<u64>,
+    ) -> Result<(vk::DescriptorSet, [u32; 5]), String> {
+        use vk::Handle;
+        let offsets = [
+            r.vertex_sa.1 as u32,
+            r.vertex_info.1 as u32,
+            r.fragment_sa.1 as u32,
+            r.fragment_info.1 as u32,
+            r.fragment_sa.1 as u32,
+        ];
+        key.clear();
+        if self.dynamic_offsets {
+            key.extend([
+                r.vertex_sa.0.buffer.as_raw(),
+                r.vertex_info.0.buffer.as_raw(),
+                r.fragment_sa.0.buffer.as_raw(),
+                r.fragment_info.0.buffer.as_raw(),
+            ]);
+        } else {
+            key.extend([
+                r.vertex_sa.0.buffer.as_raw(),
+                r.vertex_sa.1 as u64,
+                r.vertex_info.0.buffer.as_raw(),
+                r.vertex_info.1 as u64,
+                r.fragment_sa.0.buffer.as_raw(),
+                r.fragment_sa.1 as u64,
+                r.fragment_info.0.buffer.as_raw(),
+                r.fragment_info.1 as u64,
+            ]);
+        }
+        key.extend([
+            r.fragment_sa_len as u64,
+            r.vertex_uniforms.buffer.buffer.as_raw(),
+            r.vertex_uniforms.offset,
+            r.fragment_uniforms.buffer.buffer.as_raw(),
+            r.fragment_uniforms.offset,
+        ]);
+        for (s, b) in &r.streams {
+            key.extend([u64::from(*s), b.buffer.buffer.as_raw(), b.offset]);
+        }
+        key.push(u64::MAX);
+        for (unit, t, sampler) in &r.textures {
+            key.extend([
+                u64::from(*unit) << 32 | t.layout.get().as_raw() as u32 as u64,
+                t.view.as_raw(),
+                sampler.as_raw(),
+            ]);
+        }
+        if let Some(&set) = self.arena().sets.get(key.as_slice()) {
+            return Ok((set, offsets));
+        }
+        let cx = self.cx;
+        let layout = self.set_layout;
+        let set = self.arena().set(cx, layout)?;
+        self.write_set(set, r);
+        let arena = self.arena();
+        if arena.sets.len() < SETS_PER_POOL as usize * 8 {
+            arena.sets.insert(key.as_slice().into(), set);
+        }
+        Ok((set, offsets))
+    }
+
     fn write_set(&self, set: vk::DescriptorSet, r: &Ready) {
         let whole = |b: &Buf, offset: u64| vk::DescriptorBufferInfo {
             buffer: b.buffer,
@@ -4424,23 +4918,34 @@ impl Renderer {
                 nb += 1;
             }
         };
-        push_buf(0, vk::DescriptorType::STORAGE_BUFFER, whole(&r.vertex_sa.0, r.vertex_sa.1 as u64));
-        push_buf(1, vk::DescriptorType::STORAGE_BUFFER, whole(&r.vertex_info.0, r.vertex_info.1 as u64));
+        // A dynamic binding starts at the buffer's start and takes its offset when bound.
+        let dynamic = |b: &Buf, offset: usize| {
+            if self.dynamic_offsets {
+                (
+                    vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
+                    vk::DescriptorBufferInfo {
+                        buffer: b.buffer,
+                        offset: 0,
+                        range: DYNAMIC_RANGE,
+                    },
+                )
+            } else {
+                (vk::DescriptorType::STORAGE_BUFFER, whole(b, offset as u64))
+            }
+        };
+        let (ty, info) = dynamic(&r.vertex_sa.0, r.vertex_sa.1);
+        push_buf(0, ty, info);
+        let (ty, info) = dynamic(&r.vertex_info.0, r.vertex_info.1);
+        push_buf(1, ty, info);
         push_buf(
             2,
             vk::DescriptorType::STORAGE_BUFFER,
             whole(&r.vertex_uniforms.buffer, r.vertex_uniforms.offset),
         );
-        push_buf(
-            FRAGMENT_BINDINGS,
-            vk::DescriptorType::STORAGE_BUFFER,
-            whole(&r.fragment_sa.0, r.fragment_sa.1 as u64),
-        );
-        push_buf(
-            FRAGMENT_BINDINGS + 1,
-            vk::DescriptorType::STORAGE_BUFFER,
-            whole(&r.fragment_info.0, r.fragment_info.1 as u64),
-        );
+        let (ty, info) = dynamic(&r.fragment_sa.0, r.fragment_sa.1);
+        push_buf(FRAGMENT_BINDINGS, ty, info);
+        let (ty, info) = dynamic(&r.fragment_info.0, r.fragment_info.1);
+        push_buf(FRAGMENT_BINDINGS + 1, ty, info);
         push_buf(
             FRAGMENT_BINDINGS + 2,
             vk::DescriptorType::STORAGE_BUFFER,
@@ -4457,10 +4962,14 @@ impl Renderer {
         // of four: see `Arena::alloc`).
         push_buf(
             wgsl::FRAGMENT_UNIFORM_SA,
-            vk::DescriptorType::UNIFORM_BUFFER,
+            if self.dynamic_offsets {
+                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            } else {
+                vk::DescriptorType::UNIFORM_BUFFER
+            },
             vk::DescriptorBufferInfo {
                 buffer: r.fragment_sa.0.buffer,
-                offset: r.fragment_sa.1 as u64,
+                offset: if self.dynamic_offsets { 0 } else { r.fragment_sa.1 as u64 },
                 range: (r.fragment_sa_len as u64 * 4).next_multiple_of(16),
             },
         );
@@ -4535,10 +5044,11 @@ impl Renderer {
             note(outcome, "approximate: no multisample resolve".into());
         }
         let target = self.target(desc, frame.index)?;
+        self.drawing_scale = self.surface_scale(desc.width, desc.height);
         let depth = if scene.depth.is_some() {
             let key = (
-                scale_dim(desc.width, self.scale_q),
-                scale_dim(desc.height, self.scale_q),
+                scaled(desc.width, self.drawing_scale),
+                scaled(desc.height, self.drawing_scale),
             );
             let texture = match self.depths.get(&key) {
                 Some(d) => {
@@ -4762,7 +5272,34 @@ impl Renderer {
     /// otherwise (a 1128 × 716 copy took 3–4 ms on a Mali-G72, a fraction of that drawn).
     /// Outside any render pass, as `vkCmdCopyImage` would be.
     fn blit(&mut self, source: &Tex, dest: &Tex, region: [u32; 4]) -> Result<(), String> {
+        self.draw_copy(source, dest, region, false)
+    }
+
+    /// Redraw all of `source` over all of `dest`, filtered: a surface carried to a new render
+    /// scale.
+    fn stretch(&mut self, source: &Tex, dest: &Tex) -> Result<(), String> {
+        self.draw_copy(source, dest, [0, 0, dest.width, dest.height], true)
+    }
+
+    fn draw_copy(
+        &mut self,
+        source: &Tex,
+        dest: &Tex,
+        region: [u32; 4],
+        stretch: bool,
+    ) -> Result<(), String> {
         let cx = self.cx;
+        let sampler = if stretch {
+            self.sampler(&Texture {
+                mag_filter: 1,
+                min_filter: 1,
+                u_addr: 2,
+                v_addr: 2,
+                ..Texture::default()
+            })?
+        } else {
+            self.nearest
+        };
         let pipeline = self.blit_pipeline(dest.format)?;
         let show_layout = self.show_set_layout;
         let set = self.arena().set(cx, show_layout)?;
@@ -4775,7 +5312,7 @@ impl Renderer {
             image_layout: src_l,
         }];
         let sampler_info = [vk::DescriptorImageInfo {
-            sampler: self.nearest,
+            sampler,
             image_view: vk::ImageView::null(),
             image_layout: vk::ImageLayout::UNDEFINED,
         }];
@@ -4783,6 +5320,7 @@ impl Renderer {
             width: dest.width,
             height: dest.height,
         };
+        let spans = if stretch { dest } else { source };
         let area = vk::Rect2D {
             offset: vk::Offset2D {
                 x: region[0] as i32,
@@ -4844,15 +5382,16 @@ impl Renderer {
             cx.device
                 .cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
             self.bound = pipeline;
-            // The source's texels land where they are: the triangle spans the source.
+            // The source's texels land where they are: the triangle spans the source (the
+            // destination, stretched).
             cx.device.cmd_set_viewport(
                 commands,
                 0,
                 &[vk::Viewport {
                     x: 0.0,
                     y: 0.0,
-                    width: source.width as f32,
-                    height: source.height as f32,
+                    width: spans.width as f32,
+                    height: spans.height as f32,
                     min_depth: 0.0,
                     max_depth: 1.0,
                 }],
@@ -5399,6 +5938,9 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         let cx = self.cx;
+        if cx.dma_buf.is_some() && cx.dynamic {
+            divax_gfx::video_frames::detach();
+        }
         // SAFETY: the GPU is idle before anything of the renderer goes.
         unsafe {
             let _ = cx.device.device_wait_idle();

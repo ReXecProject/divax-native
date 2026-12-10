@@ -1006,6 +1006,32 @@ pub unsafe fn g_8136c3d4(c: &mut Cpu, m: &mut GuestMemory) {
 }
 
 /// The engine entry points this module replaces.
+/// `0x813723bc`: append one 36-byte record at the pool's cursor (`this+0x24`): the `a` vector
+/// (xyz), the first two floats of `b`, and the whole `c` vector (xyzw); then advance the cursor
+/// by 36 and bump the count at `this+0x18`. Called per scene node per frame, so it copies in
+/// bulk instead of nine single-float accesses.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
+pub unsafe fn g_813723bc(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    let cursor = r32(m, this + 36);
+    let mut rec = [0u8; 36];
+    let take = |m: &GuestMemory, addr: u32, dst: &mut [u8]| {
+        if let Some(s) = m.slice(addr, dst.len() as u32) {
+            dst.copy_from_slice(s);
+        }
+    };
+    take(m, c.r[1], &mut rec[0..12]);
+    take(m, c.r[2], &mut rec[12..20]);
+    take(m, c.r[3], &mut rec[20..36]);
+    let _ = m.write_bytes(cursor, &rec);
+    w32(m, this + 36, cursor.wrapping_add(36));
+    let count = r32(m, this + 24);
+    w32(m, this + 24, count.wrapping_add(1));
+}
+
 pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8136_7290, g_81367290),
     (0x8144_8480, g_81448480),
@@ -1021,6 +1047,7 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8136_67d6, g_813667d6),
     (0x8136_6948, g_81366948),
     (0x8136_698a, g_8136698a),
+    (0x8137_23bc, g_813723bc),
     (0x8136_7310, g_81367310),
     (0x8136_76bc, g_813676bc),
     (0x8136_9e0a, g_81369e0a),
@@ -1087,5 +1114,33 @@ mod tests {
         assert_eq!(polygon_mode(0x18d), 0x2_8000);
         assert_eq!(polygon_mode(0x18e), 0);
         assert_eq!(polygon_mode(0x18b), 0);
+    }
+
+    #[test]
+    fn pool_append_copies_the_record_and_advances_the_cursor() {
+        // The pool at 0x1000: count at +0x18, cursor at +0x24 pointing at 0x2000.
+        let mut m = GuestMemory::new(1 << 16).unwrap();
+        let floats = |m: &mut GuestMemory, at: u32, vs: &[f32]| {
+            let bytes: Vec<u8> = vs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            m.write_bytes(at, &bytes).unwrap();
+        };
+        floats(&mut m, 0x3000, &[1.0, 2.0, 3.0]);
+        floats(&mut m, 0x3100, &[4.0, 5.0, 6.0]);
+        floats(&mut m, 0x3200, &[7.0, 8.0, 9.0, 10.0]);
+        w32(&mut m, 0x1018, 7);
+        w32(&mut m, 0x1024, 0x2000);
+        let mut c = Cpu::default();
+        c.r[0] = 0x1000;
+        c.r[1] = 0x3000;
+        c.r[2] = 0x3100;
+        c.r[3] = 0x3200;
+        // SAFETY: plain guest memory accesses on the test fixtures above.
+        unsafe { g_813723bc(&mut c, &mut m) };
+        let rec: Vec<f32> = (0..9)
+            .map(|i| f32::from_le_bytes(m.slice(0x2000 + 4 * i, 4).unwrap().try_into().unwrap()))
+            .collect();
+        assert_eq!(rec, [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 8.0, 9.0, 10.0]);
+        assert_eq!(r32(&m, 0x1024), 0x2000 + 36);
+        assert_eq!(r32(&m, 0x1018), 8);
     }
 }

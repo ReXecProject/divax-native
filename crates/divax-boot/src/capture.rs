@@ -11,7 +11,8 @@ use divax_gfx::stream::{
     StreamLayout, Texture, VertexProgram,
 };
 use divax_rt::GuestMemory;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use divax_rt::exec::{FastMap, FastSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -95,17 +96,17 @@ struct KeptEntry {
 
 #[derive(Default)]
 struct Capture {
-    patched: BTreeMap<u32, Patched>,
+    patched: FastMap<u32, Patched>,
     /// GXP bytes by hash, for dumping.
     gxp: BTreeMap<u64, Arc<Vec<u8>>>,
-    contexts: BTreeMap<u32, ContextState>,
+    contexts: FastMap<u32, ContextState>,
     frame: Frame,
     scene_open: bool,
     frame_draws: usize,
     frame_new_programs: usize,
     /// Frames to dump, and the programs seen so far (to report what is new).
     dump: BTreeSet<u64>,
-    seen_programs: BTreeSet<u64>,
+    seen_programs: FastSet<u64>,
     /// The frame being recorded, and the memory blobs written so far.
     next: u64,
     blobs: BTreeSet<u64>,
@@ -113,14 +114,16 @@ struct Capture {
     live: Option<Sender<LiveFrame>>,
     recording: Option<Recording>,
     /// Cached textures and large static vertex/index buffers of live frames, by address and size.
-    kept: HashMap<(u32, u32), KeptEntry>,
+    kept: FastMap<(u32, u32), KeptEntry>,
     kept_bytes: usize,
     /// Units the fragment programs sample, by hash.
-    samplers: HashMap<u64, Arc<Vec<u32>>>,
+    samplers: FastMap<u64, Arc<Vec<u32>>>,
     /// Colour surfaces the live renderer draws, by address, with the last such frame.
-    surfaces: BTreeMap<u32, u64>,
+    surfaces: FastMap<u32, u64>,
     /// Data problems already reported.
     reported: BTreeSet<String>,
+    /// The largest index of index data by (address, bytes, index size), with the data's hash.
+    index_max: FastMap<(u32, u32, u32), (u64, u32)>,
     /// Direct mode: frames given to the renderer whose GPU work the engine has not waited for.
     in_flight: std::collections::VecDeque<u64>,
 }
@@ -135,9 +138,9 @@ const KEPT_MAX_BYTES: usize = 128 << 20;
 /// The data of a live frame being recorded.
 #[derive(Default)]
 struct Recording {
-    data: HashMap<u64, Arc<Vec<u8>>>,
+    data: FastMap<u64, Arc<Vec<u8>>>,
     /// Buffers already hashed/read this frame, by address and size.
-    cached: HashMap<(u32, u32), Blob>,
+    cached: FastMap<(u32, u32), Blob>,
 }
 
 /// A frame with the programs and memory its draws use.
@@ -145,8 +148,8 @@ pub struct LiveFrame {
     pub frame: Frame,
     /// When the game handed the frame over.
     pub made: std::time::Instant,
-    data: HashMap<u64, Arc<Vec<u8>>>,
-    programs: HashMap<u64, Arc<Vec<u8>>>,
+    data: FastMap<u64, Arc<Vec<u8>>>,
+    programs: FastMap<u64, Arc<Vec<u8>>>,
 }
 
 impl divax_gfx::raster::Store for LiveFrame {
@@ -285,7 +288,7 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
     /// Frames unchanged before a changing texture is checked like the rest again.
     const CALM: u64 = 300;
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    static T: OnceLock<Mutex<HashMap<(u32, u32), Entry>>> = OnceLock::new();
+    static T: OnceLock<Mutex<FastMap<(u32, u32), Entry>>> = OnceLock::new();
     let Some(mem) = GUEST.get() else {
         return 0;
     };
@@ -293,7 +296,7 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
         return 0;
     };
     let mut t = T
-        .get_or_init(|| Mutex::new(HashMap::new()))
+        .get_or_init(|| Mutex::new(FastMap::default()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if t.len() > 8192 {
@@ -415,7 +418,10 @@ fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
     let bytes = mem.read_bytes(header, size).unwrap_or_default();
     let hash = divax_gfx::hash64(&bytes);
     // With `DIVAX_DUMP_DIR` every program the game patches is kept, drawn with or not.
-    if std::env::var_os("DIVAX_DUMP_DIR").is_some() && !capture().gxp.contains_key(&hash) {
+    static DUMP_PROGRAMS: OnceLock<bool> = OnceLock::new();
+    if *DUMP_PROGRAMS.get_or_init(|| std::env::var_os("DIVAX_DUMP_DIR").is_some())
+        && !capture().gxp.contains_key(&hash)
+    {
         let dir = dump_dir().join("programs");
         let file = dir.join(format!("{hash:016x}.gxp"));
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, &bytes)) {
@@ -535,31 +541,29 @@ pub struct DrawCall {
 fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
     let index_bytes = if draw.index_format == 0 { 2 } else { 4 };
     let index_len = draw.index_count * index_bytes;
-    let last = mem
-        .slice(draw.indices, index_len)
-        .and_then(|indices| {
-            if index_bytes == 2 {
-                indices
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u32::from(u16::from_le_bytes(*b)))
-                    .max()
-            } else {
-                indices
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| u32::from_le_bytes(*b))
-                    .max()
+    let dumping = c.dump.contains(&c.next);
+    let mut blobs = Vec::with_capacity(4 + draw.vertex_streams.len() + draw.textures.len());
+    // The indices first: the vertex ranges depend on the largest one, which is known from the
+    // last time the same index data was seen (static meshes draw the same buffer every frame).
+    let mut last = 0;
+    if let Some(blob) = range_blob(c, mem, (draw.indices, index_len), false, dumping) {
+        let key = (draw.indices, index_len, index_bytes);
+        last = match c.index_max.get(&key) {
+            Some(&(hash, max)) if hash == blob.hash => max,
+            _ => {
+                let max = mem
+                    .slice(draw.indices, index_len)
+                    .map_or(0, |indices| max_index(indices, index_bytes));
+                if c.index_max.len() > 16384 {
+                    c.index_max.clear();
+                }
+                c.index_max.insert(key, (blob.hash, max));
+                max
             }
-        })
-        .unwrap_or(0);
-    let mut ranges = vec![
-        (draw.indices, index_len),
-        draw.vertex_uniforms,
-        draw.fragment_uniforms,
-    ];
+        };
+        blobs.push(blob);
+    }
+    let mut ranges = vec![draw.vertex_uniforms, draw.fragment_uniforms];
     if let Some(v) = &draw.vertex {
         for (index, address) in &draw.vertex_streams {
             // The last vertex may read past its stride: to the end of its furthest attribute.
@@ -580,7 +584,6 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
         .map(|f| samplers(c, f.hash))
         .unwrap_or_default();
     // A texture the renderer has as a surface is taken from there.
-    let dumping = c.dump.contains(&c.next);
     let now = c.next;
     let surfaces = &c.surfaces;
     let drawn = |address: u32| {
@@ -605,60 +608,112 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
             }
         }
     }
-    ranges.extend(&textures);
-    let dir = dump_dir().join("blobs");
-    let mut blobs = Vec::with_capacity(ranges.len());
-    for (address, size) in ranges.into_iter().filter(|(a, s)| *a != 0 && *s != 0) {
-        let key = (address, size);
-        let is_tex = textures.contains(&key);
-        // Only cache immutable-per-frame textures across draws in one frame; GXM scratch/ring
-        // vertex/uniform/index buffers at the same guest address may be overwritten between draws.
-        if is_tex
-            && let Some(r) = &c.recording
-            && let Some(blob) = r.cached.get(&key)
-        {
-            blobs.push(*blob);
-            continue;
-        }
-        if !dumping
-            && (is_tex || size >= 2048)
-            && let Some(blob) = kept_buffer(c, mem, key, is_tex)
-        {
-            blobs.push(blob);
-            continue;
-        }
-        let Some(slice) = mem.slice(address, size) else {
-            eprintln!("[gxm] dump: cannot read 0x{address:08x}+{size}");
-            continue;
-        };
-        let hash = if dumping {
-            divax_gfx::hash64(slice)
-        } else {
-            fast_hash64(slice)
-        };
-        if dumping && c.blobs.insert(hash) {
-            let file = dir.join(format!("{hash:016x}.bin"));
-            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, slice))
-            {
-                eprintln!("[gxm] dump: {e}");
+    for key in ranges {
+        blobs.extend(range_blob(c, mem, key, false, dumping));
+    }
+    for key in textures {
+        blobs.extend(range_blob(c, mem, key, true, dumping));
+    }
+    blobs
+}
+
+/// The largest of the little-endian indices (`bytes` wide) in `indices`.
+fn max_index(indices: &[u8], bytes: u32) -> u32 {
+    if bytes == 2 {
+        indices
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .max()
+            .map_or(0, u32::from)
+    } else {
+        indices
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// The blob of `size` bytes at `address` for the frame being recorded: from the frame's or the
+/// kept cache when it can be, else hashed (and, when recording, copied).
+fn range_blob(
+    c: &mut Capture,
+    mem: &GuestMemory,
+    (address, size): (u32, u32),
+    is_tex: bool,
+    dumping: bool,
+) -> Option<Blob> {
+    if address == 0 || size == 0 {
+        return None;
+    }
+    // A hardware-decoded picture that stayed on the GPU: its key stands for the pixels, which
+    // are not in the game's memory.
+    #[cfg(unix)]
+    if is_tex
+        && !dumping
+        && let Some(hash) = divax_gfx::video_frames::key_at(address)
+    {
+        if crate::video::trace_video() {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                eprintln!("[gxm] texture 0x{address:08x}+{size}: a picture on the GPU");
             }
         }
-        let blob = Blob {
+        return Some(Blob {
             address,
             size,
             hash,
-        };
-        if let Some(r) = &mut c.recording {
-            r.data
-                .entry(hash)
-                .or_insert_with(|| Arc::new(slice.to_vec()));
-            if is_tex {
-                r.cached.insert(key, blob);
-            }
-        }
-        blobs.push(blob);
+        });
     }
-    blobs
+    let key = (address, size);
+    // Only cache immutable-per-frame textures across draws in one frame; GXM scratch/ring
+    // vertex/uniform/index buffers at the same guest address may be overwritten between draws.
+    if is_tex
+        && let Some(r) = &c.recording
+        && let Some(blob) = r.cached.get(&key)
+    {
+        return Some(*blob);
+    }
+    if !dumping
+        && (is_tex || size >= 2048)
+        && let Some(blob) = kept_buffer(c, mem, key, is_tex)
+    {
+        return Some(blob);
+    }
+    let Some(slice) = mem.slice(address, size) else {
+        eprintln!("[gxm] dump: cannot read 0x{address:08x}+{size}");
+        return None;
+    };
+    let hash = if dumping {
+        divax_gfx::hash64(slice)
+    } else {
+        fast_hash64(slice)
+    };
+    if dumping && c.blobs.insert(hash) {
+        let dir = dump_dir().join("blobs");
+        let file = dir.join(format!("{hash:016x}.bin"));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(file, slice)) {
+            eprintln!("[gxm] dump: {e}");
+        }
+    }
+    let blob = Blob {
+        address,
+        size,
+        hash,
+    };
+    if let Some(r) = &mut c.recording {
+        r.data
+            .entry(hash)
+            .or_insert_with(|| Arc::new(slice.to_vec()));
+        if is_tex {
+            r.cached.insert(key, blob);
+        }
+    }
+    Some(blob)
 }
 
 /// The units the fragment program `hash` samples.
@@ -683,23 +738,10 @@ fn samplers(c: &mut Capture, hash: u64) -> Arc<Vec<u32>> {
     units
 }
 
-/// Exact 100%-byte 64-bit word hash for live capture deduplication; dumps still use `hash64`.
+/// Content hash for live capture deduplication (dumps use `hash64`): four independent lanes,
+/// so hashing runs at memory speed instead of one dependent multiply per word.
 fn fast_hash64(bytes: &[u8]) -> u64 {
-    let mut h = (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
-    let mix =
-        |h: u64, w: u64| -> u64 { (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95).rotate_left(27) };
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for b in chunks {
-        h = mix(h, u64::from_le_bytes(*b));
-    }
-    if !rem.is_empty() {
-        let mut last = [0u8; 8];
-        last[..rem.len()].copy_from_slice(rem);
-        h = mix(h, u64::from_le_bytes(last));
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^ (h >> 33)
+    divax_gfx::fast_hash(bytes)
 }
 
 /// Cache textures and large static buffers across live frames without copying unless their exact
@@ -840,7 +882,8 @@ pub(crate) fn draw(mem: &GuestMemory, call: DrawCall) {
 /// scene, so the picture stays sharp on every backend (the composite blits
 /// simply mix the sharp texture with itself). `DIVAX_KEEP_DOF=1` restores it.
 fn strip_dof(frame: &mut divax_gfx::stream::Frame) {
-    if std::env::var_os("DIVAX_KEEP_DOF").is_some_and(|v| v != "0") {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("DIVAX_KEEP_DOF").is_some_and(|v| v != "0")) {
         return;
     }
     let area = |s: &divax_gfx::stream::Scene| u64::from(s.color.width) * u64::from(s.color.height);

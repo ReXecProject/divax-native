@@ -186,6 +186,30 @@ fn step(a: u64, b: u64, constant: u32, halve: bool) -> u64 {
     })
 }
 
+/// VMAX.F32 on one lane (bits in, bits out), for recompiled code on hosts without NEON.
+#[inline]
+pub fn fmax_lane(a: u32, b: u32) -> u32 {
+    fmaxmin(u64::from(a), u64::from(b), true) as u32
+}
+
+/// VMIN.F32 on one lane.
+#[inline]
+pub fn fmin_lane(a: u32, b: u32) -> u32 {
+    fmaxmin(u64::from(a), u64::from(b), false) as u32
+}
+
+/// VRECPS.F32 on one lane.
+#[inline]
+pub fn recip_step_lane(a: u32, b: u32) -> u32 {
+    recip_step(u64::from(a), u64::from(b)) as u32
+}
+
+/// VRSQRTS.F32 on one lane.
+#[inline]
+pub fn rsqrt_step_lane(a: u32, b: u32) -> u32 {
+    rsqrt_step(u64::from(a), u64::from(b)) as u32
+}
+
 /// FPRecipEstimate for single precision (ARMv7 A2.8.6), bit-exact.
 pub fn recip_estimate(x: u32) -> u32 {
     let x = flush(x);

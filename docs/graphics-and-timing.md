@@ -15,25 +15,31 @@ aspect fitter, and `divax_gpu` frontend trait:
 
 - **Direct guest memory access:** On Metal, Vulkan (`DIVAX_ZERO_COPY=1`), and desktop Direct3D 12 where supported, the GPU reads vertex, index, and uniform data straight from guest memory; upload arenas handle hardware/targets where coherent host-import isn't available (including UWP D3D12).
 - **Partial surface updates:** Self-referencing render targets track dirty scissor rectangles so only modified regions copy per draw.
+- **Few GPU allocations (Vulkan):** textures and surfaces share 64 MiB device-memory blocks instead of one allocation each. Intel's driver passes every allocation to the kernel with each queue submission, so several hundred of them cost ~0.25 ms per submit; with the blocks a submit takes ~0.05 ms.
 - **Compressed textures:** BC1–3 textures stay compressed on every GPU that can sample them, swizzled ones included (only block order is rewritten at upload), so memory and texture bandwidth stay at the console's quarter/half of an RGBA8 expansion.
 - **Feedback loops (opt-in):** `DIVAX_FEEDBACK_LOOP=1` uses `VK_EXT_attachment_feedback_loop_layout` to sample the surface a pass draws to inside that pass, merging the split passes and the per-scene surface copies. Off by default: the copy semantics ("the surface as the scene began") are what console engines expect, and the feedback layout costs Intel the lossless colour compression.
 
 ## Resolution & scaling
 
-The PS Vita renders at `960 × 544`, but DivaX does not expose integer `1×`/`2×` presets:
+The PS Vita renders at `960 × 544`; DivaX renders at the output's resolution instead, as a PC
+game would, with no integer `1×`/`2×` presets:
 
-- **Menus, character select, transitions and movies** render at the native resolution of the
-  window, or at the monitor's native resolution in full screen. The picture always fills the
-  surface (stretch); there is no wide-screen mode selector.
-- **Song gameplay only** may lower the internal render resolution when the GPU cannot hold
-  60 FPS, and raises it back once there is headroom. Menus never drop resolution.
-- **Desktop, macOS and Linux** choose their fixed window size from the monitor so the windowed
-  picture is pixel-matched. F11 switches between that window and borderless full screen.
-- **Xbox One (UWP)** renders at the TV's output resolution with the same song-only dynamic
-  resolution.
-- **Android** uses the screen's own buffer resolution, so menus are native and only songs adapt
-  under GPU load.
-
+- **Render resolution** (launcher → Graphics → Resolution; `--resolution WxH`,
+  `DIVAX_RESOLUTION`, `[graphics] resolution`): the window's (the monitor's own in full screen),
+  or one of the common 16:9 sizes the monitor can show (`divax_core::resolution::choices`). The
+  picture fills the window. The scale is rounded up, never stretched up to the window.
+- **Native scene buffers:** a surface the game draws its scene into below the screen's size
+  (720 × 408 for 960 × 544, as many Vita games do) is drawn at the output's size rather than
+  enlarged afterwards (Vulkan; `DIVAX_GAME_RESOLUTION=1` keeps the game's sizes).
+- **Dynamic resolution** (launcher switch; `--dynamic-resolution on|off`,
+  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): off by default on desktop, always
+  on in the Android and Xbox One builds. Only song gameplay adapts. It steps down when the GPU
+  stays over ~92 % of the 60 FPS budget, straight to the scale the pixel model gives. A step
+  down that did not make the GPU at least 12 % faster (a frame bound by draws or fixed work, not
+  pixels) is undone, and the scale stays put for 30 s. It steps back up as soon as the measured
+  or predicted time fits ~80 % of the budget. Menus never drop resolution.
+- **Scale changes keep surfaces:** each surface is redrawn into its new size (Vulkan), so a
+  layer the game draws only when it changes survives.
 
 ## Shader cache
 
@@ -44,10 +50,18 @@ First-run pipeline compilation stalls are eliminated cleanly via:
 
 ## Frame-rate rules & VSync
 
-Players choose **60 FPS**, **120 FPS**, or **Unlimited** (fixed at **60 Hz** on Xbox One TV output):
+Players choose **60 FPS**, **120 FPS**, or **Unlimited** (capped at 240):
 
-- **During songs:** Runs at the chosen rate (for titles whose PV clock steps proportionally to audio time).
-- **Menus, loading, results & H.264 movies:** Capped at **60 FPS** so frame-stepped animations and 29.97 FPS videos play at normal speed without double-stepping or stalling.
+- **The setting is the game's frame rate,** whatever rate it was made for. The vblanks the game
+  waits between two shown frames are measured (1 for a 60 FPS game, 2 for a 30 FPS one;
+  `devices::vblanks_per_frame`). A vblank then lasts `1 / (fps × that)` and the refresh rate the
+  game is told is `fps × that`, so a 60 FPS game is not run at 120 by a setting of 60.
+- **Project DIVA X** applies the setting during songs (its PV clock follows the music); its
+  menus step their animation once a frame and stay at 60. F and F 2nd apply it everywhere.
+- **Movies** play at 60 so 29.97 FPS videos keep their speed.
+- **Known artefact:** a 30 FPS game run at 60 steps its animations by half frames. DIVA X's
+  difficulty plate over a song blinks out for one frame every 16 frames this way; at 30 FPS it
+  does not.
 - **Display-locked VSync:** Uses platform presentation timestamps (`addPresentedHandler` on Metal, `VK_KHR_present_wait` on Vulkan, `IDXGISwapChain::GetFrameStatistics` on D3D12/D3D11) to align frame pacing to real refresh boundaries.
 
 ## Sound & movies
@@ -55,4 +69,5 @@ Players choose **60 FPS**, **120 FPS**, or **Unlimited** (fixed at **60 Hz** on 
 - **Audio:** `divax_native::sound` (plus native `sceNgs`/`sceAudioOut` HLE across the trilogy) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA/PipeWire, WASAPI, AAudio).
 - **Video:** `sceAvcdec` routes H.264 Annex B streams to VideoToolbox (macOS), bundled H.264-only LGPL `libavcodec` (Linux), Media Foundation `CLSID_MSH264DecoderMFT` (Windows / Xbox One), or `AMediaCodec` (Android), reordering B-frames into display order (`avc_order`). On Vulkan, NV12/I420 frames go up as their planes and are converted to RGB8 by a full-screen pass on the GPU (BT.601/BT.709 studio swing), so no frame takes a CPU pass over its pixels.
 
-  Hardware H.264 decode is used when the FFmpeg in use has the hwaccel: the H.264 decoder's hardware configurations are asked for VA-API first, then Quick Sync, the matching device is created and `get_format` asks for its frames; a decoder that refuses the stream falls back to the CPU automatically (`DIVAX_HW_VIDEO=0` forces the CPU). DivaX's bundled libavcodec is software-only, so a build with `--enable-vaapi` placed in `DIVAX_FFMPEG_DIR` or the game's `lib/ffmpeg-hw` folder is preferred over the system one (the Linux AppImage builds that pair into `usr/lib/ffmpeg-hw` whenever libva's headers are present, and falls back to its software pair where the driver cannot load it).
+  Hardware H.264 decode is used when the FFmpeg in use has the hwaccel: the H.264 decoder's hardware configurations are tried in order (VA-API, which covers Intel and AMD through their Mesa/Intel drivers and NVIDIA through nvidia-vaapi-driver; then NVDEC for NVIDIA's own driver; then Quick Sync), the first whose device comes up is used and `get_format` asks for its frames; a decoder that refuses the stream falls back to the CPU automatically (`DIVAX_HW_VIDEO=0` forces the CPU). DivaX's bundled libavcodec is software-only, so a build with `--enable-vaapi` placed in `DIVAX_FFMPEG_DIR` or the game's `lib/ffmpeg-hw` folder is preferred over the system one. The system's FFmpeg is opened by full path from the system library folders: by name, `dlopen` would search the program's `RUNPATH` (`$ORIGIN/lib`) first and find the bundled software-only pair instead (the Linux AppImage builds that pair into `usr/lib/ffmpeg-hw` whenever libva's headers are present, and falls back to its software pair where the driver cannot load it).
+  With VA-API and the Vulkan renderer, decoded pictures never leave the GPU: each decoder surface is exported once as DMA-BUFs (`vaExportSurfaceHandle`, luma and chroma layers apart), published under the game's NV12 buffer address (`divax_gfx::video_frames`), and imported by Vulkan with its DRM format modifier (`VK_EXT_image_drm_format_modifier`); the usual GPU YUV→RGB pass samples it in place. The game's `sceGxmTransferCopy` of a whole picture into its own texture only renames the picture. Nothing is copied back to the CPU or written to the game's memory. A picture the renderer cannot import, or pictures no renderer finds within 30 (a game copying them some other way), turn this off for the session and the pictures are copied out as before; `DIVAX_VIDEO_ZERO_COPY=0` turns it off from the start.

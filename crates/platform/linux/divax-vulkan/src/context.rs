@@ -66,6 +66,13 @@ pub struct Context {
     /// `VK_EXT_external_memory_host`: the game's memory imported as GPU buffers (zero copy),
     /// and the alignment imports need.
     pub host_memory: Option<(ext::external_memory_host::Device, u64)>,
+    /// DMA-BUF import with DRM format modifiers (`VK_EXT_external_memory_dma_buf`,
+    /// `VK_EXT_image_drm_format_modifier`): hardware-decoded video sampled where the decoder
+    /// left it.
+    pub dma_buf: Option<khr::external_memory_fd::Device>,
+    /// `VK_EXT_queue_family_foreign`: imported images are taken from (and given back to) the
+    /// foreign queue family rather than the external one.
+    pub foreign_queue: bool,
     /// Vulkan 1.3's dynamic rendering and dynamic depth/cull state. Without them (Vulkan 1.1 and
     /// 1.2 devices, most phones) the renderer uses render passes and bakes that state into its
     /// pipelines. `DIVAX_VULKAN_COMPAT=1` takes that path on any device.
@@ -255,6 +262,13 @@ impl Context {
             && present_wait.present_wait != 0
             && std::env::var_os("DIVAX_PRESENT_WAIT").is_none_or(|v| v != "0");
         let host = has_extension(vk::EXT_EXTERNAL_MEMORY_HOST_NAME);
+        let format_list = v12 || has_extension(vk::KHR_IMAGE_FORMAT_LIST_NAME);
+        let dma_buf = cfg!(target_os = "linux")
+            && format_list
+            && has_extension(vk::KHR_EXTERNAL_MEMORY_FD_NAME)
+            && has_extension(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+            && has_extension(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME);
+        let foreign_queue = dma_buf && has_extension(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME);
         let host_alignment = if host {
             let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host_props);
@@ -297,6 +311,17 @@ impl Context {
         }
         if timeline_ext {
             device_extensions.push(vk::KHR_TIMELINE_SEMAPHORE_NAME.as_ptr());
+        }
+        if dma_buf {
+            device_extensions.push(vk::KHR_EXTERNAL_MEMORY_FD_NAME.as_ptr());
+            device_extensions.push(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME.as_ptr());
+            device_extensions.push(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME.as_ptr());
+            if !v12 {
+                device_extensions.push(vk::KHR_IMAGE_FORMAT_LIST_NAME.as_ptr());
+            }
+            if foreign_queue {
+                device_extensions.push(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME.as_ptr());
+            }
         }
         if feedback_loop {
             device_extensions.push(vk::EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_NAME.as_ptr());
@@ -365,6 +390,7 @@ impl Context {
                 ", render passes (no dynamic rendering)"
             }
         );
+        let dma_buf = dma_buf.then(|| khr::external_memory_fd::Device::new(&instance, &device));
         let host_memory = host.then(|| {
             (
                 ext::external_memory_host::Device::new(&instance, &device),
@@ -391,6 +417,8 @@ impl Context {
             name,
             present_wait,
             host_memory,
+            dma_buf,
+            foreign_queue,
             dynamic,
             timeline_khr,
         })
@@ -436,14 +464,6 @@ impl Context {
         // SAFETY: the queue is used by this thread alone while the lock is held.
         unsafe { self.device.queue_submit(*queue, submits, fence) }
             .map_err(|e| format!("Vulkan submit: {e}"))
-    }
-
-    /// The minimum alignment of a storage buffer binding's offset.
-    pub fn storage_alignment(&self) -> u64 {
-        self.properties
-            .limits
-            .min_storage_buffer_offset_alignment
-            .max(4)
     }
 }
 

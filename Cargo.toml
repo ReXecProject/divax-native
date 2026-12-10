@@ -29,7 +29,7 @@ license = "GPL-2.0-or-later"
 authors = ["DivaX Native contributors"]
 
 [workspace.dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 toml = "0.8"
 thiserror = "2"
 slint = "1"

@@ -28,21 +28,61 @@ pub const MAX_SCALE_Q: u32 = 32;
 /// rendering work that is immediately thrown away.
 pub fn native_scale_q(width: u32, height: u32) -> u32 {
     let q_for = |pixels: u32, unit: u32| {
-        let scaled = (u64::from(pixels) * u64::from(SCALE_SUBSTEPS) + u64::from(unit) / 2)
-            / u64::from(unit);
+        // Rounded up: the picture is never stretched up to the surface, only (slightly) down.
+        let scaled = (u64::from(pixels) * u64::from(SCALE_SUBSTEPS)).div_ceil(u64::from(unit));
         scaled.clamp(u64::from(MIN_SCALE_Q), u64::from(MAX_SCALE_Q)) as u32
     };
     q_for(width, VITA_WIDTH).min(q_for(height, VITA_HEIGHT))
+}
+
+/// Whether this build always adapts its resolution (Android, Xbox One): no setting turns it off.
+pub const DYNAMIC_ALWAYS: bool = cfg!(any(target_os = "android", target_vendor = "uwp"));
+
+/// Render resolutions offered for a monitor of `width` × `height`: the common 16:9 sizes it can
+/// show, from the PS Vita's own up, and the monitor's own size last.
+pub fn choices(width: u32, height: u32) -> Vec<(u32, u32)> {
+    const COMMON: [(u32, u32); 9] = [
+        (VITA_WIDTH, VITA_HEIGHT),
+        (1280, 720),
+        (1600, 900),
+        (1920, 1080),
+        (2560, 1440),
+        (3200, 1800),
+        (3840, 2160),
+        (5120, 2880),
+        (7680, 4320),
+    ];
+    let mut list: Vec<(u32, u32)> = COMMON
+        .into_iter()
+        .filter(|&(w, h)| w <= width && h <= height)
+        .collect();
+    if width >= VITA_WIDTH && height >= VITA_HEIGHT && !list.contains(&(width, height)) {
+        list.push((width, height));
+    }
+    if list.is_empty() {
+        list.push((VITA_WIDTH, VITA_HEIGHT));
+    }
+    list
+}
+
+/// `WIDTHxHEIGHT` as numbers; `None` for anything else (empty: the window's resolution).
+pub fn parse(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().split_once(['x', 'X', '×'])?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// Quarter-step scale for the game's initial window: `share` of the monitor, with the window then
 /// sized to the rendered picture so windowed menus are pixel-for-pixel.
 pub fn window_scale_q(display: &DisplayInfo, share: f64) -> u32 {
     let share = share.clamp(0.25, 1.0);
-    native_scale_q(
-        (f64::from(display.width_px) * share).round() as u32,
-        (f64::from(display.height_px) * share).round() as u32,
-    )
+    // The window is sized to the picture: the nearest step, not a larger window.
+    let q_for = |pixels: f64, unit: u32| {
+        ((pixels * f64::from(SCALE_SUBSTEPS) / f64::from(unit)).round() as u32)
+            .clamp(MIN_SCALE_Q, MAX_SCALE_Q)
+    };
+    q_for(f64::from(display.width_px) * share, VITA_WIDTH)
+        .min(q_for(f64::from(display.height_px) * share, VITA_HEIGHT))
 }
 
 /// Scale a framebuffer dimension by quarter-steps (`scale_q / 4`), rounded to the nearest pixel.
@@ -89,7 +129,7 @@ mod tests {
     #[test]
     fn native_scale_follows_the_output_surface() {
         assert_eq!(native_scale_q(960, 544), 4);
-        assert_eq!(native_scale_q(1280, 720), 5);
+        assert_eq!(native_scale_q(1280, 720), 6);
         assert_eq!(native_scale_q(1920, 1080), 8);
         assert_eq!(native_scale_q(2560, 1440), 11);
         assert_eq!(native_scale_q(3840, 2160), 16);
@@ -102,6 +142,19 @@ mod tests {
         // No point rendering 5K rows for a 1440-row surface.
         assert_eq!(native_scale_q(3440, 1440), 11);
         assert_eq!(native_scale_q(5120, 1440), 11);
+    }
+
+    #[test]
+    fn resolution_choices_fit_the_monitor() {
+        assert_eq!(
+            choices(1920, 1080),
+            vec![(960, 544), (1280, 720), (1600, 900), (1920, 1080)]
+        );
+        assert_eq!(choices(2560, 1080).last(), Some(&(2560, 1080)));
+        assert_eq!(choices(800, 480), vec![(960, 544)]);
+        assert_eq!(parse("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("0x5"), None);
     }
 
     #[test]

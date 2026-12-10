@@ -9,6 +9,8 @@
 mod context;
 mod fast;
 #[cfg(any(target_os = "linux", target_os = "android"))]
+mod heap;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod gles;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod layer;

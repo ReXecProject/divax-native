@@ -237,6 +237,11 @@ fn read_fpcr() -> u64 {
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn write_fpcr(_: u64) {}
 
+/// Advanced SIMD on hosts without it: the same names on lane arrays (see `tools/gen_vport.py`).
+#[cfg(not(target_arch = "aarch64"))]
+#[path = "vport.rs"]
+pub mod v;
+
 /// Advanced SIMD on host registers. `q` is a pair of d registers, `d` one; everything travels as
 /// bytes and is reinterpreted by the operation.
 #[cfg(target_arch = "aarch64")]

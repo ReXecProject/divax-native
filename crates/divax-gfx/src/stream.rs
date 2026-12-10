@@ -53,8 +53,9 @@ pub struct StreamLayout {
 pub struct VertexProgram {
     pub gxp: u32,
     pub hash: u64,
-    pub attributes: Vec<Attribute>,
-    pub streams: Vec<StreamLayout>,
+    /// Shared: every draw with the program carries it, so a copy is a reference count.
+    pub attributes: std::sync::Arc<[Attribute]>,
+    pub streams: std::sync::Arc<[StreamLayout]>,
 }
 
 /// `SceGxmBlendInfo`: colour mask, colour/alpha functions, the four factors.

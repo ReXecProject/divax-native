@@ -2188,9 +2188,10 @@ impl<'a, 'm> Emitter<'a, 'm> {
                     format!("let z{i:x} = {}; set_s(c, {n}, z{i:x});", r(*rt))
                 }
             }
-            // Host vectors only where the host has Advanced SIMD itself (the program is compiled
-            // where this runs); elsewhere every form goes through the runtime's interpreter.
-            Insn::Neon { op, .. } => match simd(op, i).filter(|_| cfg!(target_arch = "aarch64")) {
+            // Host vector code on every target: AArch64 has the intrinsics, other hosts get the
+            // same names on lane arrays (`divax_rt::fast::v`). Only forms `simd` does not write
+            // go through the runtime's interpreter.
+            Insn::Neon { op, .. } => match simd(op, i) {
                 Some(text) => text,
                 None => {
                     let form = format!("{op:?}");
@@ -2796,6 +2797,26 @@ fn simd(op: &Neon, i: u32) -> Option<String> {
                     ),
                 ))
             };
+            // Single-precision forms exist only with 32-bit elements; any other size is left
+            // to the interpreter, which reads it as the integer form it encodes.
+            let single = matches!(
+                op,
+                Misc2::Vabsf
+                    | Misc2::Vnegf
+                    | Misc2::Vrecpef
+                    | Misc2::VcvtFs
+                    | Misc2::VcvtFu
+                    | Misc2::VcvtSf
+                    | Misc2::VcvtUf
+                    | Misc2::VcgtZf
+                    | Misc2::VcgeZf
+                    | Misc2::VceqZf
+                    | Misc2::VcleZf
+                    | Misc2::VcltZf
+            );
+            if single && size != Size::S32 {
+                return None;
+            }
             match op {
                 Misc2::Vmvn => one("vmvn", "u8", "u8"),
                 Misc2::Vabsf => one("vabs", "f32", "f32"),
@@ -3209,6 +3230,105 @@ impl Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regenerates `crates/divax-rt/tests/neon_forms.rs`: every Advanced SIMD form `simd` writes
+    /// as host vector code, checked against the runtime's NEON interpreter on random registers.
+    /// `cargo test -p divax-codegen -- --ignored write_neon_form_tests`.
+    #[test]
+    #[ignore]
+    fn write_neon_form_tests() {
+        use neon::{Bin3::*, Long3::*, Misc2::*, ScOp::*, ShOp::*, Size::*};
+        let sizes = [S8, S16, S32, S64];
+        let mut ops: Vec<Neon> = Vec::new();
+        let bin3 = [
+            Vhadd, Vqadd, Vrhadd, Vhsub, Vqsub, Vcgt, Vcge, Vshl, Vrshl, Vmax, Vmin, Vabd, Vaba,
+            Vadd, Vsub, Vtst, Vceq, Vmla, Vmls, Vmul, Vmulp, Vpmax, Vpmin, Vqdmulh, Vqrdmulh,
+            Vpadd, Vand, Vbic, Vorr, Vorn, Veor, Vbsl, Vbit, Vbif, Vaddf, Vsubf, Vpaddf, Vabdf,
+            Vmlaf, Vmlsf, Vmulf, Vceqf, Vcgef, Vcgtf, Vacgef, Vacgtf, Vmaxf, Vminf, Vpmaxf,
+            Vpminf, Vrecpsf, Vrsqrtsf,
+        ];
+        for op in bin3 {
+            for size in sizes {
+                if format!("{op:?}").ends_with('f') && size != S32 {
+                    continue;
+                }
+                for unsigned in [false, true] {
+                    for q in [false, true] {
+                        for (d, n, m) in [(0, 4, 8), (4, 4, 8), (8, 4, 8)] {
+                            ops.push(Neon::Three { op, size, unsigned, q, d, n, m });
+                        }
+                    }
+                }
+            }
+        }
+        for op in [Vshr, Vsra, Vrshr, Vrsra, Vsri, VshlImm, Vsli, Vshrn, Vrshrn, Vshll] {
+            for size in sizes {
+                let b = size.bits() as u8;
+                for unsigned in [false, true] {
+                    for q in [false, true] {
+                        for shift in [0, 1, b / 2, b - 1, b] {
+                            ops.push(Neon::Shift { op, size, unsigned, q, d: 0, m: 4, shift });
+                        }
+                    }
+                }
+            }
+        }
+        for op in [Vaddl, Vaddw, Vsubl, Vsubw, Vabdl, Vmlal, Vmlsl, Vmull] {
+            for size in [S8, S16, S32] {
+                for unsigned in [false, true] {
+                    ops.push(Neon::Long { op, size, unsigned, d: 0, n: 4, m: 6 });
+                }
+            }
+        }
+        for op in [ScMulf, ScMlaf, ScMlsf, ScMul] {
+            for q in [false, true] {
+                for index in [0, 1] {
+                    ops.push(Neon::Scalar { op, size: S32, unsigned: false, q, d: 0, n: 4, m: 7, index });
+                }
+            }
+        }
+        let misc = [
+            Vrev64, Vrev32, Vrev16, Vmvn, VcgtZf, VcgeZf, VceqZf, VcleZf, VcltZf, Vabs, Vneg,
+            Vabsf, Vnegf, Vswp, Vtrn, Vuzp, Vzip, Vmovn, Vrecpef, VcvtFs, VcvtFu, VcvtSf, VcvtUf,
+        ];
+        for op in misc {
+            for size in sizes {
+                for q in [false, true] {
+                    ops.push(Neon::Misc { op, size, unsigned: false, q, d: 0, m: 4 });
+                }
+            }
+        }
+        for q in [false, true] {
+            for imm in [0u8, 1, 3, 7, 8, 15] {
+                ops.push(Neon::Ext { q, d: 0, n: 4, m: 8, imm });
+            }
+        }
+        let mut cases = String::new();
+        for (i, op) in ops.iter().enumerate() {
+            if let Some(text) = simd(op, i as u32) {
+                cases.push_str(&format!(
+                    "        ({op:?}, |c: &mut Cpu, b: *mut u8| {{ let _ = b; {text} }}),\n"
+                ));
+            }
+        }
+        let file = format!(
+            "// @generated by divax-codegen's `write_neon_form_tests` — do not edit by hand.\n\
+             //! Every NEON form the recompiler writes as host vector code, against the interpreter.\n\
+             #![allow(unused_unsafe, clippy::all)]\n\
+             use divax_rt::fast::*;\n\
+             use divax_rt::neon::syntax::*;\n\
+             use divax_rt::neon::Neon;\n\
+             use divax_rt::Cpu;\n\n\
+             mod common;\n\n\
+             #[test]\n\
+             fn host_vector_forms_match_the_interpreter() {{\n    \
+             let cases: Vec<(Neon, fn(&mut Cpu, *mut u8))> = vec![\n{cases}    ];\n    \
+             common::check_all(&cases);\n}}\n"
+        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../divax-rt/tests/neon_forms.rs");
+        std::fs::write(path, file).unwrap();
+    }
 
     fn translate_words(
         words: &[(u32, u16)],

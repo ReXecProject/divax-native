@@ -7,6 +7,7 @@
 use crate::guest::{call, r32, w32, with_frame};
 use crate::sound::{hevag, is_audible};
 use divax_rt::{Cpu, GuestMemory};
+use divax_rt::exec::FastMap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ struct AudioPort {
 #[derive(Default)]
 struct AudioOutState {
     next_port: u32,
-    ports: HashMap<u32, AudioPort>,
+    ports: FastMap<u32, AudioPort>,
 }
 
 fn audio_out() -> MutexGuard<'static, AudioOutState> {
@@ -42,7 +43,7 @@ fn audio_out() -> MutexGuard<'static, AudioOutState> {
         .get_or_init(|| {
             Mutex::new(AudioOutState {
                 next_port: 1,
-                ports: HashMap::new(),
+                ports: FastMap::default(),
             })
         })
         .lock()
@@ -378,10 +379,10 @@ struct NgsRack {
 
 struct NgsState {
     next_handle: u32,
-    systems: HashMap<u32, NgsSystem>,
-    racks: HashMap<u32, NgsRack>,
-    voices: HashMap<u32, NgsVoice>,
-    patches: HashMap<u32, NgsPatch>,
+    systems: FastMap<u32, NgsSystem>,
+    racks: FastMap<u32, NgsRack>,
+    voices: FastMap<u32, NgsVoice>,
+    patches: FastMap<u32, NgsPatch>,
 }
 
 impl NgsState {
@@ -398,10 +399,10 @@ fn ngs() -> MutexGuard<'static, NgsState> {
         .get_or_init(|| {
             Mutex::new(NgsState {
                 next_handle: 0x100,
-                systems: HashMap::new(),
-                racks: HashMap::new(),
-                voices: HashMap::new(),
-                patches: HashMap::new(),
+                systems: FastMap::default(),
+                racks: FastMap::default(),
+                voices: FastMap::default(),
+                patches: FastMap::default(),
             })
         })
         .lock()

@@ -399,20 +399,23 @@ pub fn net_ctl_inet_state(c: &mut Cpu, m: &mut GuestMemory) {
 
 /// NP title-user storage (TUS/TSS), NGS voices and audio-out ports: online storage needs a
 /// signed-in user (the game is told it is signed out), and sound goes through the native mixer
-/// (`crate::sound`), not NGS. Reaching one stops the guest thread, naming the call's site.
+/// (`crate::sound`), not NGS. Native no-op: report success and let the caller move on, as the
+/// other signed-out stubs in `crate::system` do. The first few hits are logged so a caller
+/// that newly reaches one is visible.
 pub fn unsupported(c: &mut Cpu, _: &mut GuestMemory) {
-    eprintln!(
-        "[native] unsupported system call, caller 0x{:08x}",
-        c.r[14] & !1
-    );
-    exec::stop(Stop::Fault {
-        at: c.r[14] & !1,
-        addr: 0,
-    })
+    static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        eprintln!(
+            "[native] signed-out/NGS stub answered natively, caller 0x{:08x}",
+            c.r[14] & !1
+        );
+    }
+    c.r[0] = 0;
 }
 
 /// Import stubs no code of the game refers to any more (their callers are native now): a call
-/// would be a bug in this layer, so it stops the thread.
+/// would be a bug in this layer, so it is logged (throttled) and answered as a successful
+/// no-op instead of stopping the guest thread.
 pub fn unreachable(c: &mut Cpu, m: &mut GuestMemory) {
     unsupported(c, m)
 }

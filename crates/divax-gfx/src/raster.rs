@@ -299,6 +299,46 @@ pub fn secondary_attributes(
         fill_sa(&mut sa, program, uniforms)?;
         return Ok(sa);
     }
+    // The result depends only on the program and the uniform bytes, and most draws repeat both
+    // from the frame before (the same material with the same constants): those are not run again.
+    let key = (
+        std::ptr::from_ref(program) as usize,
+        std::ptr::from_ref(secondary) as usize,
+        secondary.0.len(),
+        uniforms.len(),
+        crate::fast_hash(uniforms),
+    );
+    let hit = SECONDARY.with(|c| c.borrow().get(&key).map(|sa| **sa));
+    if let Some(sa) = hit {
+        return Ok(sa);
+    }
+    let sa = run_secondary(program, secondary, uniforms)?;
+    SECONDARY.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= SECONDARY_ENTRIES {
+            c.clear();
+        }
+        c.insert(key, Box::new(sa));
+    });
+    Ok(sa)
+}
+
+/// Secondary-program results by (program, code, uniform length and hash). Programs live as long
+/// as the renderer's cache of them, so their addresses name them; a renderer that drops one
+/// clears the cache with [`forget_secondary`].
+type SecondaryKey = (usize, usize, usize, usize, u64);
+const SECONDARY_ENTRIES: usize = 4096;
+thread_local! {
+    static SECONDARY: std::cell::RefCell<HashMap<SecondaryKey, Box<[u32; 256]>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Forget every cached secondary-program result (a renderer dropped parsed programs).
+pub fn forget_secondary() {
+    SECONDARY.with(|c| c.borrow_mut().clear());
+}
+
+fn run_secondary(program: &Program, secondary: &Code, uniforms: &[u8]) -> Result<[u32; 256], String> {
     let mut m = Machine::default();
     fill_sa(&mut m.sa, program, uniforms)?;
     let world = UniformWorld(uniforms);

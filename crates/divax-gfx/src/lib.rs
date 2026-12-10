@@ -18,6 +18,8 @@ pub mod shader_cache;
 pub mod stream;
 pub mod texture;
 pub mod usse;
+#[cfg(unix)]
+pub mod video_frames;
 pub mod wgsl;
 
 /// FNV-1a over bytes: stable identities for programs and dumped data.

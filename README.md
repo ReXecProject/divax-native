@@ -82,7 +82,7 @@ native controllers and audio devices.
   `evdev`, Android input, and Xbox One WinRT `Gamepad`.
 - **Desktop launcher:** sets up build tools, installs games, manages per-game saves and backups,
   and builds Android APKs and Xbox One MSIX packages.
-- **Optional hardware video decoding:** VA-API on Linux, VideoToolbox on macOS, Media Foundation
+- **Optional hardware video decoding:** VA-API or NVDEC on Linux (Intel, AMD, NVIDIA), VideoToolbox on macOS, Media Foundation
   on Windows, and MediaCodec on Android, with a software fallback.
 
 ---

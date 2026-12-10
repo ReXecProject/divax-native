@@ -102,8 +102,9 @@ fn layout(program: &Program) -> VertexProgram {
         streams: vec![StreamLayout {
             stride: 16 * attributes.len() as u16,
             index_source: 0,
-        }],
-        attributes,
+        }]
+        .into(),
+        attributes: attributes.into(),
     }
 }
 

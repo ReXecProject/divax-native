@@ -620,8 +620,25 @@ fn update_setting(launcher: &Launcher, change: impl FnOnce(&mut Settings)) {
     let _ = settings.save(&launcher.paths.config);
 }
 
+/// The render resolutions offered: the window's first, then those the monitor can show.
+fn resolution_choices() -> Vec<(u32, u32)> {
+    let display = divax_core::display::DisplayInfo::primary_or_fallback();
+    divax_core::resolution::choices(display.width_px, display.height_px)
+}
+
 fn load_settings_into(ui: &MainWindow, s: &Settings) {
     let g = &s.graphics;
+    let choices = resolution_choices();
+    let mut names: Vec<slint::SharedString> = vec!["Window / monitor native".into()];
+    names.extend(choices.iter().map(|(w, h)| format!("{w} × {h}").into()));
+    ui.set_resolution_options(std::rc::Rc::new(slint::VecModel::from(names)).into());
+    ui.set_resolution_choice(
+        g.render_size()
+            .and_then(|size| choices.iter().position(|&c| c == size))
+            .map_or(0, |i| i as i32 + 1),
+    );
+    ui.set_dynamic_resolution(g.dynamic_resolution_on());
+    ui.set_dynamic_resolution_shown(!divax_core::resolution::DYNAMIC_ALWAYS);
     ui.set_fps_choice(match g.target_fps {
         0 => 2,
         f if f > 60 => 1,
@@ -641,6 +658,13 @@ fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
         _ => 60,
     };
     g.vsync = ui.get_vsync();
+    g.resolution = match ui.get_resolution_choice() {
+        i if i > 0 => resolution_choices()
+            .get(i as usize - 1)
+            .map_or_else(String::new, |(w, h)| format!("{w}x{h}")),
+        _ => String::new(),
+    };
+    g.dynamic_resolution = divax_core::resolution::DYNAMIC_ALWAYS || ui.get_dynamic_resolution();
     s.input.deadzone = ui.get_deadzone().clamp(0.0, 0.5);
     s.input.rumble = ui.get_rumble();
     s.input.rumble_strength = ui.get_rumble_strength().clamp(0.1, 1.0);

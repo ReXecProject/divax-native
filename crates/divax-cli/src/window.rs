@@ -79,6 +79,10 @@ pub struct WindowOptions {
     pub fullscreen: bool,
     /// The mouse acts as the touch screen (left: one finger, right: two).
     pub mouse_touch: bool,
+    /// Render at this resolution, whatever the window's size (scaled to it when shown).
+    pub render_size: Option<(u32, u32)>,
+    /// Lower the internal resolution during songs to hold the frame rate.
+    pub dynamic_resolution: bool,
 }
 
 pub(crate) struct Shown {
@@ -474,8 +478,16 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-/// Dynamic resolution: one scale down when frames keep missing the frame-rate budget, one up
-/// (never past the window's ceiling) when they keep finishing in well under half of it.
+/// Song-gameplay dynamic resolution, the way consoles do it: the GPU's frame time is held
+/// inside the frame budget with some room, the native scale is the rule and a lower one the
+/// exception, and every change is checked against what it bought.
+///
+/// - Down only when the GPU stays over budget, straight to the scale the pixel model gives.
+/// - Up again as soon as the measured or predicted time at the higher scale fits, not after a
+///   fixed wait at a fixed low time.
+/// - A step down that did not make the GPU faster (a frame bound by draws, shaders or fixed
+///   work rather than pixels) is undone, and the scale stays native for a while: a lower
+///   resolution there only blurs the picture.
 #[derive(Default)]
 struct Pacer {
     average: f32,
@@ -483,37 +495,113 @@ struct Pacer {
     started: Option<Instant>,
     slow_since: Option<Instant>,
     fast_since: Option<Instant>,
+    /// Measured GPU time per quarter-step scale, and when.
+    seen: BTreeMap<u32, (f32, Instant)>,
+    /// A step down being judged: the scale it came from and the time there.
+    probe: Option<(u32, f32)>,
+    /// No steps down before this: the last one bought nothing.
+    hold_until: Option<Instant>,
 }
 
 impl Pacer {
-    /// Step quarter-step render scale (`4..=ceiling_q`) to hold target FPS during song gameplay.
+    /// The frame's budget at 60 FPS, and the share of it the GPU should use.
+    const BUDGET: f32 = 1.0 / 60.0;
+    /// Over this share for a while: step down.
+    const HIGH: f32 = 0.92;
+    /// Aim of a step, and the most a step up may be predicted to take.
+    const AIM: f32 = 0.80;
+    /// A step down must save at least this share of the GPU time to stay.
+    const MIN_GAIN: f32 = 0.12;
+    /// What a measured scale stays good for: scenes change.
+    const MEMORY: Duration = Duration::from_secs(20);
+    /// After a step that bought nothing.
+    const HOLD: Duration = Duration::from_secs(30);
+
+    fn budget() -> f32 {
+        static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *MS.get_or_init(|| {
+            std::env::var("DIVAX_DRS_BUDGET_MS")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|ms| (2.0..=100.0).contains(ms))
+                .map_or(Self::BUDGET, |ms| ms / 1000.0)
+        })
+    }
+
+    /// Settle again after a change: the time is judged afresh at the new scale.
+    fn restart(&mut self) {
+        self.average = 0.0;
+        self.frames = 0;
+        self.started = None;
+        self.slow_since = None;
+        self.fast_since = None;
+    }
+
+    /// Predicted GPU time at `to` from `seconds` at `from`: measured if fresh, else by pixels.
+    fn predict(&self, seconds: f32, from: u32, to: u32, now: Instant) -> f32 {
+        match self.seen.get(&to) {
+            Some(&(t, at)) if now - at < Self::MEMORY => t,
+            _ => seconds * (to as f32 / from as f32).powi(2),
+        }
+    }
+
+    /// The quarter-step render scale to change to, if any (`MIN_SCALE_Q..=ceiling_q`).
     fn step_q(&mut self, seconds: f32, scale_q: u32, ceiling_q: u32) -> Option<u32> {
-        // Song gameplay targets 60 FPS even when the game is allowed to run faster.
-        let budget = 1.0 / 60.0;
+        let min = divax_core::resolution::MIN_SCALE_Q;
+        let budget = Self::budget();
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
         self.average += (seconds - self.average) * if self.frames < 10 { 0.35 } else { 0.08 };
-        // Shader compilation and scene loads spike; judge only after things settle briefly.
-        if self.frames < 12 || now - started < Duration::from_millis(500) {
+        // Shader compilation, scene loads and the change itself spike: judge once settled.
+        if self.frames < 30 || now - started < Duration::from_millis(700) {
             return None;
         }
-        let slow = self.average > budget * 0.96;
-        let fast = self.average < budget * 0.72;
-        self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
-        self.fast_since = if fast { self.fast_since.or(Some(now)) } else { None };
-        let patience = if self.average > budget * 1.4 { 0.25 } else { 0.6 };
-        if self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
-            && scale_q > divax_core::resolution::MIN_SCALE_Q
+        let average = self.average;
+        self.seen.insert(scale_q, (average, now));
+        // A step down is judged once: kept only if it made the GPU clearly faster.
+        if let Some((from, before)) = self.probe.take()
+            && average > before * (1.0 - Self::MIN_GAIN)
         {
-            Some(scale_q - 1)
-        } else if self.fast_since.is_some_and(|t| now - t >= Duration::from_secs(4))
-            && scale_q < ceiling_q
-        {
-            Some(scale_q + 1)
-        } else {
-            None
+            eprintln!(
+                "[window] dynamic resolution: {} saved nothing ({:.1} ms → {:.1} ms): \
+                 the GPU is not bound by pixels here, back to {}",
+                divax_core::resolution::format_scale_q(scale_q),
+                before * 1000.0,
+                average * 1000.0,
+                divax_core::resolution::format_scale_q(from),
+            );
+            self.hold_until = Some(now + Self::HOLD);
+            self.restart();
+            return Some(from);
         }
+        let slow = average > budget * Self::HIGH;
+        self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
+        let patience = if average > budget * 1.3 { 0.25 } else { 0.6 };
+        let held = self.hold_until.is_some_and(|t| now < t);
+        if !held
+            && scale_q > min
+            && self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
+        {
+            // Time follows pixels, scale squared: straight to the scale aimed for.
+            let factor = (budget * Self::AIM / average).sqrt();
+            let next = ((scale_q as f32 * factor) as u32).clamp(min, scale_q - 1);
+            self.probe = Some((scale_q, average));
+            self.restart();
+            return Some(next);
+        }
+        // Up: as far as the time fits, once it has fitted for a moment.
+        let up = (scale_q + 1..=ceiling_q)
+            .take_while(|&q| self.predict(average, scale_q, q, now) <= budget * Self::AIM)
+            .last();
+        self.fast_since = if up.is_some() { self.fast_since.or(Some(now)) } else { None };
+        if let Some(next) = up
+            && self.fast_since.is_some_and(|t| now - t >= Duration::from_millis(1500))
+        {
+            self.restart();
+            return Some(next);
+        }
+        None
     }
 }
 
@@ -619,6 +707,8 @@ pub(crate) fn render_gpu(
 ) -> Result<(), String> {
     divax_boot::devices::boost_realtime_thread();
     let mut renderer = divax_gpu::Renderer::new()?;
+    // Cached secondary-program results name programs by address: none from an earlier renderer.
+    divax_gfx::raster::forget_secondary();
     // The GPU reads the game's memory in place where the backend can (Metal; Vulkan with
     // `VK_EXT_external_memory_host`): no frame data is copied. `DIVAX_COPY_FRAMES=1` copies each
     // frame's data instead.
@@ -629,7 +719,13 @@ pub(crate) fn render_gpu(
         renderer.on_completed(divax_boot::capture::frame_done);
     }
     let display = divax_core::display::DisplayInfo::primary_or_fallback();
-    let initial_scale_q = if cfg!(any(target_os = "android", target_vendor = "uwp")) {
+    // A chosen render resolution holds whatever the window's size.
+    let chosen_q = options
+        .render_size
+        .map(|(w, h)| divax_core::resolution::native_scale_q(w, h));
+    let initial_scale_q = if let Some(q) = chosen_q {
+        q
+    } else if cfg!(any(target_os = "android", target_vendor = "uwp")) {
         // Handheld and console windows are full screen from the start.
         divax_core::resolution::native_scale_q(display.width_px, display.height_px)
     } else {
@@ -721,6 +817,7 @@ pub(crate) fn render_gpu(
             drop($renderer);
             divax_gpu::reset_context();
             $renderer = divax_gpu::Renderer::new()?;
+            divax_gfx::raster::forget_secondary();
             $renderer.set_scale_q($ceiling);
             if let Some(dir) = crate::shader_cache_dir() {
                 $renderer.set_shader_cache(&dir);
@@ -804,7 +901,9 @@ pub(crate) fn render_gpu(
             if let (Target::Size(width, height), Some(layer)) = (told, &layer) {
                 layer.resize(width, height);
                 if width > 0 && height > 0 {
-                    ceiling_q = divax_core::resolution::native_scale_q(width, height);
+                    ceiling_q = chosen_q.unwrap_or_else(|| {
+                        divax_core::resolution::native_scale_q(width, height)
+                    });
                     let in_song_now =
                         divax_rt::system::song_playing() && !divax_boot::video::playing();
                     // Menus are always native; in a song keep a lower scale already in use.
@@ -916,16 +1015,14 @@ pub(crate) fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Menus, character select, transitions and movies stay at the native output resolution.
-        // Only song gameplay lowers the internal scale when the GPU cannot hold 60 FPS, and
-        // climbs back once there is headroom again. On Xbox One the internal scale is locked
-        // to the native 1080p output: the console build holds its resolution and lets the
-        // frame rate vary instead of downscaling.
+        // Menus, character select, transitions and movies stay at the output resolution (the
+        // window's, or the one chosen). With dynamic resolution on (always on Android and Xbox
+        // One, a setting elsewhere), song gameplay lowers the internal scale while the GPU
+        // cannot hold the frame rate and climbs back once there is headroom again.
         let movie = divax_boot::video::playing();
-        let in_song = !cfg!(target_vendor = "uwp")
-            && divax_rt::system::song_playing()
-            && !movie;
-        if !in_song {
+        let in_song = divax_rt::system::song_playing() && !movie;
+        // Dynamic resolution, when on, works only there.
+        if !(in_song && options.dynamic_resolution) {
             if renderer.scale_q() != ceiling_q {
                 eprintln!(
                     "[window] native resolution restored: {} → {}",
@@ -935,20 +1032,20 @@ pub(crate) fn render_gpu(
                 renderer.set_scale_q(ceiling_q);
             }
             pacer = Pacer::default();
-        } else if let Some(next_q) = pacer.step_q(
+        } else if let Some((next_q, gpu)) = {
             // The scale is what the GPU pays for: judged on its time when there is one.
-            renderer.gpu_seconds().unwrap_or(seconds),
-            renderer.scale_q(),
-            ceiling_q,
-        ) {
+            let gpu = pacer.average;
+            pacer
+                .step_q(renderer.gpu_seconds().unwrap_or(seconds), renderer.scale_q(), ceiling_q)
+                .map(|q| (q, gpu))
+        } {
             eprintln!(
                 "[window] gameplay dynamic resolution: {} → {} (GPU {:.1} ms)",
                 divax_core::resolution::format_scale_q(renderer.scale_q()),
                 divax_core::resolution::format_scale_q(next_q),
-                pacer.average * 1000.0,
+                gpu * 1000.0,
             );
             renderer.set_scale_q(next_q);
-            pacer = Pacer::default();
         }
         send(Shown {
             frame: index,

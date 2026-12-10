@@ -145,6 +145,7 @@ fn help() {
          \x20   run --file <eboot.elf> --app <app0> --modules <dir> [--window]\n\
          \x20       [--fps <60|120|0>]\n\
          \x20       [--no-vsync] [--fullscreen]\n\
+         \x20       [--resolution <WIDTHxHEIGHT|native>] [--dynamic-resolution <on|off>]\n\
          \x20       [--gamepad-layout <auto|ps|xbox|switch>] [--software]\n\
          \n\
          INFORMATION:\n\
@@ -189,6 +190,9 @@ struct Options {
     scale: Option<String>,
     vsync: Option<bool>,
     gamepad_layout: Option<divax_core::GamepadLayout>,
+    /// `--resolution WIDTHxHEIGHT` (`native`: the window's).
+    resolution: Option<String>,
+    dynamic_resolution: Option<bool>,
 }
 
 impl Options {
@@ -211,6 +215,8 @@ impl Options {
             scale: None,
             vsync: None,
             gamepad_layout: None,
+            resolution: None,
+            dynamic_resolution: None,
         };
         let mut index = 0;
         while index < args.len() {
@@ -259,6 +265,31 @@ impl Options {
                 }
                 "--fps" => {
                     options.fps = args.get(index + 1).and_then(|v| parse_u32(v));
+                }
+                "--resolution" => {
+                    let Some(v) = args.get(index + 1) else {
+                        eprintln!("--resolution needs WIDTHxHEIGHT or native");
+                        return None;
+                    };
+                    if v != "native" && divax_core::resolution::parse(v).is_none() {
+                        eprintln!("invalid --resolution value: {v}");
+                        return None;
+                    }
+                    options.resolution = Some(v.clone());
+                }
+                "--dynamic-resolution" => {
+                    let Some(v) = args.get(index + 1).map(String::as_str) else {
+                        eprintln!("--dynamic-resolution needs on or off");
+                        return None;
+                    };
+                    options.dynamic_resolution = match v {
+                        "on" | "true" | "1" => Some(true),
+                        "off" | "false" | "0" => Some(false),
+                        _ => {
+                            eprintln!("invalid --dynamic-resolution value: {v}");
+                            return None;
+                        }
+                    };
                 }
                 "--scale" => {
                     options.scale = args.get(index + 1).cloned();
@@ -1523,6 +1554,28 @@ fn run_guest(args: &[String]) -> ExitCode {
                 })
         })
         .unwrap_or(saved.graphics.vsync);
+    // The render resolution: the option, `DIVAX_RESOLUTION`, else the saved setting.
+    let render_size = match options
+        .resolution
+        .or_else(|| std::env::var("DIVAX_RESOLUTION").ok())
+    {
+        Some(v) => divax_core::resolution::parse(&v),
+        None => saved.graphics.render_size(),
+    };
+    let dynamic_resolution = divax_core::resolution::DYNAMIC_ALWAYS
+        || options
+            .dynamic_resolution
+            .or_else(|| {
+                std::env::var("DIVAX_DYNAMIC_RESOLUTION")
+                    .ok()
+                    .map(|v| matches!(v.as_str(), "1" | "on" | "true"))
+            })
+            .unwrap_or(saved.graphics.dynamic_resolution);
+    eprintln!(
+        "[window] render resolution {}, dynamic resolution {}",
+        render_size.map_or("of the window".into(), |(w, h)| format!("{w}x{h}")),
+        if dynamic_resolution { "on" } else { "off" }
+    );
 
     let mut config = divax_boot::Config::from_env();
     config.app0 = options.app.or(config.app0);
@@ -1555,6 +1608,8 @@ fn run_guest(args: &[String]) -> ExitCode {
                 deadzone: saved.input.deadzone,
                 fullscreen: options.fullscreen || saved.graphics.fullscreen,
                 mouse_touch: saved.input.touch_enabled,
+                render_size,
+                dynamic_resolution,
             },
             &saved.input,
             move || boot_guest(path, config),

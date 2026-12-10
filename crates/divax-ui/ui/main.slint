@@ -472,6 +472,12 @@ export component MainWindow inherits Window {
     // Graphics
     in-out property <int> fps-choice: 0; // 0: 60, 1: 120, 2: unlimited
     in-out property <bool> vsync: true;
+    // Render resolution: 0 is the window's (the monitor's own in full screen), then the list.
+    in property <[string]> resolution-options: ["Window / monitor native"];
+    in-out property <int> resolution-choice: 0;
+    in-out property <bool> dynamic-resolution: false;
+    // Android and Xbox One always adapt: no switch there.
+    in property <bool> dynamic-resolution-shown: true;
 
     // Controls
     in-out property <float> deadzone: 0.15;
@@ -1081,11 +1087,23 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 2: Section {
                         title: "Resolution";
+                        ComboBox {
+                            model: root.resolution-options;
+                            current-index <=> root.resolution-choice;
+                            selected => { root.settings-changed(); }
+                        }
                         Text {
-                            text: "Menus and transitions render at your window's resolution, or at the monitor's native resolution in full screen. During songs only, the internal resolution adapts to keep 60 FPS.";
+                            text: "The game renders at this resolution and is scaled to the window. The first choice follows the window, and the monitor's own resolution in full screen.";
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
+                        }
+                        if root.dynamic-resolution-shown: Divider { }
+                        if root.dynamic-resolution-shown: SwitchRow {
+                            label: "Dynamic resolution";
+                            hint: "During songs, lowers the internal resolution while the GPU cannot hold the frame rate, and raises it back when it can. Off: always the resolution above.";
+                            checked <=> root.dynamic-resolution;
+                            toggled => { root.settings-changed(); }
                         }
                     }
                     if root.page == 2: Section {
@@ -1096,7 +1114,7 @@ export component MainWindow inherits Window {
                             changed => { root.settings-changed(); }
                         }
                         Text {
-                            text: "Used during songs. Menus and movies always run at 60 FPS.";
+                            text: "The game's frames per second, whether it was made for 30 or 60. Movies stay at 60; in Project DIVA X the menus do too and the setting applies during songs.";
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;

@@ -16,7 +16,7 @@
 use crate::guest::{call, r32, stack_arg, w32};
 use crate::sync::{g_81356fbc as lock_mutex, g_81356fd0 as unlock_mutex};
 use divax_rt::{Cpu, GuestMemory, exec::GuestFn};
-use std::collections::HashMap;
+use divax_rt::exec::FastMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -307,7 +307,7 @@ impl Voice {
 
 #[derive(Default)]
 struct Mixer {
-    voices: HashMap<u32, Voice>,
+    voices: FastMap<u32, Voice>,
     output: Option<std::sync::Arc<divax_audio::Output>>,
     /// Without a sound device: when the next update is due.
     until: Option<Instant>,
@@ -324,8 +324,9 @@ fn mixer() -> MutexGuard<'static, Mixer> {
 /// One update: `GRANULARITY` frames of every playing voice, mixed; the engine's fill functions
 /// are called on the way, without the mixer's lock (they take the voice's mutex, as the game's
 /// own threads do before they take the mixer's).
-fn update(c: &mut Cpu, m: &mut GuestMemory) -> Vec<[f32; 2]> {
-    let mut out = vec![[0.0f32; 2]; GRANULARITY];
+fn update(c: &mut Cpu, m: &mut GuestMemory, out: &mut Vec<[f32; 2]>) {
+    out.clear();
+    out.resize(GRANULARITY, [0.0f32; 2]);
     let mut playing: Vec<u32> = mixer()
         .voices
         .iter()
@@ -345,14 +346,14 @@ fn update(c: &mut Cpu, m: &mut GuestMemory) -> Vec<[f32; 2]> {
             let step = f64::from(v.rate) / f64::from(RATE);
             match v.advance(GRANULARITY, step, m) {
                 None => {
-                    v.mix(&mut out, step);
+                    v.mix(out, step);
                     break;
                 }
                 Some(Event::Finished) => {
                     if trace() {
                         eprintln!("[snd] {address:#x} ended (stream {})", v.stream.is_some());
                     }
-                    v.mix(&mut out, step);
+                    v.mix(out, step);
                     v.playing = false;
                     v.generation = v.generation.wrapping_add(1);
                     drop(x);
@@ -374,7 +375,6 @@ fn update(c: &mut Cpu, m: &mut GuestMemory) -> Vec<[f32; 2]> {
             }
         }
     }
-    out
 }
 
 /// The engine's stream callback: under the voice's mutex, if it still plays a stream, set its
@@ -483,10 +483,10 @@ pub(crate) fn mix_f32_to_i16(samples: &[[f32; 2]], out: &mut Vec<i16>) {
     }
 }
 
-/// Hand an update to the device, and wait for it as the device's clock says.
-fn output(samples: &[[f32; 2]]) {
-    let mut pcm = Vec::new();
-    mix_f32_to_i16(samples, &mut pcm);
+/// Hand an update to the device, and wait for it as the device's clock says. `pcm` is the
+/// sound thread's reusable conversion buffer.
+fn output(samples: &[[f32; 2]], pcm: &mut Vec<i16>) {
+    mix_f32_to_i16(samples, pcm);
     let mut x = mixer();
     let Some(out) = x.output.clone() else {
         let now = Instant::now();
@@ -499,7 +499,7 @@ fn output(samples: &[[f32; 2]]) {
     };
     // The lock is not held while waiting: the game's threads start and stop voices meanwhile.
     drop(x);
-    out.push(&pcm);
+    out.push(pcm);
     // One hardware cycle plus ~5 ms queued, never less than ~12.5 ms. The device wakes this
     // thread each time it takes a cycle, so the next update starts as soon as there is room.
     let target = (out.cycle() + RATE as usize / 200)
@@ -1163,17 +1163,20 @@ pub unsafe fn g_8138de8a(c: &mut Cpu, m: &mut GuestMemory) {
     let quantum = Duration::from_micros(GRANULARITY as u64 * 1_000_000 / u64::from(RATE));
     divax_audio::realtime_thread(quantum, Duration::from_millis(3), quantum);
     let traced = divax_audio::trace::on();
+    // Reused every quantum: the mix and its i16 conversion allocate nothing in steady state.
+    let mut mixed = Vec::new();
+    let mut pcm = Vec::new();
     loop {
         if m.read_u8(system + SYS_QUIT).unwrap_or(0) != 0 {
             let _ = m.write_u8(system + SYS_QUIT, 0);
             break;
         }
         let started = traced.then(Instant::now);
-        let mixed = update(c, m);
+        update(c, m, &mut mixed);
         if let Some(started) = started {
             divax_audio::trace::worked(started.elapsed().as_micros() as u64);
         }
-        output(&mixed);
+        output(&mixed, &mut pcm);
     }
     let out = r32(m, system + SYS_OUTPUT);
     if out != 0 {

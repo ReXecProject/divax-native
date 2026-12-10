@@ -343,6 +343,45 @@ static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
 /// The most frames a second "unlimited" gives: the ceiling of the measured rate.
 const UNLIMITED_CAP: u32 = 240;
 
+/// Vertical blanks the game waits between two frames it shows: 1 for a game made for 60 FPS,
+/// 2 for one made for 30. A frame rate setting is a rate of the game's frames, so a vblank lasts
+/// `1 / (fps × this)` and the refresh rate the game is told is `fps × this`: a 60 FPS game is
+/// not run at 120 by a setting of 60. 2, or 1 once the game shows it waits one
+/// ([`note_frame_vblanks`]).
+static VBLANKS_PER_FRAME: AtomicU32 = AtomicU32::new(2);
+/// Vblanks waited since the last frame was shown.
+static VBLANKS_SINCE_FRAME: AtomicU32 = AtomicU32::new(0);
+/// The last frames' vblank counts, four bits each (newest lowest).
+static VBLANK_HISTORY: AtomicU64 = AtomicU64::new(0);
+
+/// Vertical blanks the game waits a frame (1..=4).
+pub fn vblanks_per_frame() -> u32 {
+    VBLANKS_PER_FRAME.load(Ordering::Relaxed)
+}
+
+/// A frame was shown: the vblanks waited since the last one count toward the game's rhythm.
+/// Frames shown without a wait (a game that paces itself) say nothing. The rhythm is the game's
+/// design rate, fixed once known: the vblank's length is the game's unit of time, so it must not
+/// follow a loading screen that waits 4 a frame. It starts at 2 (a 30 FPS game) and drops once,
+/// for good, to 1 when 10 of the last 16 frames waited one vblank (a 60 FPS game).
+fn note_frame_vblanks() {
+    let n = VBLANKS_SINCE_FRAME.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let n = u64::from(n.min(4));
+    let history = (VBLANK_HISTORY.load(Ordering::Relaxed) << 4) | n;
+    VBLANK_HISTORY.store(history, Ordering::Relaxed);
+    let mut counts = [0u32; 5];
+    for i in 0..16 {
+        counts[((history >> (4 * i)) & 0xf) as usize] += 1;
+    }
+    if counts[1] >= 10 && VBLANKS_PER_FRAME.swap(1, Ordering::Relaxed) != 1 {
+        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        eprintln!("[display] a 60 FPS game (one vblank a frame): frame rates follow it");
+    }
+}
+
 /// Set the target display frame rate (`0` = unlimited).
 pub fn set_target_fps(fps: u32) {
     TARGET_FPS.store(fps, Ordering::Relaxed);
@@ -374,8 +413,10 @@ fn effective_fps(now: u64) -> u32 {
 pub(crate) fn refresh_rate_hz() -> f32 {
     match effective_fps(boot_time().elapsed().as_nanos() as u64) {
         30 => 59.940_05,
-        0 => (f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed)) * 2.0).clamp(60.0, 480.0),
-        fps => (fps as f32) * 2.0,
+        0 => (f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed))
+            * vblanks_per_frame() as f32)
+            .clamp(60.0, 960.0),
+        fps => (fps * vblanks_per_frame()) as f32,
     }
 }
 
@@ -503,7 +544,8 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     if locked.abs_diff(frame) * 1000 > frame * 15 {
         return None;
     }
-    let jit = std::env::var_os("DIVAX_JIT_PACING").is_none_or(|v| v != "0");
+    static JIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let jit = *JIT.get_or_init(|| std::env::var_os("DIVAX_JIT_PACING").is_none_or(|v| v != "0"));
     let render_ns = if jit {
         RENDER_NS.load(Ordering::Relaxed)
     } else {
@@ -517,7 +559,7 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     } else {
         500_000
     };
-    Some((locked / 2, vblank + after_vblank))
+    Some((locked / u64::from(vblanks_per_frame()), vblank + after_vblank))
 }
 
 /// The first point of the grid `anchor + k * period` at or after `t`.
@@ -560,9 +602,10 @@ pub fn sleep_precise(wait: Duration) {
 
 /// Sleep from `now` to `target` (ns since boot) on time. The wait runs under the real-time
 /// (time-constraint) policy, whose wakeups the kernel does not defer, and the thread goes back to
-/// the standard policy for the frame's work; the last 0.3 ms are spun.
+/// the standard policy for the frame's work; the last 0.12 ms are spun. `clock_nanosleep` with an
+/// absolute deadline wakes within that window on the supported platforms.
 fn sleep_until(now: u64, target: u64) {
-    const SPIN: u64 = 300_000;
+    const SPIN: u64 = 120_000;
     if target > now + SPIN {
         crate::platform::sleep_precise(Duration::from_nanos(target - now - SPIN));
     }
@@ -662,6 +705,7 @@ pub(crate) fn wait_vblank(count: u32) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
     }
     let count = u64::from(count.max(1));
+    VBLANKS_SINCE_FRAME.fetch_add(count as u32, Ordering::Relaxed);
     let fast_load = fast_load_enabled()
         && !divax_rt::system::song_playing()
         && !crate::video::movie_playing(now)
@@ -687,7 +731,7 @@ pub(crate) fn wait_vblank(count: u32) {
     let period = if fps == 30 {
         VBLANK.as_nanos() as u64
     } else {
-        1_000_000_000 / (u64::from(fps) * 2)
+        1_000_000_000 / (u64::from(fps) * u64::from(vblanks_per_frame()))
     };
     // While loading assets or playing a movie, skip vblank sleeps so spinner loops run at full speed.
     let target = if fast_load || (fps != 30 && crate::video::movie_playing(now)) {
@@ -749,6 +793,7 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
             eprintln!("[frame] t={:.4}", now_ns as f64 / 1e9);
         }
         let word = |i: u32| mem.read_u32(param + 4 * i).unwrap_or(0);
+        note_frame_vblanks();
         let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 {
             eprintln!(

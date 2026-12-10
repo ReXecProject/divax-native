@@ -58,7 +58,7 @@ struct VertexKey {
 impl VertexKey {
     fn new(v: &VertexProgram) -> Self {
         let mut layout = Vec::new();
-        for a in &v.attributes {
+        for a in v.attributes.iter() {
             layout.extend([
                 u32::from(a.stream),
                 u32::from(a.offset),
@@ -67,7 +67,7 @@ impl VertexKey {
             ]);
         }
         layout.push(u32::MAX);
-        for s in &v.streams {
+        for s in v.streams.iter() {
             layout.push(u32::from(s.stride) << 16 | u32::from(s.index_source));
         }
         Self {
@@ -1419,7 +1419,7 @@ impl Renderer {
         let (fragment_sa, fragment_uniforms) = attributes(&fs, draw.fragment_uniforms)?;
         let mut stream_mask = 0u16;
         let mut extra_streams = BTreeSet::new();
-        for a in &vp.attributes {
+        for a in vp.attributes.iter() {
             let s = u32::from(a.stream);
             if s < 16 {
                 stream_mask |= 1u16 << s;

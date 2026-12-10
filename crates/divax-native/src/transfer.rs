@@ -92,14 +92,34 @@ pub fn copy(c: &mut Cpu, m: &mut GuestMemory) {
         stride: arg(16) as i32,
     };
     let notification = arg(19);
-    c.r[0] = transfer(
-        m,
-        width,
-        height,
-        color_key_mode,
-        (src_format, src),
-        (dest_format, dest),
-    );
+    // A whole video picture that stayed on the GPU, copied into the game's texture: the
+    // texture names the same picture, and no bytes move.
+    #[cfg(unix)]
+    let aliased = src.kind == LINEAR
+        && dest.kind == LINEAR
+        && src_format == dest_format
+        && (src.x, src.y, dest.x, dest.y) == (0, 0, 0, 0)
+        && src.stride == dest.stride
+        && pixel_bytes(src_format).is_some_and(|bpp| src.stride as u32 == width * bpp)
+        && divax_gfx::video_frames::alias(src.address, dest.address, src.stride as u32 * height);
+    #[cfg(not(unix))]
+    let aliased = false;
+    #[cfg(unix)]
+    if !aliased {
+        divax_gfx::video_frames::forget(dest.address);
+    }
+    c.r[0] = if aliased {
+        0
+    } else {
+        transfer(
+            m,
+            width,
+            height,
+            color_key_mode,
+            (src_format, src),
+            (dest_format, dest),
+        )
+    };
     if c.r[0] == 0 && notification != 0 {
         let address = r32(m, notification);
         if address != 0 {

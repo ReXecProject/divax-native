@@ -12,6 +12,18 @@ cargo clippy --workspace -- -D warnings
 
 From macOS/Linux, check cross-target builds cleanly without needing cross-linkers using `./scripts/cross-check.sh`.
 
+### NEON on x86-64
+
+Recompiled NEON is host vector code on every target: AArch64 uses `core::arch::aarch64`, and
+other hosts use the same intrinsic names on lane arrays in `crates/divax-rt/src/vport.rs`
+(generated; edit `tools/gen_vport.py`, then `python3 tools/gen_vport.py > crates/divax-rt/src/vport.rs`).
+Every form the recompiler writes this way is checked bit for bit against the NEON interpreter:
+
+```sh
+cargo test --release -p divax-codegen -- --ignored write_neon_form_tests   # regenerate the cases
+cargo test --release -p divax-rt --test neon_forms
+```
+
 ## Packaging
 
 ```sh
@@ -62,6 +74,7 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `DIVAX_SAVES`, `DIVAX_MODULES` | Override save or bundled module folder for `run` |
 | `DIVAX_FPS`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT` | Runtime video/input overrides |
 | `DIVAX_RUN_SECONDS`, `DIVAX_PRESS` | Scripted run duration and timed button injections |
+| `DIVAX_INTERP=1`, `DIVAX_TRACE_INTERP=1` | Run a compiled game with the interpreter fallback, and log each function it interprets (compiled games are native-only by default) |
 | `DIVAX_LOG_FPS`, `DIVAX_GPU_TIME`, `DIVAX_TRACE_FRAMES`, `DIVAX_LOG_DRAWS` | FPS, GPU timing, frame pipeline diagnostics, and per-draw GPU timing (`[draws]`, slowest eight, with the fragment program hash) |
 | `DIVAX_D3D=11\|12`, `DIVAX_GPU=<name>` | Windows adapter & Direct3D backend selection (`11` unavailable on Xbox One UWP) |
 | `DIVAX_D3D12_DEBUG=1`, `DIVAX_D3D11_DEBUG=1` | Enable Direct3D validation layers |

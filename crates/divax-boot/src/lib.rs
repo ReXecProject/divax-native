@@ -327,12 +327,22 @@ pub fn boot_with(
             }
         }
     }
-    let mut program = Program::new()
-        .functions(functions)
-        .fallback(interp::interpret);
-    if !functions.is_empty() {
+    let mut program = Program::new().functions(functions);
+    // A compiled program runs no interpreted code: every call reaches a recompiled function, a
+    // bundled module or a native binding, and a jump anywhere else stops the thread by name.
+    // The interpreter is only the plain (developer) binary's way to run a bare ELF; compiled
+    // builds can opt back in with `DIVAX_INTERP=1` while a discovery gap is chased.
+    let use_interp = functions.is_empty()
+        || std::env::var_os("DIVAX_INTERP").is_some_and(|v| v != "0");
+    if use_interp {
+        program = program.fallback(interp::interpret);
         eprintln!(
-            "[boot] {} compiled functions, interpreter fallback",
+            "[boot] {} compiled functions, interpreter fallback for the rest",
+            functions.len()
+        );
+    } else {
+        eprintln!(
+            "[boot] {} compiled functions, native calls only (no interpreter)",
             functions.len()
         );
     }

@@ -216,11 +216,13 @@ mod tests {
                     format: 9,
                     components: 3,
                     register: 0,
-                }],
+                }]
+                .into(),
                 streams: vec![StreamLayout {
                     stride: 12,
                     index_source: 0,
-                }],
+                }]
+                .into(),
             },
             fragment: 9,
             natural: 0,

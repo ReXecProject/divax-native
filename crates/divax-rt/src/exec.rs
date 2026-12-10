@@ -90,8 +90,15 @@ pub struct Import {
 /// Looked up on every call between guest functions, so hashed by one multiplication.
 type ByAddress<T> = HashMap<u32, T, BuildHasherDefault<AddressHasher>>;
 
+/// Map with the multiply-xor hasher above: for guest-address and content-hash keys, where
+/// SipHash's per-operation cost dwarfs the work between lookups (capture tables, sync objects).
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<AddressHasher>>;
+
+/// Set counterpart of [`FastMap`].
+pub type FastSet<K> = std::collections::HashSet<K, BuildHasherDefault<AddressHasher>>;
+
 #[derive(Default)]
-struct AddressHasher(u64);
+pub struct AddressHasher(u64);
 
 impl Hasher for AddressHasher {
     fn finish(&self) -> u64 {

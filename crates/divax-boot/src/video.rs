@@ -45,6 +45,9 @@ pub(crate) struct DecodedFrame {
     y_plane: Vec<u8>,
     uv_plane: Vec<u8>,
     pts: (u32, u32),
+    /// A picture left on the GPU (its planes above are empty).
+    #[cfg(target_os = "linux")]
+    gpu: Option<host::GpuPicture>,
 }
 
 struct Decoder {
@@ -220,6 +223,37 @@ fn write_decoded_or_black(
     let out_w = frame.map_or(width, |f| f.width);
     let out_h = frame.map_or(height, |f| f.height);
 
+    // A picture left on the GPU: published under the plane's address, the memory untouched.
+    #[cfg(target_os = "linux")]
+    if plane != 0
+        && let Some(gpu) = frame.and_then(|f| f.gpu.as_ref())
+    {
+        let fits = pixel & PIXEL_YUV420_PACKED_RASTER != 0
+            && frame.is_some_and(|f| f.width == pitch && f.height == rows);
+        let published = fits
+            && divax_gfx::video_frames::accepted()
+            && divax_gfx::video_frames::publish(plane, gpu.surface.clone(), Box::new(gpu.keep.clone()))
+                .is_some();
+        if published {
+            if trace_video() {
+                static SEEN: AtomicU32 = AtomicU32::new(0);
+                if SEEN.fetch_add(1, Ordering::Relaxed) < 3 {
+                    eprintln!("[video] picture published at 0x{plane:08x} ({pitch}x{rows})");
+                }
+            }
+        } else {
+            // Nothing to copy from: black, until the pictures come out as pixels again.
+            divax_gfx::video_frames::forget(plane);
+            let luma = (pitch * rows) as usize;
+            let mut b = vec![0x80u8; luma * 3 / 2];
+            b[..luma].fill(0x10);
+            wbytes(mem, plane, &b);
+        }
+    } else if plane != 0 {
+        divax_gfx::video_frames::forget(plane);
+    }
+    #[cfg(target_os = "linux")]
+    let plane = if frame.is_some_and(|f| f.gpu.is_some()) { 0 } else { plane };
     if plane != 0 {
         let luma = (pitch * rows) as usize;
         let bytes = if pixel & (PIXEL_YUV420_RASTER | PIXEL_YUV420_PACKED_RASTER) != 0 {
@@ -336,6 +370,18 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
         } else {
             d.order.key(&parse_annex_b(&es))
         };
+        // NV12 into a buffer exactly the picture's size: the picture can stay on the GPU.
+        #[cfg(target_os = "linux")]
+        {
+            let list = rd(mem, array + 8);
+            let picture = if list != 0 { rd(mem, list) } else { 0 };
+            let nv12 = picture != 0
+                && rd(mem, picture + PIC_PIXEL_TYPE) & PIXEL_YUV420_PACKED_RASTER != 0
+                && rd(mem, picture + PIC_PITCH).max(d.width) == d.width
+                && rd(mem, picture + PIC_FRAME_HEIGHT).max(d.height) == d.height
+                && rd(mem, picture + PIC_PLANES) != 0;
+            d.host.want_gpu_frames(nv12);
+        }
         let decoded = d.host.decode(&es, pts);
         // Decode order in, display order out.
         let decoded = match (decoded, key) {

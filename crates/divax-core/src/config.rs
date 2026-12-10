@@ -25,7 +25,8 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct GraphicsSettings {
-    /// Frame rate during songs: 60, 120 or 0 (unlimited). Menus and movies always run at 60.
+    /// The game's frame rate: 60, 120 or 0 (unlimited), whatever rate the game was made for
+    /// (measured from the vblanks it waits a frame). Movies, and Project DIVA X's menus, run at 60.
     pub target_fps: u32,
     pub vsync: bool,
     /// Fill the shader cache while installing (install stage 7).
@@ -34,6 +35,24 @@ pub struct GraphicsSettings {
     pub fps_overlay: bool,
     /// Open the game window full screen (F11 / ⌘F toggles it while playing).
     pub fullscreen: bool,
+    /// Render resolution as `WIDTHxHEIGHT` (one of [`crate::resolution::choices`]); empty: the
+    /// window's, which is the monitor's own in full screen.
+    pub resolution: String,
+    /// During songs, lower the internal resolution while the GPU cannot hold the frame rate,
+    /// and raise it back once it can. Always on in the Android and Xbox One builds.
+    pub dynamic_resolution: bool,
+}
+
+impl GraphicsSettings {
+    /// The render resolution chosen, if any.
+    pub fn render_size(&self) -> Option<(u32, u32)> {
+        crate::resolution::parse(&self.resolution)
+    }
+
+    /// Whether dynamic resolution is on: always on handhelds and consoles.
+    pub fn dynamic_resolution_on(&self) -> bool {
+        crate::resolution::DYNAMIC_ALWAYS || self.dynamic_resolution
+    }
 }
 
 impl Default for GraphicsSettings {
@@ -45,6 +64,8 @@ impl Default for GraphicsSettings {
             anisotropy: true,
             fps_overlay: false,
             fullscreen: false,
+            resolution: String::new(),
+            dynamic_resolution: crate::resolution::DYNAMIC_ALWAYS,
         }
     }
 }

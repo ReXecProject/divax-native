@@ -10,7 +10,10 @@
 //! `linesize`, `width`, `height`, `format`), laid out the same from FFmpeg 4 to 7.
 
 use super::DecodedFrame;
-use std::collections::VecDeque;
+use divax_gfx::video_frames::{Plane, Surface};
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::Arc;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::PathBuf;
 
@@ -18,13 +21,12 @@ const AV_CODEC_ID_H264: c_int = 27;
 const AV_PIX_FMT_YUV420P: c_int = 0;
 const AV_PIX_FMT_YUVJ420P: c_int = 12;
 const AV_PIX_FMT_NV12: c_int = 23;
-/// Quick Sync's hardware pixel format (FFmpeg 7's `AV_PIX_FMT_QSV`).
-const AV_PIX_FMT_QSV: c_int = 114;
 /// `AV_HWDEVICE_TYPE_QSV`.
 const AV_HWDEVICE_TYPE_QSV: c_int = 5;
-/// `AV_PIX_FMT_VAAPI` and `AV_HWDEVICE_TYPE_VAAPI` (FFmpeg builds that keep the decoder).
-const AV_PIX_FMT_VAAPI: c_int = 44;
+/// `AV_HWDEVICE_TYPE_VAAPI` (FFmpeg builds that keep the decoder).
 const AV_HWDEVICE_TYPE_VAAPI: c_int = 3;
+/// `AV_HWDEVICE_TYPE_CUDA`: NVIDIA's decoder (NVDEC), for the proprietary driver.
+const AV_HWDEVICE_TYPE_CUDA: c_int = 2;
 /// `AVCodecContext` fields (FFmpeg 7 / libavcodec 61, the only major this table is for).
 const HW_DEVICE_CTX: usize = 560;
 const GET_FORMAT: usize = 192;
@@ -69,6 +71,69 @@ struct Hw {
     device_create:
         unsafe extern "C" fn(*mut *mut c_void, c_int, *const c_char, *mut c_void, c_int) -> c_int,
     transfer: unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int,
+    frame_clone: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+    frame_free: unsafe extern "C" fn(*mut *mut c_void),
+}
+
+/// libva's calls for handing a decoded surface out as DMA-BUFs.
+struct Va {
+    sync: unsafe extern "C" fn(*mut c_void, c_uint) -> c_int,
+    export: unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, *mut c_void) -> c_int,
+}
+
+fn va() -> Option<&'static Va> {
+    static VA: std::sync::OnceLock<Option<Va>> = std::sync::OnceLock::new();
+    VA.get_or_init(|| {
+        // SAFETY: the libva FFmpeg already loaded; its pointers are cast to libva's signatures.
+        unsafe {
+            let lib = libc::dlopen(c"libva.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            if lib.is_null() {
+                return None;
+            }
+            let sym = |name: &CStr| {
+                let p = libc::dlsym(lib, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            };
+            Some(Va {
+                sync: symbol(sym(c"vaSyncSurface")?),
+                export: symbol(sym(c"vaExportSurfaceHandle")?),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`; `VA_EXPORT_SURFACE_READ_ONLY` and
+/// `VA_EXPORT_SURFACE_SEPARATE_LAYERS`.
+const VA_DRM_PRIME_2: c_uint = 0x4000_0000;
+const VA_EXPORT_READ_SEPARATE: c_uint = 0x1 | 0x4;
+/// DRM fourccs of NV12's two layers when exported apart: `R8  ` and `GR88`.
+const DRM_R8: u32 = u32::from_le_bytes(*b"R8  ");
+const DRM_GR88: u32 = u32::from_le_bytes(*b"GR88");
+
+/// A reference to a decoded hardware frame: its surface is not reused while this lives.
+pub(crate) struct KeptFrame {
+    frame: *mut c_void,
+    free: unsafe extern "C" fn(*mut *mut c_void),
+}
+
+// SAFETY: FFmpeg frames may be freed from any thread; this one is only freed.
+unsafe impl Send for KeptFrame {}
+// SAFETY: as above; nothing reads it.
+unsafe impl Sync for KeptFrame {}
+
+impl Drop for KeptFrame {
+    fn drop(&mut self) {
+        // SAFETY: a frame from `av_frame_clone`, freed once.
+        unsafe { (self.free)(&mut self.frame) };
+    }
+}
+
+/// A picture left on the GPU: the exported surface, and the frame that keeps it.
+#[derive(Clone)]
+pub(crate) struct GpuPicture {
+    pub surface: Arc<Surface>,
+    pub keep: Arc<KeptFrame>,
 }
 
 /// `AVCodecHWConfig`: has every field this reads.
@@ -113,6 +178,25 @@ fn folders() -> Vec<PathBuf> {
     dirs
 }
 
+/// The system's library folders. The system FFmpeg is opened by full path from these: by name,
+/// `dlopen` searches the program's `RUNPATH` (`$ORIGIN/lib`) first and finds DivaX's own
+/// software-only libavcodec of the same name, so the system's GPU decoder was never tried.
+fn system_dirs() -> Vec<PathBuf> {
+    let arch = std::env::consts::ARCH;
+    [
+        format!("/usr/lib/{arch}-linux-gnu"),
+        format!("/lib/{arch}-linux-gnu"),
+        "/usr/lib64".into(),
+        "/usr/lib".into(),
+        "/lib64".into(),
+        "/usr/local/lib".into(),
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .filter(|d| d.is_dir())
+    .collect()
+}
+
 const UTIL_NAMES: &[&str] = &[
     "libavutil.so.59",
     "libavutil.so.58",
@@ -133,19 +217,48 @@ fn load_pair(folders: &[PathBuf]) -> Option<(*mut c_void, *mut c_void)> {
     Some((util, codec))
 }
 
+/// The first folder of `folders` holding both libraries, opened by full path.
+fn load_pair_from(folders: &[PathBuf]) -> Option<(*mut c_void, *mut c_void)> {
+    folders.iter().find_map(|dir| {
+        let open = |names: &[&str]| {
+            names.iter().find_map(|n| {
+                let c = CString::new(dir.join(n).display().to_string()).ok()?;
+                // SAFETY: a NUL-terminated path; the library is never closed.
+                let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+                (!h.is_null()).then_some(h)
+            })
+        };
+        Some((open(UTIL_NAMES)?, open(CODEC_NAMES)?))
+    })
+}
+
 /// Whether the FFmpeg in `folder` (the system's when `None`) decodes H.264 on the GPU, without
 /// leaving it loaded: DivaX's bundled libavcodec is software-only, so a hardware build in
 /// `DIVAX_FFMPEG_DIR` (or the program's `lib`) is preferred over it.
 fn has_hw_decoder(folder: Option<&PathBuf>) -> bool {
-    let at = |names: &[&str]| -> Option<*mut c_void> {
-        match folder {
-            Some(dir) => names
-                .iter()
-                .find_map(|n| open_library(&dir.join(n).display().to_string())),
-            None => load(&[], names),
-        }
+    let system = system_dirs();
+    let dirs = match folder {
+        Some(dir) => std::slice::from_ref(dir),
+        None => system.as_slice(),
     };
-    let (Some(util), Some(codec)) = (at(UTIL_NAMES), at(CODEC_NAMES)) else {
+    // Util and codec from the same folder, so they are a matching pair.
+    let pair = dirs.iter().find_map(|dir| {
+        let at = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|n| open_library(&dir.join(n).display().to_string()))
+        };
+        let util = at(UTIL_NAMES)?;
+        match at(CODEC_NAMES) {
+            Some(codec) => Some((util, codec)),
+            None => {
+                // SAFETY: a handle from `dlopen`, closed once.
+                unsafe { libc::dlclose(util) };
+                None
+            }
+        }
+    });
+    let Some((util, codec)) = pair else {
         return false;
     };
     // SAFETY: symbols of the libraries just loaded; both are closed again below.
@@ -160,7 +273,7 @@ fn has_hw_decoder(folder: Option<&PathBuf>) -> bool {
             let find: unsafe extern "C" fn(c_int) -> *const c_void = symbol(find);
             let configs: unsafe extern "C" fn(*const c_void, c_int) -> *const HwConfig =
                 symbol(configs);
-            version() >> 16 == HW_MAJOR && hw_backend_of(find, configs).is_some()
+            version() >> 16 == HW_MAJOR && !hw_backends_of(find, configs).is_empty()
         }
     };
     // SAFETY: handles from `dlopen`, closed once.
@@ -171,30 +284,29 @@ fn has_hw_decoder(folder: Option<&PathBuf>) -> bool {
     ok
 }
 
-/// The H.264 decoder's first hardware backend (VA-API, then Quick Sync): the device type and
-/// the pixel format it produces.
-fn hw_backend_of(
+/// The H.264 decoder's hardware backends in the order they are tried: VA-API (Intel and AMD
+/// through Mesa, NVIDIA through nvidia-vaapi-driver), NVDEC (NVIDIA's own driver), then Quick
+/// Sync. Each with the pixel format it produces.
+fn hw_backends_of(
     find_decoder: unsafe extern "C" fn(c_int) -> *const c_void,
     get_hw_config: unsafe extern "C" fn(*const c_void, c_int) -> *const HwConfig,
-) -> Option<(c_int, c_int)> {
+) -> Vec<(c_int, c_int)> {
     // SAFETY: FFmpeg's decoder and its hardware configurations.
     unsafe {
         let codec = find_decoder(AV_CODEC_ID_H264);
         if codec.is_null() {
-            return None;
+            return Vec::new();
         }
-        let mut vaapi = None;
-        let mut qsv = None;
+        let mut found = Vec::new();
         let mut at = 0;
         while let Some(config) = get_hw_config(codec, at).as_ref() {
-            match config.device_type {
-                AV_HWDEVICE_TYPE_VAAPI => vaapi = Some((config.device_type, config.pix_fmt)),
-                AV_HWDEVICE_TYPE_QSV => qsv = Some((config.device_type, config.pix_fmt)),
-                _ => {}
-            }
+            found.push((config.device_type, config.pix_fmt));
             at += 1;
         }
-        vaapi.or(qsv)
+        [AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_QSV]
+            .into_iter()
+            .filter_map(|kind| found.iter().copied().find(|(k, _)| *k == kind))
+            .collect()
     }
 }
 
@@ -246,7 +358,7 @@ fn av() -> Option<&'static Av> {
         }
         let (util, codec) = match &source {
             Some(Some(dir)) => load_pair(std::slice::from_ref(dir)).or_else(|| load_pair(&dirs))?,
-            Some(None) => load_pair(&[]).or_else(|| load_pair(&dirs))?,
+            Some(None) => load_pair_from(&system_dirs()).or_else(|| load_pair(&dirs))?,
             None => load_pair(&dirs)?,
         };
         let want_hw = source.is_some();
@@ -265,6 +377,8 @@ fn av() -> Option<&'static Av> {
                     get_hw_config: symbol(sym(codec, c"avcodec_get_hw_config")?),
                     device_create: symbol(sym(util, c"av_hwdevice_ctx_create")?),
                     transfer: symbol(sym(util, c"av_hwframe_transfer_data")?),
+                    frame_clone: symbol(sym(util, c"av_frame_clone")?),
+                    frame_free: symbol(sym(util, c"av_frame_free")?),
                 })
             } else {
                 None
@@ -304,6 +418,13 @@ pub(crate) struct HostDecoder {
     force_software: bool,
     /// The hardware backend's name, for the log line.
     backend: &'static str,
+    /// The VA-API display, when decoding through VA-API: its surfaces can be exported.
+    va_display: *mut c_void,
+    /// The game reads the next pictures as NV12 from a buffer of their size, and a renderer
+    /// samples DMA-BUFs: leave them on the GPU.
+    gpu_out: bool,
+    /// Surfaces exported so far, by VA surface id (until the decoder is reopened).
+    exported: HashMap<c_uint, Arc<Surface>>,
     /// A picture came out of the open decoder.
     decoded_any: bool,
     /// Pictures decoded and not handed out yet.
@@ -328,11 +449,133 @@ impl HostDecoder {
             sw: std::ptr::null_mut(),
             force_software: false,
             backend: "CPU",
+            va_display: std::ptr::null_mut(),
+            gpu_out: false,
+            exported: HashMap::new(),
             decoded_any: false,
             queue: VecDeque::new(),
             logged: false,
             failed: false,
         }
+    }
+
+    /// Leave the next pictures on the GPU when the decoder and a renderer can (`on`), else
+    /// copy them out.
+    pub(crate) fn want_gpu_frames(&mut self, on: bool) {
+        self.gpu_out = on && divax_gfx::video_frames::accepted();
+    }
+
+    /// The picture in `self.frame` (a VA-API surface) as DMA-BUFs: waits for its decode, and
+    /// exports the surface the first time it is seen. `None` turns GPU pictures off.
+    fn gpu_picture(&mut self, hw: &Hw) -> Option<GpuPicture> {
+        let picture = self.gpu_picture_or_why(hw);
+        if let Err(why) = &picture {
+            eprintln!("[video] pictures are copied out of the GPU: {why}");
+            self.gpu_out = false;
+            divax_gfx::video_frames::refuse();
+        }
+        picture.ok()
+    }
+
+    fn gpu_picture_or_why(&mut self, hw: &Hw) -> Result<GpuPicture, String> {
+        let va = va().ok_or("no libva")?;
+        if self.va_display.is_null() {
+            return Err("not decoding through VA-API".into());
+        }
+        // SAFETY: a received hardware frame: `data[3]` holds its VASurfaceID.
+        let id = unsafe { *self.frame.cast::<u8>().add(24).cast::<usize>() } as c_uint;
+        // SAFETY: the display FFmpeg decodes with, and one of its surfaces.
+        if unsafe { (va.sync)(self.va_display, id) } != 0 {
+            return Err("the decode did not finish".into());
+        }
+        let surface = match self.exported.get(&id) {
+            Some(s) => s.clone(),
+            None => {
+                let s = Arc::new(self.export(va, id)?);
+                self.exported.insert(id, s.clone());
+                if self.exported.len() == 1 {
+                    eprintln!(
+                        "[video] pictures stay on the GPU ({}x{}, modifier 0x{:x})",
+                        s.width, s.height, s.modifier
+                    );
+                }
+                s
+            }
+        };
+        // SAFETY: a frame received from the decoder; the clone holds the surface.
+        let clone = unsafe { (hw.frame_clone)(self.frame) };
+        if clone.is_null() {
+            return Err("cannot keep the picture".into());
+        }
+        Ok(GpuPicture {
+            surface,
+            keep: Arc::new(KeptFrame {
+                frame: clone,
+                free: hw.frame_free,
+            }),
+        })
+    }
+
+    /// Export surface `id` as two DMA-BUF layers (luma, chroma).
+    fn export(&self, va: &Va, id: c_uint) -> Result<Surface, String> {
+        // `VADRMPRIMESurfaceDescriptor`: 16 bytes of header, 4 objects of 16, the layer count
+        // at 80, then 4 layers of 56 bytes from 84.
+        // Words, for the descriptor's 8-byte alignment.
+        let mut words = [0u64; 40];
+        // SAFETY: the descriptor is the size libva writes, aligned as it is declared.
+        let status = unsafe {
+            (va.export)(
+                self.va_display,
+                id,
+                VA_DRM_PRIME_2,
+                VA_EXPORT_READ_SEPARATE,
+                words.as_mut_ptr().cast(),
+            )
+        };
+        let d: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        if status != 0 {
+            return Err(format!("vaExportSurfaceHandle: {status}"));
+        }
+        let u32_at = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(d[at..at + 8].try_into().unwrap());
+        let objects = (u32_at(12) as usize).min(4);
+        // Own every descriptor the export opened, so each is closed.
+        // SAFETY: libva hands these file descriptors to the caller.
+        let fds: Vec<OwnedFd> = (0..objects)
+            .map(|i| unsafe { OwnedFd::from_raw_fd(u32_at(16 + 16 * i) as i32) })
+            .collect();
+        let layers = u32_at(80) as usize;
+        let layer = |l: usize| {
+            let at = 84 + 56 * l;
+            (u32_at(at), u32_at(at + 4), u32_at(at + 8) as usize, u32_at(at + 24), u32_at(at + 40))
+        };
+        if layers != 2 {
+            return Err(format!("{layers} layers"));
+        }
+        let (luma, chroma) = (layer(0), layer(1));
+        if (luma.0, chroma.0) != (DRM_R8, DRM_GR88) || luma.1 != 1 || chroma.1 != 1 {
+            return Err(format!("layers 0x{:08x}/0x{:08x}", luma.0, chroma.0));
+        }
+        let modifier_of = |object: usize| (object < objects).then(|| u64_at(16 + 16 * object + 8));
+        let modifier = modifier_of(luma.2).ok_or("bad object index")?;
+        if modifier_of(chroma.2) != Some(modifier) {
+            return Err("the planes are laid out differently".into());
+        }
+        let plane = |(_, _, object, offset, pitch): (u32, u32, usize, u32, u32)| {
+            Ok::<_, String>(Plane {
+                fd: fds[object].try_clone().map_err(|e| e.to_string())?,
+                offset,
+                pitch,
+            })
+        };
+        Ok(Surface {
+            id: divax_gfx::video_frames::surface_id(),
+            width: u32_at(4),
+            height: u32_at(8),
+            modifier,
+            luma: plane(luma)?,
+            chroma: plane(chroma)?,
+        })
     }
 
     fn complain(&mut self, what: &str) {
@@ -362,9 +605,9 @@ impl HostDecoder {
             // the loader picks a build that has one).
             let mut device: *mut c_void = std::ptr::null_mut();
             let mut hardware = false;
-            if let (false, Some(hw)) = (self.force_software, &av.hw)
-                && let Some((kind, pix)) = hw_backend_of(hw.find_decoder, hw.get_hw_config)
-            {
+            if let (false, Some(hw)) = (self.force_software, &av.hw) {
+                // The first backend whose device comes up: a machine has one GPU's driver.
+                for (kind, pix) in hw_backends_of(hw.find_decoder, hw.get_hw_config) {
                     let made = (hw.device_create)(
                         &mut device,
                         kind,
@@ -373,14 +616,26 @@ impl HostDecoder {
                         0,
                     ) >= 0
                         && !device.is_null();
-                if made {
-                    hardware = true;
-                    HW_PIX.store(pix, std::sync::atomic::Ordering::Relaxed);
-                    self.backend = if kind == AV_HWDEVICE_TYPE_VAAPI {
-                        "VA-API (GPU)"
-                    } else {
-                        "Intel Quick Sync (GPU)"
-                    };
+                    if made {
+                        hardware = true;
+                        // `AVBufferRef::data` → `AVHWDeviceContext::hwctx` →
+                        // `AVVAAPIDeviceContext::display` (FFmpeg 7's layout).
+                        if kind == AV_HWDEVICE_TYPE_VAAPI {
+                            let ctx = *device.cast::<u8>().add(8).cast::<*const u8>();
+                            let hwctx = *ctx.add(16).cast::<*const *mut c_void>();
+                            if !hwctx.is_null() {
+                                self.va_display = *hwctx;
+                            }
+                        }
+                        HW_PIX.store(pix, std::sync::atomic::Ordering::Relaxed);
+                        self.backend = match kind {
+                            AV_HWDEVICE_TYPE_VAAPI => "VA-API (GPU)",
+                            AV_HWDEVICE_TYPE_CUDA => "NVDEC (GPU)",
+                            _ => "Intel Quick Sync (GPU)",
+                        };
+                        break;
+                    }
+                    device = std::ptr::null_mut();
                 }
             }
             // The decoder is the ordinary H.264 one: the hardware device and `get_format` make
@@ -397,6 +652,8 @@ impl HostDecoder {
                 return None;
             }
             if hardware {
+                // Pictures left on the GPU hold their surfaces a few frames longer.
+                (av.opt_set)(self.context, c"extra_hw_frames".as_ptr(), c"12".as_ptr(), 0);
                 // `AVCodecContext::hw_device_ctx` takes the reference; `get_format` picks the
                 // hardware pixel format when the decoder offers it.
                 *self
@@ -431,6 +688,7 @@ impl HostDecoder {
                 (av.opt_set)(self.context, c"threads".as_ptr(), c"2".as_ptr(), 0);
                 opened = (av.open)(self.context, soft, std::ptr::null_mut()) >= 0;
                 hardware = false;
+                HW_PIX.store(0, std::sync::atomic::Ordering::Relaxed);
                 self.complain("the GPU would not decode H.264; using the CPU decoder");
             }
             if !opened {
@@ -509,6 +767,8 @@ impl HostDecoder {
         }
         self.force_software = true;
         self.hardware = false;
+        self.va_display = std::ptr::null_mut();
+        self.exported.clear();
         self.decoded_any = false;
         self.logged = false;
         self.queue.clear();
@@ -523,7 +783,27 @@ impl HostDecoder {
                 let mut f = self.frame.cast::<u8>();
                 let mut format = *f.add(FRAME_FORMAT).cast::<c_int>();
                 // A hardware picture: land its pixels in a software (NV12) frame first.
-                if (format == AV_PIX_FMT_QSV || format == AV_PIX_FMT_VAAPI)
+                let hw_pix = HW_PIX.load(std::sync::atomic::Ordering::Relaxed);
+                if hw_pix != 0
+                    && format == hw_pix
+                    && self.gpu_out
+                    && let Some(hw) = &av.hw
+                    && let Some(picture) = self.gpu_picture(hw)
+                {
+                    self.decoded_any = true;
+                    self.queue.push_back(DecodedFrame {
+                        width: *f.add(FRAME_WIDTH).cast::<c_int>() as u32,
+                        height: *f.add(FRAME_HEIGHT).cast::<c_int>() as u32,
+                        y_plane: Vec::new(),
+                        uv_plane: Vec::new(),
+                        pts,
+                        gpu: Some(picture),
+                    });
+                    (av.frame_unref)(self.frame);
+                    continue;
+                }
+                if hw_pix != 0
+                    && format == hw_pix
                     && let Some(hw) = &av.hw
                 {
                     if self.sw.is_null() {
@@ -603,6 +883,7 @@ impl HostDecoder {
                         y_plane,
                         uv_plane,
                         pts,
+                        gpu: None,
                     });
                 }
                 if !self.sw.is_null() {

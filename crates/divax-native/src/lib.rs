@@ -33,6 +33,8 @@
 //! - [`rtc`]: the real-time clock (ticks and dates from the host clock).
 //! - [`sound`]: the engine's sound system (voices, racks, mixer thread, output) without NGS and
 //!   audio-out.
+//! - [`libc`]: SceLibc's memory/string functions (`memcpy` and friends), whose Thumb originals
+//!   move one word at a time through guest-memory helpers.
 
 pub mod audiodec;
 pub mod device;
@@ -45,6 +47,7 @@ pub mod imports;
 pub mod jpeg;
 pub mod ngs;
 pub mod kernel;
+pub mod libc;
 pub mod memory;
 pub mod rtc;
 pub mod savedata;
@@ -76,6 +79,7 @@ pub static SUBSYSTEMS: &[&[(u32, GuestFn)]] = &[
     system::ENGINE,
     syslib::ENGINE,
     syslib::DEAD,
+    libc::LIBC,
     ult::ENGINE,
 ];
 
