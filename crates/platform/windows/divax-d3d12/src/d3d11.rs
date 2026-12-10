@@ -381,8 +381,14 @@ impl WindowLayer11 {
     fn present(&mut self, encoded: u64) -> Result<(), String> {
         let vsync = self.vsync();
         let s = self.swapchain.as_ref().ok_or("no swapchain")?;
+        // As on D3D12: present at the game's rate; the guest-clock pacing
+        // before this call is what spaces the frames.
         let (interval, flags) = if vsync {
-            (1, DXGI_PRESENT(0))
+            if s.flip && s.tearing {
+                (0, DXGI_PRESENT_ALLOW_TEARING)
+            } else {
+                (0, DXGI_PRESENT(0))
+            }
         } else if s.flip && s.tearing {
             (0, DXGI_PRESENT_ALLOW_TEARING)
         } else {

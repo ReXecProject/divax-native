@@ -239,8 +239,18 @@ impl WindowLayer {
     pub(crate) fn present(&mut self, encoded: u64) -> Result<(), String> {
         let vsync = self.vsync();
         let s = self.swapchain.as_ref().ok_or("no swapchain")?;
+        // With VSync, present at the game's rate, not the display's: pacing is
+        // in the guest clock (boot pacing inserts the waits), and Present(1)
+        // would clamp a 120 FPS game to a 60 Hz display's blanks. Interval 0
+        // with tearing allowed where the path permits; on displays without
+        // tearing it still presents immediately (the sleep before it is what
+        // paces), which is the same uncapped cadence without the tear flag.
         let (interval, flags) = if vsync {
-            (1, DXGI_PRESENT(0))
+            if s.tearing {
+                (0, DXGI_PRESENT_ALLOW_TEARING)
+            } else {
+                (0, DXGI_PRESENT(0))
+            }
         } else if s.tearing {
             (0, DXGI_PRESENT_ALLOW_TEARING)
         } else {

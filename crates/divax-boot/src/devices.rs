@@ -544,11 +544,21 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
         return None;
     }
     let frame = 1_000_000_000 / u64::from(fps);
-    let refreshes = ((frame + refresh / 2) / refresh).max(1);
-    let locked = refreshes * refresh;
-    if locked.abs_diff(frame) * 1000 > frame * 15 {
-        return None;
-    }
+    // The display refresh a whole number of frames per refresh (120 on 60 Hz):
+    // pace at the game's rate on the refresh grid, subdividing the refresh,
+    // instead of rounding the frame up to a whole refresh (which capped 120
+    // at the display's 60 and made the lock never engage).
+    let per_refresh = (refresh + frame - 1) / frame.max(1);
+    let locked = if per_refresh > 1 && refresh.abs_diff(frame * per_refresh) * 1000 <= refresh * 15 {
+        frame
+    } else {
+        let refreshes = ((frame + refresh / 2) / refresh).max(1);
+        let locked = refreshes * refresh;
+        if locked.abs_diff(frame) * 1000 > frame * 15 {
+            return None;
+        }
+        locked
+    };
     static JIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let jit = *JIT.get_or_init(|| std::env::var_os("DIVAX_JIT_PACING").is_none_or(|v| v != "0"));
     let render_ns = if jit {
