@@ -556,7 +556,9 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     // instead of rounding the frame up to a whole refresh (which capped 120
     // at the display's 60 and made the lock never engage).
     let per_refresh = (refresh + frame - 1) / frame.max(1);
-    let locked = if per_refresh > 1 && locked_frame_fits(refresh, frame * per_refresh) {
+    let locked = if per_refresh > 1 && frame * per_refresh == refresh {
+        frame
+    } else if per_refresh > 1 && refresh.abs_diff(frame * per_refresh) * 1000 <= refresh * 30 {
         frame
     } else {
         let refreshes = ((frame + refresh / 2) / refresh).max(1);
