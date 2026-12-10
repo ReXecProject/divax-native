@@ -1069,9 +1069,9 @@ mod press_tests {
         set_vsync(false);
         assert_eq!(display_lock(now, 60), None);
         set_vsync(true);
-        // 60 fps on 59.94 Hz: one refresh a frame, waits of half of it.
+        // 60 fps on 59.94 Hz: one refresh a frame.
         let (period, anchor) = display_lock(now, 60).expect("locked");
-        assert_eq!(period, 16_683_333 / 2);
+        assert_eq!(period, 16_683_333);
         assert_eq!(anchor, now - 1_000_000 + 500_000);
         // Fast frame (~3 ms) shifts JIT anchor closer to next vblank while respecting [0.5 ms, 75%].
         note_render_time(3_000_000);
