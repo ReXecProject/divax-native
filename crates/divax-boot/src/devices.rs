@@ -1082,8 +1082,8 @@ mod press_tests {
             "unexpected jit offset: {offset}"
         );
         RENDER_NS.store(0, Ordering::Relaxed);
-        // 120 fps on a 60 Hz display cannot follow it.
-        assert_eq!(display_lock(now, 120), None);
+        // 120 fps on a 60 Hz display subdivides the refresh: two frames a refresh.
+        assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333));
         // 60 fps on 120 Hz: two refreshes a frame.
         DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
         assert_eq!(display_lock(now, 60).map(|l| l.0), Some(8_333_333));
