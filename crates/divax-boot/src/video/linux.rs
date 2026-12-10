@@ -488,12 +488,17 @@ impl HostDecoder {
         if unsafe { (va.sync)(self.va_display, id) } != 0 {
             return Err("the decode did not finish".into());
         }
+        // A driver may move a surface to another buffer after it was exported (Intel's does
+        // with the first surface, after its first decode): what was imported then shows a
+        // stale picture. Exporting again costs one call, and says whether it is still there.
+        let fresh = self.export(va, id)?;
         let surface = match self.exported.get(&id) {
-            Some(s) => s.clone(),
-            None => {
-                let s = Arc::new(self.export(va, id)?);
+            Some(s) if same_buffer(s, &fresh) => s.clone(),
+            known => {
+                let first = self.exported.is_empty() && known.is_none();
+                let s = Arc::new(fresh);
                 self.exported.insert(id, s.clone());
-                if self.exported.len() == 1 {
+                if first {
                     eprintln!(
                         "[video] pictures stay on the GPU ({}x{}, modifier 0x{:x})",
                         s.width, s.height, s.modifier
@@ -944,4 +949,20 @@ unsafe fn symbol<F: Copy>(p: *mut libc::c_void) -> F {
     assert_eq!(size_of::<F>(), size_of::<*mut libc::c_void>());
     // SAFETY: same size; the caller vouches for the type.
     unsafe { std::mem::transmute_copy(&p) }
+}
+
+/// Whether two exports of a surface describe the same memory, laid out the same way.
+fn same_buffer(a: &Surface, b: &Surface) -> bool {
+    use std::os::fd::AsRawFd;
+    let identity = |p: &Plane| {
+        // SAFETY: fstat on a descriptor the plane owns.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::fstat(p.fd.as_raw_fd(), &mut st) } == 0;
+        ok.then_some((st.st_dev, st.st_ino, p.offset, p.pitch))
+    };
+    let (la, ca) = (identity(&a.luma), identity(&a.chroma));
+    la.is_some()
+        && ca.is_some()
+        && (la, ca) == (identity(&b.luma), identity(&b.chroma))
+        && (a.width, a.height, a.modifier) == (b.width, b.height, b.modifier)
 }
