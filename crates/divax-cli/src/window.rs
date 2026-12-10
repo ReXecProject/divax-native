@@ -309,7 +309,6 @@ impl ApplicationHandler<Event> for App {
         let mut attributes = Window::default_attributes()
             .with_title(crate::active_game().spec().short_title)
             .with_inner_size(winit::dpi::PhysicalSize::new(width, height))
-            .with_resizable(false)
             .with_window_icon(game_icon());
         if self.fullscreen {
             attributes =
@@ -729,6 +728,9 @@ pub(crate) fn render_gpu(
         // Handheld and console windows are full screen from the start.
         divax_core::resolution::native_scale_q(display.width_px, display.height_px)
     } else {
+        // The window is created at this scale on desktop (see `App::resumed`),
+        // so the picture is pixel-matched rather than upscaled from a smaller
+        // render. A later resize follows the window (`Target::Size` below).
         divax_core::resolution::window_scale_q(&display, 0.8)
     };
     renderer.set_scale_q(initial_scale_q);
@@ -906,8 +908,14 @@ pub(crate) fn render_gpu(
                     });
                     let in_song_now =
                         divax_rt::system::song_playing() && !divax_boot::video::playing();
-                    // Menus are always native; in a song keep a lower scale already in use.
-                    if !in_song_now || renderer.scale_q() > ceiling_q {
+                    // Follow the window in both directions outside a song, and
+                    // clamp down inside one: a bigger window with the old
+                    // scale renders small and upscales (blurry), which is the
+                    // bug this guards against.
+                    if !in_song_now
+                        || renderer.scale_q() > ceiling_q
+                        || renderer.scale_q() < ceiling_q
+                    {
                         renderer.set_scale_q(ceiling_q);
                         pacer = Pacer::default();
                     }
