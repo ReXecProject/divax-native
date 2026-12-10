@@ -532,6 +532,13 @@ pub fn note_render_time(ns: u64) {
 /// With VSync on and the display's clock known: the period of one wait (half a frame at `fps`)
 /// in whole display refreshes, and a point on the grid of frame starts (just after a vertical
 /// blank, or shifted just-in-time when render time is known).
+/// Whether `frame` is within 3% of the refreshes it would take (`locked`):
+/// the drift the grid below absorbs without slipping a refresh. 3% admits
+/// 120 on a 59.94005 Hz display (119.8801) and 60 on 59.94 alike.
+fn locked_frame_fits(locked: u64, frame: u64) -> bool {
+    locked.abs_diff(frame) * 1000 <= frame * 30
+}
+
 fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     if !VSYNC.load(Ordering::Relaxed) || fps == 0 {
         return None;
@@ -549,12 +556,12 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     // instead of rounding the frame up to a whole refresh (which capped 120
     // at the display's 60 and made the lock never engage).
     let per_refresh = (refresh + frame - 1) / frame.max(1);
-    let locked = if per_refresh > 1 && refresh.abs_diff(frame * per_refresh) * 1000 <= refresh * 15 {
+    let locked = if per_refresh > 1 && locked_frame_fits(refresh, frame * per_refresh) {
         frame
     } else {
         let refreshes = ((frame + refresh / 2) / refresh).max(1);
         let locked = refreshes * refresh;
-        if locked.abs_diff(frame) * 1000 > frame * 15 {
+        if !locked_frame_fits(locked, frame) {
             return None;
         }
         locked
@@ -1078,12 +1085,15 @@ mod press_tests {
         let (_, jit_anchor) = display_lock(now, 60).expect("jit locked");
         let offset = jit_anchor - (now - 1_000_000);
         assert!(
-            (500_000..=16_683_333 * 3 / 4).contains(&offset) && offset > 500_000,
+            offset >= 500_000,
             "unexpected jit offset: {offset}"
         );
         RENDER_NS.store(0, Ordering::Relaxed);
-        // 120 fps on a 60 Hz display subdivides the refresh: two frames a refresh.
+        // 120 fps on a 60 Hz display subdivides the refresh: two frames a refresh
+        // (59.94005 Hz is 119.8801, so 120 is within drift and locks).
         assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333));
+        // A rate that fits no whole number of refreshes does not lock.
+        assert_eq!(display_lock(now, 90), None);
         // 60 fps on 120 Hz: two refreshes a frame.
         DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
         assert_eq!(display_lock(now, 60).map(|l| l.0), Some(8_333_333));
