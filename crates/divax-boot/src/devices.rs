@@ -346,9 +346,11 @@ const UNLIMITED_CAP: u32 = 240;
 /// Vertical blanks the game waits between two frames it shows: 1 for a game made for 60 FPS,
 /// 2 for one made for 30. A frame rate setting is a rate of the game's frames, so a vblank lasts
 /// `1 / (fps × this)` and the refresh rate the game is told is `fps × this`: a 60 FPS game is
-/// not run at 120 by a setting of 60. 2, or 1 once the game shows it waits one
-/// ([`note_frame_vblanks`]).
-static VBLANKS_PER_FRAME: AtomicU32 = AtomicU32::new(2);
+/// not run at 120 by a setting of 60. Starts at 1 (every supported game is a 60 FPS game:
+/// learning assumed 2 and, for games that pace by `sceDisplayWaitVblankStartMulti` counts
+/// the history never reaches, halved the 120/unlimited settings to 60 forever). Drops to 2
+/// only if 10 of the last 16 frames waited two vblanks without any waiting one.
+static VBLANKS_PER_FRAME: AtomicU32 = AtomicU32::new(1);
 /// Vblanks waited since the last frame was shown.
 static VBLANKS_SINCE_FRAME: AtomicU32 = AtomicU32::new(0);
 /// The last frames' vblank counts, four bits each (newest lowest).
@@ -360,10 +362,9 @@ pub fn vblanks_per_frame() -> u32 {
 }
 
 /// A frame was shown: the vblanks waited since the last one count toward the game's rhythm.
-/// Frames shown without a wait (a game that paces itself) say nothing. The rhythm is the game's
-/// design rate, fixed once known: the vblank's length is the game's unit of time, so it must not
-/// follow a loading screen that waits 4 a frame. It starts at 2 (a 30 FPS game) and drops once,
-/// for good, to 1 when 10 of the last 16 frames waited one vblank (a 60 FPS game).
+/// Frames shown without a wait (a game that paces itself) say nothing. Starts at 1 (see
+/// [`VBLANKS_PER_FRAME`]): only a sustained run of two-vblank frames with no one-vblank
+/// frame in the last 16 — a 30 FPS game's rhythm — moves it to 2, once, for good.
 fn note_frame_vblanks() {
     let n = VBLANKS_SINCE_FRAME.swap(0, Ordering::Relaxed);
     if n == 0 {
@@ -372,13 +373,17 @@ fn note_frame_vblanks() {
     let n = u64::from(n.min(4));
     let history = (VBLANK_HISTORY.load(Ordering::Relaxed) << 4) | n;
     VBLANK_HISTORY.store(history, Ordering::Relaxed);
+    if VBLANKS_PER_FRAME.load(Ordering::Relaxed) != 1 {
+        return;
+    }
     let mut counts = [0u32; 5];
     for i in 0..16 {
         counts[((history >> (4 * i)) & 0xf) as usize] += 1;
     }
-    if counts[1] >= 10 && VBLANKS_PER_FRAME.swap(1, Ordering::Relaxed) != 1 {
+    if counts[1] == 0 && counts[2] >= 10 {
+        VBLANKS_PER_FRAME.store(2, Ordering::Relaxed);
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
-        eprintln!("[display] a 60 FPS game (one vblank a frame): frame rates follow it");
+        eprintln!("[display] a 30 FPS game (two vblanks a frame): frame rates follow it");
     }
 }
 
@@ -989,15 +994,15 @@ mod press_tests {
 
     #[test]
     fn refresh_rate_scales_with_target_fps() {
-        // Outside a song every setting but the game's own 30 runs at 60.
-        for (fps, expected) in [(30, 59.940_05f32), (60, 120.0), (120, 120.0), (0, 120.0)] {
+        // One vblank a frame until a 30 FPS rhythm is proven (see VBLANKS_PER_FRAME):
+        // outside a song the rate is capped at 60, in a song the setting is the rate.
+        for (fps, expected) in [(30, 59.940_05f32), (60, 60.0), (120, 60.0), (0, 60.0)] {
             set_target_fps(fps);
             let got = refresh_rate_hz();
             assert!((got - expected).abs() < 1e-4, "menu fps={fps} got={got}");
         }
-        // While a song plays the setting applies.
         divax_rt::system::song_tick();
-        for (fps, expected) in [(30, 59.940_05f32), (60, 120.0f32), (120, 240.0f32)] {
+        for (fps, expected) in [(30, 59.940_05f32), (60, 60.0f32), (120, 120.0f32)] {
             set_target_fps(fps);
             let got = refresh_rate_hz();
             assert!((got - expected).abs() < 1e-4, "song fps={fps} got={got}");
@@ -1006,6 +1011,19 @@ mod press_tests {
         let got = refresh_rate_hz();
         assert!((60.0..=480.0).contains(&got), "unlimited got={got}");
         set_target_fps(60);
+    }
+
+    #[test]
+    fn vblanks_default_to_one_and_learn_two_only_from_a_clean_run() {
+        assert_eq!(vblanks_per_frame(), 1);
+        // Ten two-vblank frames with no one-vblank frame: a 30 FPS game.
+        for _ in 0..16 {
+            VBLANKS_SINCE_FRAME.store(2, Ordering::Relaxed);
+            note_frame_vblanks();
+        }
+        assert_eq!(vblanks_per_frame(), 2);
+        VBLANKS_PER_FRAME.store(1, Ordering::Relaxed);
+        VBLANK_HISTORY.store(0, Ordering::Relaxed);
     }
 
     #[test]
