@@ -558,7 +558,10 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64)> {
     let per_refresh = (refresh + frame - 1) / frame.max(1);
     let locked = if per_refresh > 1 && frame * per_refresh == refresh {
         frame
-    } else if per_refresh > 1 && refresh.abs_diff(frame * per_refresh) * 1000 <= refresh * 30 {
+    } else if per_refresh > 1
+        && refresh.abs_diff(frame * per_refresh) * 1000 <= refresh * 9
+        && refresh.abs_diff(frame * per_refresh) * 1000 <= frame * 9
+    {
         frame
     } else {
         let refreshes = ((frame + refresh / 2) / refresh).max(1);
@@ -1091,8 +1094,9 @@ mod press_tests {
             "unexpected jit offset: {offset}"
         );
         RENDER_NS.store(0, Ordering::Relaxed);
-        // 120 fps on a 60 Hz display subdivides the refresh: two frames a refresh
-        // (59.94005 Hz is 119.8801, so 120 is within drift and locks).
+        // A 120 Hz display locks 120 (and 60) exactly; on 59.94 Hz 120 does not
+        // fit a whole number of refreshes, so it paces on the game's own clock.
+        DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
         assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333));
         // A rate that fits no whole number of refreshes does not lock.
         assert_eq!(display_lock(now, 90), None);
