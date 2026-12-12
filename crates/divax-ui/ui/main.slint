@@ -515,6 +515,8 @@ export component MainWindow inherits Window {
     callback open-saves();
     callback backup();
     callback restore();
+    callback export-save();
+    callback import-save();
     callback uninstall();
     callback open-logs();
     callback settings-changed();
@@ -724,6 +726,8 @@ export component MainWindow inherits Window {
                             alignment: start;
                             Action { text: "Open folder"; clicked => { root.open-saves(); } }
                             Action { text: "Back up now"; clicked => { root.backup(); } }
+                            Action { text: "Export .divaxsave…"; clicked => { root.export-save(); } }
+                            Action { text: "Import .divaxsave…"; enabled: !root.running; clicked => { root.import-save(); } }
                         }
                         if root.backups.length == 0: Text {
                             text: "No backups yet.";

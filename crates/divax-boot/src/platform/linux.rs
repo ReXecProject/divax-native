@@ -28,6 +28,43 @@ pub fn frame_thread_priority() {
     }
 }
 
+/// One logical CPU per physical core (the first SMT sibling of each), in order:
+/// an SMT sibling shares the core's execution units, so spreading guest threads
+/// over siblings would have them contend exactly when the game is busiest.
+fn physical_cores() -> &'static [usize] {
+    divax_core::toolchain::physical_cores()
+}
+
+/// Place a guest thread on its own physical core (by `index`, around the cores)
+/// with the frame thread's priority: a guest main thread migrating between
+/// cores, or sharing execution units with a busy sibling, paces its frames
+/// unevenly in a way the host's 60 FPS lock then faithfully reproduces.
+pub fn guest_thread(index: usize) {
+    frame_thread_priority();
+    pin_to(index);
+}
+
+/// Pin the calling thread to a physical core (see `physical_cores`);
+/// `usize::MAX` selects the last one.
+pub fn pin_to(index: usize) {
+    let cores = physical_cores();
+    if cores.is_empty() {
+        return;
+    }
+    let cpu = if index == usize::MAX {
+        *cores.last().expect("checked above")
+    } else {
+        cores[index % cores.len()]
+    };
+    // SAFETY: sets only the calling thread's affinity mask (pid 0 = self).
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
 /// Sleep `wait`, to an absolute deadline so a signal does not stretch it.
 pub fn sleep_precise(wait: Duration) {
     let now = monotonic();
@@ -124,10 +161,13 @@ pub fn open_readonly_fast(path: &std::path::Path, sequential: bool) -> std::io::
     let file = std::fs::File::open(path)?;
     #[cfg(target_os = "linux")]
     {
+        // Archives are unpacked in reading bursts through scattered slices:
+        // the kernel's normal readahead window hides cold-read latency there,
+        // where FADV_RANDOM would serialize every slice's miss.
         let advice = if sequential {
             libc::POSIX_FADV_SEQUENTIAL
         } else {
-            libc::POSIX_FADV_RANDOM
+            libc::POSIX_FADV_NORMAL
         };
         // SAFETY: valid file descriptor from `File::open`.
         unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, advice) };

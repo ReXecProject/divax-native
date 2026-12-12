@@ -54,6 +54,17 @@ pub fn frame_thread_priority() {
     }
 }
 
+/// Guest-thread placement: the scheduler keeps guest threads spread on Windows,
+/// and MMCSS is a per-thread class, not a placement tool. Priority only, as
+/// `frame_thread_priority` does. (Pinning by physical core needs
+/// `GetLogicalProcessorInformationEx` core mapping; left to the scheduler.)
+pub fn guest_thread(_index: usize) {
+    frame_thread_priority();
+}
+
+/// Placement is the scheduler's on Windows (see `guest_thread`).
+pub fn pin_to(_index: usize) {}
+
 thread_local! {
     /// This thread's high-resolution timer (Windows 10 1803 and newer), made on first use.
     static TIMER: Cell<HANDLE> = const { Cell::new(std::ptr::null_mut()) };

@@ -32,6 +32,9 @@ pub struct Request {
     pub jobs: u32,
     /// Only stages 1–4, from the decrypted files a previous install left.
     pub rebuild: bool,
+    /// Profile-guided build: instrument, profile on a precache boot of the
+    /// instrumented binary, then rebuild with the merged profile.
+    pub pgo: bool,
     /// Target game (`--game divax|divaf2nd`). Read from the folder's `param.sfo` when omitted.
     pub game: Option<GameId>,
 }
@@ -217,7 +220,7 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
         layout.game,
     )?;
     progress(1, 1.0, &format!("{functions} functions translated to Rust"));
-    build(&cargo, &layout, request.jobs)?;
+    build(&cargo, &layout, request.jobs, request.pgo)?;
     finish(
         &layout,
         Installed {
@@ -254,7 +257,7 @@ fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
         layout.game,
     )?;
     progress(1, 1.0, &format!("{functions} functions translated to Rust"));
-    build(&cargo, layout, request.jobs)?;
+    build(&cargo, layout, request.jobs, request.pgo)?;
     finish(layout, previous, started)?;
     shader_cache(layout)
 }
@@ -469,7 +472,7 @@ fn crate_count(cargo: &Toolchain, settings: &toolchain::BuildSettings, manifest:
     lines.len().max(50) + 4
 }
 
-fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
+fn build(cargo: &Toolchain, layout: &Layout, jobs: u32, pgo: bool) -> Result<(), String> {
     stage(2);
     let manifest = layout.workspace.join("Cargo.toml");
     // The runtime's lock file pins the crates setup fetched, so the build runs offline.
@@ -492,8 +495,61 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
     if !settings.summary.is_empty() {
         eprintln!("building for {}", settings.summary);
     }
-    progress(2, 0.0, "counting dependencies");
-    let total = crate_count(cargo, &settings, &manifest);
+    if !pgo {
+        return cargo_build(cargo, &settings, &manifest, jobs, (0.0, 1.0));
+    }
+    // Profile-guided, the way optimized distributions build: an instrumented
+    // binary first, profiled on the game's own precache boot (guest execution,
+    // shader translation and warm-up are most of what a launch does), then the
+    // real build with the merged profile. Twice the compile time, worth it on
+    // the machine doing the playing.
+    eprintln!("PGO: instrumented build, precache profile, optimized rebuild");
+    let pgo_dir = layout.workspace.join("pgo");
+    let _ = std::fs::remove_dir_all(&pgo_dir);
+    std::fs::create_dir_all(&pgo_dir).map_err(|e| e.to_string())?;
+    let generate = with_flag(&settings, &format!("profile-generate={}", pgo_dir.display()));
+    cargo_build(cargo, &generate, &manifest, jobs, (0.0, 0.35))?;
+    progress(2, 0.4, "profiling (precache boot)");
+    profile_workload(layout);
+    progress(2, 0.5, "merging profile");
+    match merge_profile(cargo, &pgo_dir) {
+        Some(merged) => {
+            let optimized = with_flag(&settings, &format!("profile-use={}", merged.display()));
+            cargo_build(cargo, &optimized, &manifest, jobs, (0.5, 1.0))
+        }
+        None => {
+            eprintln!("PGO: no usable profile; rebuilding plain");
+            cargo_build(cargo, &settings, &manifest, jobs, (0.5, 1.0))
+        }
+    }
+}
+
+/// `settings` plus one `-C <flag>` in its encoded rustflags.
+fn with_flag(settings: &toolchain::BuildSettings, flag: &str) -> toolchain::BuildSettings {
+    let mut out = toolchain::BuildSettings {
+        args: settings.args.clone(),
+        env: settings.env.clone(),
+        summary: settings.summary.clone(),
+    };
+    match out.env.iter_mut().find(|(k, _)| k == "CARGO_ENCODED_RUSTFLAGS") {
+        Some((_, v)) => v.push_str(&format!("\u{1f}-C\u{1f}{flag}")),
+        None => out
+            .env
+            .push(("CARGO_ENCODED_RUSTFLAGS".into(), ["-C", flag].join("\u{1f}"))),
+    }
+    out
+}
+
+/// One `cargo build` of the game binary, with progress scaled into `span` of stage 2.
+fn cargo_build(
+    cargo: &Toolchain,
+    settings: &toolchain::BuildSettings,
+    manifest: &Path,
+    jobs: u32,
+    span: (f64, f64),
+) -> Result<(), String> {
+    progress(2, span.0, "counting dependencies");
+    let total = crate_count(cargo, settings, manifest);
     let mut command = cargo.cargo();
     command.arg("build");
     settings.apply(&mut command);
@@ -501,7 +557,7 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
         .args(["--release", "--offline", "--bin", "divax", "-j"])
         .arg(jobs.max(1).to_string())
         .arg("--manifest-path")
-        .arg(&manifest)
+        .arg(manifest)
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
         .stdout(Stdio::null())
@@ -516,7 +572,11 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
             if let Some(what) = line.strip_prefix("Compiling ") {
                 compiled += 1;
                 let name = what.split_whitespace().next().unwrap_or(what);
-                progress(2, (compiled as f64 / total as f64).min(0.97), name);
+                progress(
+                    2,
+                    span.0 + (span.1 - span.0) * (compiled as f64 / total as f64).min(0.97),
+                    name,
+                );
             } else if !line.is_empty() {
                 eprintln!("{line}");
                 tail.push(line);
@@ -530,8 +590,102 @@ fn build(cargo: &Toolchain, layout: &Layout, jobs: u32) -> Result<(), String> {
     if !status.success() {
         return Err(format!("The native build failed:\n{}", tail.join("\n")));
     }
-    progress(2, 1.0, "built");
+    progress(2, span.1, "built");
     Ok(())
+}
+
+/// Run the instrumented binary's precache boot so its profile data covers the
+/// guest code, shader translation and warm-up paths. Bounded: killed if slow.
+fn profile_workload(layout: &Layout) {
+    let binary = layout
+        .workspace
+        .join("target/release")
+        .join(if cfg!(windows) { "divax.exe" } else { "divax" });
+    if !binary.is_file() {
+        return;
+    }
+    let Ok(mut child) = Command::new(&binary)
+        .arg("precache")
+        .arg("--file")
+        .arg(layout.eboot())
+        .arg("--app")
+        .arg(&layout.app0)
+        .arg("--modules")
+        .arg(layout.modules())
+        .current_dir(&layout.root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+}
+
+/// Merge the workload's `.profraw` samples into one profile file with the
+/// toolchain's `llvm-profdata`. `None` when it (or the samples) are missing.
+fn merge_profile(cargo: &Toolchain, dir: &Path) -> Option<PathBuf> {
+    let profraw: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "profraw"))
+        .collect();
+    if profraw.is_empty() {
+        return None;
+    }
+    let merged = dir.join("merged.profdata");
+    let status = Command::new(llvm_profdata(cargo)?)
+        .arg("merge")
+        .arg("-o")
+        .arg(&merged)
+        .args(&profraw)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    (status.success() && merged.is_file()).then_some(merged)
+}
+
+/// `llvm-profdata`: the toolchain's own (in its sysroot's rustlib bin), else one on PATH.
+fn llvm_profdata(cargo: &Toolchain) -> Option<PathBuf> {
+    if let Ok(out) = cargo.rustc().arg("--print").arg("sysroot").output()
+        && out.status.success()
+    {
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if let Ok(entries) = std::fs::read_dir(sysroot.join("lib/rustlib")) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("bin/llvm-profdata");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    ["llvm-profdata", "llvm-profdata-21", "llvm-profdata-20", "llvm-profdata-19", "llvm-profdata-18", "llvm-profdata-17"]
+        .iter()
+        .find_map(|name| {
+            let ok = Command::new(name)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            ok.then(|| PathBuf::from(name))
+        })
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -574,6 +728,8 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
     };
     let fallback_game = game.unwrap_or(settings.library.selected_game);
     let rebuild = args.iter().any(|a| a == "--rebuild");
+    let pgo = args.iter().any(|a| a == "--pgo")
+        || std::env::var_os("DIVAX_PGO").is_some_and(|v| !v.is_empty() && v != "0");
     let assets = value("--assets").map(PathBuf::from);
     if !rebuild && assets.is_none() {
         println!("@error --assets <folder> is required (or --rebuild)");
@@ -586,6 +742,7 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
         assets: assets.unwrap_or_default(),
         jobs,
         rebuild,
+        pgo,
         game: if rebuild { Some(fallback_game) } else { game },
     };
     match install(&request) {

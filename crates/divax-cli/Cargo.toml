@@ -31,6 +31,7 @@ divax-analyze.workspace = true
 divax-codegen.workspace = true
 divax-rt.workspace = true
 divax-boot.workspace = true
+divax-translate.workspace = true
 divax-gfx.workspace = true
 divax-gpu.workspace = true
 divax-input.workspace = true

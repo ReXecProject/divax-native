@@ -476,9 +476,20 @@ impl Pads {
             match Pad::open(&path) {
                 Some(pad) => {
                     self.skipped.remove(&path);
+                    eprintln!("[input] detected {} ({})", pad.name, path.display());
                     self.open.insert(path, pad);
                 }
                 None => {
+                    // Say why a node stayed closed: the usual cause is read access
+                    // (udev `uaccess` covers the seat; otherwise the `input` group),
+                    // which otherwise fails silently and a connected pad looks absent.
+                    if let Err(e) = std::fs::File::open(&path) {
+                        eprintln!(
+                            "[input] cannot open {}: {e} (a gamepad there needs read access: \
+                             udev uaccess for the seat, or membership of the `input` group)",
+                            path.display()
+                        );
+                    }
                     if let Some(t) = changed {
                         self.skipped.insert(path, t);
                     }
@@ -498,7 +509,14 @@ pub fn controllers(layout: GamepadLayout) -> Vec<Controller> {
         scanned: None,
     });
     pads.scan();
-    pads.open.retain(|_, pad| pad.drain());
+    pads.open.retain(|path, pad| {
+        if pad.drain() {
+            true
+        } else {
+            eprintln!("[input] disconnected {} ({})", pad.name, path.display());
+            false
+        }
+    });
     let mut list: Vec<(&PathBuf, &Pad)> = pads.open.iter().collect();
     list.sort_by(|a, b| a.0.cmp(b.0));
     list.into_iter()

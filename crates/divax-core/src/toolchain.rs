@@ -446,10 +446,98 @@ fn is_steam_deck() -> bool {
         .is_ok_and(|p| p.contains("Jupiter") || p.contains("Galileo"))
 }
 
-/// The processor level the game is compiled for: `znver2` on Steam Deck, `x86-64-v3` (AVX2, FMA,
-/// BMI2) when this processor has it, else `x86-64-v2` (SSE4.2, POPCNT), else plain `x86-64`.
-/// `DIVAX_TARGET_CPU` overrides it (`native`, for one). None on other processors: their default
-/// is used.
+/// One logical CPU per physical core (the first SMT sibling of each), in order,
+/// detected from the kernel topology (`/sys`, Linux/Android). An SMT sibling
+/// shares its core's execution units, so placement and worker counts computed
+/// from logical CPUs oversubscribe exactly when the machine is busiest.
+/// Falls back to every other logical CPU when no topology is readable.
+pub fn physical_cores() -> &'static [usize] {
+    static CORES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    CORES.get_or_init(|| {
+        let mut seen: std::collections::BTreeMap<(String, String), usize> =
+            std::collections::BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+            for entry in entries.flatten() {
+                let Some(cpu) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("cpu"))
+                    .and_then(|n| n.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                let topo = entry.path().join("topology");
+                let core = std::fs::read_to_string(topo.join("core_id")).unwrap_or_default();
+                let pkg =
+                    std::fs::read_to_string(topo.join("physical_package_id")).unwrap_or_default();
+                seen.entry((pkg.trim().to_string(), core.trim().to_string()))
+                    .and_modify(|cur| *cur = (*cur).min(cpu))
+                    .or_insert(cpu);
+            }
+        }
+        let mut cores: Vec<usize> = seen.into_values().collect();
+        cores.sort_unstable();
+        if cores.is_empty() {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+            cores = (0..n).step_by(2).collect();
+            if cores.is_empty() {
+                cores.push(0);
+            }
+        }
+        cores
+    })
+}
+
+/// Whether the CPU and OS support the x86-64-v4 AVX-512 subset (F/BW/CD/DQ/VL), including
+/// the XSAVE state (XCR0) those registers need. Raw CPUID rather than the detection
+/// macros, whose AVX-512 names are not in every supported rustc.
+#[cfg(target_arch = "x86_64")]
+fn has_avx512_v4() -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    // SAFETY: CPUID and XGETBV are unprivileged and side-effect free.
+    unsafe {
+        let leaf1 = __cpuid(1);
+        if leaf1.ecx & (1 << 27) == 0 || leaf1.ecx & (1 << 28) == 0 {
+            return false; // no OSXSAVE, or no AVX
+        }
+        // XCR0 bits 1 (SSE), 2 (YMM), 5 (opmask), 6 (ZMM_hi256), 7 (hi16_ZMM).
+        if _xgetbv(0) & 0b1110_0110 != 0b1110_0110 {
+            return false;
+        }
+        // Leaf 7 subleaf 0, EBX: AVX512F 16, AVX512DQ 17, AVX512CD 28, AVX512BW 30, AVX512VL 31.
+        __cpuid_count(7, 0).ebx & 0xD003_0000 == 0xD003_0000
+    }
+}
+
+/// `znver4` when this is an AMD processor of the Zen 4 family (family 0x19 with AVX-512;
+/// Zen 3 is the same family without it, and the caller gates on `has_avx512_v4`). Zen 5
+/// (family 0x1A) takes the generic x86-64-v4 baseline until its target is in every
+/// supported rustc.
+#[cfg(target_arch = "x86_64")]
+fn amd_zen4() -> bool {
+    use std::arch::x86_64::__cpuid;
+    let vendor = __cpuid(0);
+    let mut name = [0u8; 12];
+    name[0..4].copy_from_slice(&vendor.ebx.to_le_bytes());
+    name[4..8].copy_from_slice(&vendor.edx.to_le_bytes());
+    name[8..12].copy_from_slice(&vendor.ecx.to_le_bytes());
+    if &name != b"AuthenticAMD" {
+        return false;
+    }
+    let eax = __cpuid(1).eax;
+    let base_family = (eax >> 8) & 0xF;
+    let family = if base_family == 0xF {
+        base_family + ((eax >> 20) & 0xFF)
+    } else {
+        base_family
+    };
+    family == 0x19
+}
+
+/// The processor level the game is compiled for: `znver2` on Steam Deck, `znver4` /
+/// `x86-64-v4` (AVX-512) when this processor has it, `x86-64-v3` (AVX2, FMA, BMI2) next,
+/// else `x86-64-v2` (SSE4.2, POPCNT), else plain `x86-64`. `DIVAX_TARGET_CPU` overrides
+/// it (`native`, for one). None on other processors: their default is used.
 pub fn target_cpu() -> Option<String> {
     if let Ok(cpu) = std::env::var("DIVAX_TARGET_CPU")
         && !cpu.is_empty()
@@ -472,8 +560,11 @@ pub fn target_cpu() -> Option<String> {
             && has!("lzcnt")
             && has!("movbe")
             && has!("f16c");
+        let v4 = v3 && has_avx512_v4();
         return Some(
-            if v3 {
+            if v4 {
+                if amd_zen4() { "znver4" } else { "x86-64-v4" }
+            } else if v3 {
                 "x86-64-v3"
             } else if v2 {
                 "x86-64-v2"
@@ -491,7 +582,9 @@ pub fn target_cpu() -> Option<String> {
 pub fn target_cpu_label(cpu: &str) -> &str {
     match cpu {
         "znver2" => "AMD Zen 2 (AVX2)",
+        "znver4" => "AMD Zen 4 (AVX-512)",
         "btver2" => "AMD Jaguar (SSE4.2/AVX)",
+        "x86-64-v4" => "AVX-512",
         "x86-64-v3" => "AVX2",
         "x86-64-v2" => "SSE4.2",
         other => other,

@@ -746,29 +746,88 @@ pub fn exec(cpu: &mut Cpu, mem: &mut GuestMemory, op: &Neon) -> Result<(), u32> 
             rm,
         } => {
             let base = cpu.r[usize::from(rn)];
-            let mut addr = base;
             let es = size.bytes();
-            if structure == 1 {
-                for r in 0..regs {
-                    let reg = d.wrapping_add(r);
-                    for e in 0..size.lanes() {
-                        element(cpu, mem, is_load, addr, reg, size, e)?;
-                        addr = addr.wrapping_add(es);
+            let total = u32::from(regs) * u32::from(structure) * 8;
+            // Bulk transfer: one checked slice for the whole structure
+            // instead of a checked guest access per element; the per-element
+            // loop below remains as the out-of-bounds fallback (same faults).
+            let bulk = if is_load {
+                mem.slice(base, total).map(|slice| {
+                    let mut off = 0usize;
+                    if structure == 1 {
+                        for r in 0..regs {
+                            let reg = (d.wrapping_add(r) & 31) as usize;
+                            let mut buf = [0u8; 8];
+                            buf.copy_from_slice(&slice[off..off + 8]);
+                            cpu.d[reg] = u64::from_le_bytes(buf);
+                            off += 8;
+                        }
+                    } else {
+                        for r in 0..regs {
+                            for e in 0..size.lanes() {
+                                for s in 0..structure {
+                                    let reg = (d.wrapping_add(r).wrapping_add(s * inc) & 31) as usize;
+                                    let x = lane_bytes(&slice[off..off + es as usize], size);
+                                    cpu.d[reg] = with_lane(cpu.d[reg], size, e, x);
+                                    off += es as usize;
+                                }
+                            }
+                        }
+                    }
+                })
+            } else if (total as usize) <= 128 {
+                let mut buf = [0u8; 128];
+                let mut off = 0usize;
+                if structure == 1 {
+                    for r in 0..regs {
+                        let reg = (d.wrapping_add(r) & 31) as usize;
+                        buf[off..off + 8].copy_from_slice(&cpu.d[reg].to_le_bytes());
+                        off += 8;
+                    }
+                } else {
+                    for r in 0..regs {
+                        for e in 0..size.lanes() {
+                            for s in 0..structure {
+                                let reg = (d.wrapping_add(r).wrapping_add(s * inc) & 31) as usize;
+                                put_lane_bytes(
+                                    &mut buf[off..off + es as usize],
+                                    lane(cpu.d[reg], size, e),
+                                    size,
+                                );
+                                off += es as usize;
+                            }
+                        }
                     }
                 }
+                mem.slice_mut(base, total).map(|slice| {
+                    slice.copy_from_slice(&buf[..off]);
+                })
             } else {
-                // `regs` rounds; each round transfers one element of every member per lane.
-                for r in 0..regs {
-                    for e in 0..size.lanes() {
-                        for s in 0..structure {
-                            let reg = d.wrapping_add(r).wrapping_add(s * inc);
+                None
+            };
+            if bulk.is_none() {
+                let mut addr = base;
+                if structure == 1 {
+                    for r in 0..regs {
+                        let reg = d.wrapping_add(r);
+                        for e in 0..size.lanes() {
                             element(cpu, mem, is_load, addr, reg, size, e)?;
                             addr = addr.wrapping_add(es);
                         }
                     }
+                } else {
+                    // `regs` rounds; each round transfers one element of every member per lane.
+                    for r in 0..regs {
+                        for e in 0..size.lanes() {
+                            for s in 0..structure {
+                                let reg = d.wrapping_add(r).wrapping_add(s * inc);
+                                element(cpu, mem, is_load, addr, reg, size, e)?;
+                                addr = addr.wrapping_add(es);
+                            }
+                        }
+                    }
                 }
             }
-            let total = u32::from(regs) * u32::from(structure) * 8;
             writeback(cpu, rn, rm, base, total);
             Ok(())
         }
@@ -784,12 +843,38 @@ pub fn exec(cpu: &mut Cpu, mem: &mut GuestMemory, op: &Neon) -> Result<(), u32> 
         } => {
             let base = cpu.r[usize::from(rn)];
             let es = size.bytes();
-            for s in 0..structure {
-                let addr = base.wrapping_add(u32::from(s) * es);
-                let reg = d.wrapping_add(s * inc);
-                element(cpu, mem, is_load, addr, reg, size, u32::from(index))?;
+            let total = u32::from(structure) * es;
+            let bulk = if is_load {
+                mem.slice(base, total).map(|slice| {
+                    for s in 0..structure {
+                        let reg = (d.wrapping_add(s * inc) & 31) as usize;
+                        let x = lane_bytes(
+                            &slice[(usize::from(s) * es as usize)..(usize::from(s) * es as usize + es as usize)],
+                            size,
+                        );
+                        cpu.d[reg] = with_lane(cpu.d[reg], size, u32::from(index), x);
+                    }
+                })
+            } else {
+                mem.slice_mut(base, total).map(|slice| {
+                    for s in 0..structure {
+                        let reg = (d.wrapping_add(s * inc) & 31) as usize;
+                        put_lane_bytes(
+                            &mut slice[(usize::from(s) * es as usize)..(usize::from(s) * es as usize + es as usize)],
+                            lane(cpu.d[reg], size, u32::from(index)),
+                            size,
+                        );
+                    }
+                })
+            };
+            if bulk.is_none() {
+                for s in 0..structure {
+                    let addr = base.wrapping_add(u32::from(s) * es);
+                    let reg = d.wrapping_add(s * inc);
+                    element(cpu, mem, is_load, addr, reg, size, u32::from(index))?;
+                }
             }
-            writeback(cpu, rn, rm, base, u32::from(structure) * es);
+            writeback(cpu, rn, rm, base, total);
             Ok(())
         }
         Neon::ElemAllLanes {
@@ -803,22 +888,61 @@ pub fn exec(cpu: &mut Cpu, mem: &mut GuestMemory, op: &Neon) -> Result<(), u32> 
         } => {
             let base = cpu.r[usize::from(rn)];
             let es = size.bytes();
-            for s in 0..structure {
-                let x = read_element(mem, base.wrapping_add(u32::from(s) * es), size)?;
-                let value = replicate(x, size);
-                let copies = if structure == 1 { regs } else { 1 };
-                for c in 0..copies {
-                    cpu.d[usize::from(d.wrapping_add(s * inc).wrapping_add(c) & 31)] = value;
+            let total = u32::from(structure) * es;
+            let bulk = mem.slice(base, total).map(|slice| {
+                for s in 0..structure {
+                    let x = lane_bytes(&slice[(usize::from(s) * es as usize)..(usize::from(s) * es as usize + es as usize)], size);
+                    let value = replicate(x, size);
+                    let copies = if structure == 1 { regs } else { 1 };
+                    for c in 0..copies {
+                        cpu.d[usize::from(d.wrapping_add(s * inc).wrapping_add(c) & 31)] = value;
+                    }
+                }
+            });
+            if bulk.is_none() {
+                for s in 0..structure {
+                    let x = read_element(mem, base.wrapping_add(u32::from(s) * es), size)?;
+                    let value = replicate(x, size);
+                    let copies = if structure == 1 { regs } else { 1 };
+                    for c in 0..copies {
+                        cpu.d[usize::from(d.wrapping_add(s * inc).wrapping_add(c) & 31)] = value;
+                    }
                 }
             }
-            writeback(cpu, rn, rm, base, u32::from(structure) * es);
+            writeback(cpu, rn, rm, base, total);
             Ok(())
         }
     }
 }
 
 fn replicate(x: u64, size: Size) -> u64 {
-    (0..size.lanes()).fold(0, |v, i| with_lane(v, size, i, x))
+    // `x` is one masked lane; broadcast by multiplication.
+    match size {
+        Size::S8 => x.wrapping_mul(0x0101_0101_0101_0101),
+        Size::S16 => x.wrapping_mul(0x0001_0001_0001_0001),
+        Size::S32 => x | (x << 32),
+        Size::S64 => x,
+    }
+}
+
+/// One lane's bytes as an integer (little-endian guest layout).
+fn lane_bytes(bytes: &[u8], size: Size) -> u64 {
+    match size {
+        Size::S8 => u64::from(bytes[0]),
+        Size::S16 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+        Size::S32 => u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        Size::S64 => u64::from_le_bytes(bytes.try_into().expect("8 bytes")),
+    }
+}
+
+/// Store one lane's low bytes.
+fn put_lane_bytes(out: &mut [u8], x: u64, size: Size) {
+    match size {
+        Size::S8 => out[0] = x as u8,
+        Size::S16 => out[..2].copy_from_slice(&(x as u16).to_le_bytes()),
+        Size::S32 => out[..4].copy_from_slice(&(x as u32).to_le_bytes()),
+        Size::S64 => out[..8].copy_from_slice(&x.to_le_bytes()),
+    }
 }
 
 fn read_element(mem: &GuestMemory, addr: u32, size: Size) -> Result<u64, u32> {
@@ -886,6 +1010,556 @@ fn shift_signed(x: u64, size: Size, unsigned: bool, amount: i32, round: bool) ->
 }
 
 #[allow(clippy::too_many_arguments)]
+// ---- x86-64 fast paths -----------------------------------------------------------------------
+//
+// Lowering patterns follow Dynarmic's public x86-64 vector emitter (BSD-3-Clause):
+// three-register NEON ops become packed SSE ops lane-for-lane, with explicit
+// flush/NaN canonicalization where the scalar semantics demand it (the
+// STANDARD_FPSCR has FZ+DN set, so denormals flush and NaN results are the
+// default QNaN). FMA is never fused: NEON VMLA rounds the product first,
+// exactly like Dynarmic's non-unsafe mode. Anything not handled here returns
+// false and the scalar lane loop below runs unchanged.
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Feat {
+    Scalar,
+    Sse2,
+    SsSe3,
+    Sse41,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn feat() -> Feat {
+    static F: std::sync::OnceLock<Feat> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        use std::arch::is_x86_feature_detected as has;
+        if has!("sse4.1") {
+            Feat::Sse41
+        } else if has!("ssse3") {
+            Feat::SsSe3
+        } else if has!("sse2") {
+            Feat::Sse2
+        } else {
+            Feat::Scalar
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn load128(cpu: &Cpu, first: u8, q: bool) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let p = unsafe { cpu.d.as_ptr().add((first & 31) as usize) }.cast::<__m128i>();
+    unsafe {
+        if q {
+            _mm_loadu_si128(p)
+        } else {
+            _mm_loadl_epi64(p)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn store128(cpu: &mut Cpu, first: u8, q: bool, v: std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let p = unsafe { cpu.d.as_mut_ptr().add((first & 31) as usize) }.cast::<__m128i>();
+    unsafe {
+        if q {
+            _mm_storeu_si128(p, v);
+        } else {
+            _mm_storel_epi64(p, v);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+/// Flush denormal magnitudes to signed zero (FZ), lanes otherwise untouched.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn flush_ps(x: __m128) -> __m128 {
+    unsafe {
+        let sign = _mm_set1_ps(-0.0);
+        let tiny = _mm_cmplt_ps(_mm_andnot_ps(sign, x), _mm_set1_ps(f32::from_bits(0x0080_0000)));
+        let xi = _mm_castps_si128(x);
+        let ti = _mm_castps_si128(tiny);
+        _mm_castsi128_ps(_mm_or_si128(
+            _mm_andnot_si128(ti, xi),
+            _mm_and_si128(ti, _mm_and_si128(xi, _mm_castps_si128(sign))),
+        ))
+    }
+}
+
+/// Replace lanes selected by `nan` (an integer mask) with the default QNaN (DN).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn canon_ps(x: __m128, nan: __m128i) -> __m128 {
+    unsafe {
+        let dnan = _mm_set1_epi32(0x7FC0_0000u32 as i32);
+        _mm_castsi128_ps(_mm_or_si128(
+            _mm_andnot_si128(nan, _mm_castps_si128(x)),
+            _mm_and_si128(nan, dnan),
+        ))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn nan_mask_ps(x: __m128) -> __m128i {
+    unsafe { _mm_castps_si128(_mm_cmpunord_ps(x, x)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn float3(cpu: &mut Cpu, op: Bin3, q: bool, d: u8, n: u8, m: u8) {
+    unsafe {
+        let a0 = _mm_castsi128_ps(load128(cpu, n, q));
+        let a = flush_ps(a0);
+        let mut nan = nan_mask_ps(a0);
+        let r = match op {
+            Bin3::Vaddf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let r = _mm_add_ps(a, flush_ps(b0));
+                canon_ps(flush_ps(r), _mm_or_si128(nan, nan_mask_ps(r)))
+            }
+            Bin3::Vsubf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let r = _mm_sub_ps(a, flush_ps(b0));
+                canon_ps(flush_ps(r), _mm_or_si128(nan, nan_mask_ps(r)))
+            }
+            Bin3::Vmulf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let r = _mm_mul_ps(a, flush_ps(b0));
+                canon_ps(flush_ps(r), _mm_or_si128(nan, nan_mask_ps(r)))
+            }
+            Bin3::Vmlaf | Bin3::Vmlsf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let p = _mm_mul_ps(a, flush_ps(b0));
+                nan = _mm_or_si128(nan, nan_mask_ps(p));
+                let p = canon_ps(flush_ps(p), nan);
+                let d0 = _mm_castsi128_ps(load128(cpu, d, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(d0));
+                let old = flush_ps(d0);
+                let r = if op == Bin3::Vmlaf {
+                    _mm_add_ps(old, p)
+                } else {
+                    _mm_sub_ps(old, p)
+                };
+                canon_ps(flush_ps(r), _mm_or_si128(nan, nan_mask_ps(r)))
+            }
+            Bin3::Vabdf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let r = _mm_sub_ps(a, flush_ps(b0));
+                let r = canon_ps(flush_ps(r), _mm_or_si128(nan, nan_mask_ps(r)));
+                _mm_andnot_ps(_mm_set1_ps(-0.0), r)
+            }
+            Bin3::Vmaxf | Bin3::Vminf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let b = flush_ps(b0);
+                let r = if op == Bin3::Vmaxf {
+                    _mm_max_ps(a, b)
+                } else {
+                    _mm_min_ps(a, b)
+                };
+                // Both-zero lanes take the sign AND (max) / OR (min) of the inputs.
+                let zero = _mm_setzero_ps();
+                let both_zero = _mm_and_ps(_mm_cmpeq_ps(a, zero), _mm_cmpeq_ps(b, zero));
+                let sign_fix = if op == Bin3::Vmaxf {
+                    _mm_and_ps(a, b)
+                } else {
+                    _mm_or_ps(a, b)
+                };
+                let r = _mm_castsi128_ps(_mm_or_si128(
+                    _mm_andnot_si128(_mm_castps_si128(both_zero), _mm_castps_si128(r)),
+                    _mm_and_si128(_mm_castps_si128(both_zero), _mm_castps_si128(sign_fix)),
+                ));
+                canon_ps(r, nan)
+            }
+            Bin3::Vceqf | Bin3::Vcgef | Bin3::Vcgtf => {
+                let b = flush_ps(_mm_castsi128_ps(load128(cpu, m, q)));
+                match op {
+                    Bin3::Vceqf => _mm_cmpeq_ps(a, b),
+                    Bin3::Vcgtf => _mm_cmpgt_ps(a, b),
+                    _ => _mm_cmple_ps(b, a),
+                }
+            }
+            Bin3::Vacgef | Bin3::Vacgtf => {
+                let sign = _mm_set1_ps(-0.0);
+                let b = flush_ps(_mm_castsi128_ps(load128(cpu, m, q)));
+                let (a, b) = (_mm_andnot_ps(sign, a), _mm_andnot_ps(sign, b));
+                if op == Bin3::Vacgtf {
+                    _mm_cmpgt_ps(a, b)
+                } else {
+                    _mm_cmple_ps(b, a)
+                }
+            }
+            Bin3::Vrecpsf | Bin3::Vrsqrtsf => {
+                let b0 = _mm_castsi128_ps(load128(cpu, m, q));
+                nan = _mm_or_si128(nan, nan_mask_ps(b0));
+                let b = flush_ps(b0);
+                // inf * 0 lanes take the constant (2 or 3/2), as in `step`.
+                let absmask = _mm_set1_ps(f32::from_bits(0x7FFF_FFFF));
+                let inf = _mm_set1_ps(f32::INFINITY);
+                let a_inf = _mm_cmpeq_ps(_mm_andnot_ps(_mm_set1_ps(-0.0), a), inf);
+                let b_inf = _mm_cmpeq_ps(_mm_andnot_ps(_mm_set1_ps(-0.0), b), inf);
+                let a_zero = _mm_cmpeq_ps(a, _mm_setzero_ps());
+                let b_zero = _mm_cmpeq_ps(b, _mm_setzero_ps());
+                let _ = absmask;
+                let inf_zero = _mm_or_ps(_mm_and_ps(a_inf, b_zero), _mm_and_ps(b_inf, a_zero));
+                let p = _mm_mul_ps(a, b);
+                nan = _mm_or_si128(nan, nan_mask_ps(p));
+                let p = canon_ps(flush_ps(p), nan);
+                let (constant, halve) = if op == Bin3::Vrecpsf {
+                    (2.0f32, false)
+                } else {
+                    (3.0f32, true)
+                };
+                let diff = _mm_sub_ps(_mm_set1_ps(constant), p);
+                let r = if halve {
+                    _mm_mul_ps(diff, _mm_set1_ps(0.5))
+                } else {
+                    diff
+                };
+                let r = canon_ps(flush_ps(r), _mm_or_si128(nan, nan_mask_ps(r)));
+                let c = _mm_set1_ps(if halve { 1.5 } else { 2.0 });
+                _mm_castsi128_ps(_mm_or_si128(_mm_andnot_si128(_mm_castps_si128(inf_zero), _mm_castps_si128(r)), _mm_and_si128(_mm_castps_si128(inf_zero), _mm_castps_si128(c))))
+            }
+            _ => unreachable!("float3 op"),
+        };
+        store128(cpu, d, q, _mm_castps_si128(r));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn mullo32(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_mullo_epi32(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn pmaxsb8(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_max_epi8(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn pminsb8(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_min_epi8(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn max32(a: __m128i, b: __m128i, unsigned: bool) -> __m128i {
+    unsafe {
+        if unsigned {
+            _mm_max_epu32(a, b)
+        } else {
+            _mm_max_epi32(a, b)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn min32(a: __m128i, b: __m128i, unsigned: bool) -> __m128i {
+    unsafe {
+        if unsigned {
+            _mm_min_epu32(a, b)
+        } else {
+            _mm_min_epi32(a, b)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn mulhrs16(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_mulhrs_epi16(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn maxu16(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_max_epu16(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn minu16(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_min_epu16(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn maxu32(a: __m128i, b: __m128i) -> __m128i {
+    unsafe { _mm_max_epu32(a, b) }
+}
+
+/// |a − b| per lane (NEON VABD): the subtraction in the greater operand's
+/// direction, so overflow wraps modulo the lane size exactly as specified.
+/// (The max-of-two-wrapped-subtractions shortcut is wrong: the wrapped
+/// subtraction is the large wrong value, not the difference.)
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn vabd128(a: __m128i, b: __m128i, size: Size, unsigned: bool, f: Feat) -> Option<__m128i> {
+    unsafe {
+        let mask = cmp_epi(a, b, size, unsigned, f)?;
+        let (lo, hi) = match size {
+            Size::S8 => (_mm_sub_epi8(a, b), _mm_sub_epi8(b, a)),
+            Size::S16 => (_mm_sub_epi16(a, b), _mm_sub_epi16(b, a)),
+            Size::S32 => (_mm_sub_epi32(a, b), _mm_sub_epi32(b, a)),
+            Size::S64 => return None,
+        };
+        Some(_mm_or_si128(_mm_and_si128(mask, lo), _mm_andnot_si128(mask, hi)))
+    }
+}
+
+/// Signed/unsigned compare with the sign-bit flip for unsigned operands.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn cmp_epi(a: __m128i, b: __m128i, size: Size, unsigned: bool, f: Feat) -> Option<__m128i> {
+    unsafe {
+        let (a, b) = if unsigned {
+            let flip = match size {
+                Size::S8 => _mm_set1_epi8(-128),
+                Size::S16 => _mm_set1_epi16(-32768),
+                _ => _mm_set1_epi32(i32::MIN),
+            };
+            (_mm_xor_si128(a, flip), _mm_xor_si128(b, flip))
+        } else {
+            (a, b)
+        };
+        Some(match size {
+            Size::S8 => _mm_cmpgt_epi8(a, b),
+            Size::S16 => _mm_cmpgt_epi16(a, b),
+            Size::S32 => _mm_cmpgt_epi32(a, b),
+            Size::S64 => return None,
+        })
+    }
+}
+
+/// The x86-64 door into `three`: packed SSE for the common three-register
+/// ops, scalar lane loop for everything else. Returns false when no
+/// fast path applies.
+#[cfg(target_arch = "x86_64")]
+fn three_x86(cpu: &mut Cpu, op: Bin3, size: Size, unsigned: bool, q: bool, d: u8, n: u8, m: u8) -> bool {
+    use Bin3::*;
+    if q && d % 2 == 1 {
+        return false; // odd Q base cannot be a contiguous pair there
+    }
+    let f = feat();
+    if f == Feat::Scalar {
+        return false;
+    }
+    if matches!(
+        op,
+        Vaddf | Vsubf | Vmulf | Vmlaf | Vmlsf | Vabdf | Vmaxf | Vminf | Vceqf | Vcgef | Vcgtf
+            | Vacgef | Vacgtf | Vrecpsf | Vrsqrtsf
+    ) {
+        if size != Size::S32 {
+            return false;
+        }
+        unsafe { float3(cpu, op, q, d, n, m) };
+        return true;
+    }
+    unsafe { int3(cpu, op, size, unsigned, q, d, n, m, f) }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn int3(
+    cpu: &mut Cpu,
+    op: Bin3,
+    size: Size,
+    unsigned: bool,
+    q: bool,
+    d: u8,
+    n: u8,
+    m: u8,
+    f: Feat,
+) -> bool {
+    use Bin3::*;
+    unsafe {
+        let (a, b, old) = (load128(cpu, n, q), load128(cpu, m, q), load128(cpu, d, q));
+        let zero = _mm_setzero_si128();
+        let r: __m128i = match (op, size) {
+            (Vadd, Size::S8) => _mm_add_epi8(a, b),
+            (Vadd, Size::S16) => _mm_add_epi16(a, b),
+            (Vadd, Size::S32) => _mm_add_epi32(a, b),
+            (Vadd, Size::S64) => _mm_add_epi64(a, b),
+            (Vsub, Size::S8) => _mm_sub_epi8(a, b),
+            (Vsub, Size::S16) => _mm_sub_epi16(a, b),
+            (Vsub, Size::S32) => _mm_sub_epi32(a, b),
+            (Vsub, Size::S64) => _mm_sub_epi64(a, b),
+            (Vmul, Size::S16) => _mm_mullo_epi16(a, b),
+            (Vmul, Size::S32) if f == Feat::Sse41 => mullo32(a, b),
+            (Vmul, Size::S8) => {
+                let mask = _mm_set1_epi16(0x00FF);
+                let lo = _mm_and_si128(_mm_mullo_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero)), mask);
+                let hi = _mm_and_si128(_mm_mullo_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero)), mask);
+                _mm_packus_epi16(lo, hi)
+            }
+            (Vmla, Size::S16) => _mm_add_epi16(old, _mm_mullo_epi16(a, b)),
+            (Vmla, Size::S32) if f == Feat::Sse41 => _mm_add_epi32(old, mullo32(a, b)),
+            (Vmls, Size::S16) => _mm_sub_epi16(old, _mm_mullo_epi16(a, b)),
+            (Vmls, Size::S32) if f == Feat::Sse41 => _mm_sub_epi32(old, mullo32(a, b)),
+            (Vmla | Vmls, Size::S8) => {
+                let mask = _mm_set1_epi16(0x00FF);
+                let lo = _mm_and_si128(_mm_mullo_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero)), mask);
+                let hi = _mm_and_si128(_mm_mullo_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero)), mask);
+                let prod = _mm_packus_epi16(lo, hi);
+                if op == Vmla {
+                    _mm_add_epi8(old, prod)
+                } else {
+                    _mm_sub_epi8(old, prod)
+                }
+            }
+            (Vmax, Size::S8) if unsigned => _mm_max_epu8(a, b),
+            (Vmax, Size::S8) if f >= Feat::SsSe3 => pmaxsb8(a, b),
+            (Vmax, Size::S16) if unsigned && f == Feat::Sse41 => maxu16(a, b),
+            (Vmax, Size::S16) if !unsigned => _mm_max_epi16(a, b),
+            (Vmax, Size::S32) if f == Feat::Sse41 => max32(a, b, unsigned),
+            (Vmin, Size::S8) if unsigned => _mm_min_epu8(a, b),
+            (Vmin, Size::S8) if f >= Feat::SsSe3 => pminsb8(a, b),
+            (Vmin, Size::S16) if unsigned && f == Feat::Sse41 => minu16(a, b),
+            (Vmin, Size::S16) if !unsigned => _mm_min_epi16(a, b),
+            (Vmin, Size::S32) if f == Feat::Sse41 => min32(a, b, unsigned),
+            (Vcgt, _) => match cmp_epi(a, b, size, unsigned, f) {
+                Some(v) => v,
+                None => return false,
+            },
+            (Vcge, _) => match cmp_epi(b, a, size, unsigned, f) {
+                // a >= b  ==  NOT (a < b)  ==  (b < a) inverted... use <=: b <= a
+                Some(v) => _mm_xor_si128(v, _mm_set1_epi8(-1)),
+                None => return false,
+            },
+            (Vceq, Size::S8) => _mm_cmpeq_epi8(a, b),
+            (Vceq, Size::S16) => _mm_cmpeq_epi16(a, b),
+            (Vceq, Size::S32) => _mm_cmpeq_epi32(a, b),
+            (Vtst, Size::S8) => _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(a, b), zero), _mm_set1_epi8(-1)),
+            (Vtst, Size::S16) => _mm_xor_si128(_mm_cmpeq_epi16(_mm_and_si128(a, b), zero), _mm_set1_epi16(-1)),
+            (Vtst, Size::S32) => _mm_xor_si128(_mm_cmpeq_epi32(_mm_and_si128(a, b), zero), _mm_set1_epi32(-1)),
+            // Rounding halves: unsigned Vrhadd is exactly the hardware
+            // averaging instruction; Vhadd (and signed Vrhadd) use the
+            // shift-and-correct identity floor((a±b)/2) = (a>>1)+(b>>1)+corr
+            // with corr = (a&b)&1 (Vhadd) or (a|b)&1 (Vrhadd), arithmetic
+            // shifts when signed, logical when unsigned.
+            (Vrhadd, Size::S8) if unsigned => _mm_avg_epu8(a, b),
+            (Vrhadd, Size::S16) if unsigned => _mm_avg_epu16(a, b),
+            (Vhadd, Size::S8) if unsigned => {
+                let one = _mm_set1_epi16(1);
+                let half = |x: __m128i, y: __m128i| {
+                    _mm_add_epi16(
+                        _mm_add_epi16(_mm_srli_epi16::<1>(x), _mm_srli_epi16::<1>(y)),
+                        _mm_and_si128(_mm_and_si128(x, y), one),
+                    )
+                };
+                _mm_packus_epi16(
+                    half(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero)),
+                    half(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero)),
+                )
+            }
+            (Vhadd, Size::S16) if unsigned => {
+                let one = _mm_set1_epi16(1);
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_srli_epi16::<1>(a), _mm_srli_epi16::<1>(b)),
+                    _mm_and_si128(_mm_and_si128(a, b), one),
+                )
+            }
+            (Vhadd, Size::S32) if unsigned => {
+                let one = _mm_set1_epi32(1);
+                _mm_add_epi32(
+                    _mm_add_epi32(_mm_srli_epi32::<1>(a), _mm_srli_epi32::<1>(b)),
+                    _mm_and_si128(_mm_and_si128(a, b), one),
+                )
+            }
+            (Vrhadd, Size::S32) if unsigned => {
+                let one = _mm_set1_epi32(1);
+                _mm_add_epi32(
+                    _mm_add_epi32(_mm_srli_epi32::<1>(a), _mm_srli_epi32::<1>(b)),
+                    _mm_and_si128(_mm_or_si128(a, b), one),
+                )
+            }
+            (Vhadd, Size::S16) => {
+                let one = _mm_set1_epi16(1);
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_srai_epi16::<1>(a), _mm_srai_epi16::<1>(b)),
+                    _mm_and_si128(_mm_and_si128(a, b), one),
+                )
+            }
+            (Vrhadd, Size::S16) => {
+                let one = _mm_set1_epi16(1);
+                _mm_add_epi16(
+                    _mm_add_epi16(_mm_srai_epi16::<1>(a), _mm_srai_epi16::<1>(b)),
+                    _mm_and_si128(_mm_or_si128(a, b), one),
+                )
+            }
+            (Vhadd, Size::S32) => {
+                let one = _mm_set1_epi32(1);
+                _mm_add_epi32(
+                    _mm_add_epi32(_mm_srai_epi32::<1>(a), _mm_srai_epi32::<1>(b)),
+                    _mm_and_si128(_mm_and_si128(a, b), one),
+                )
+            }
+            (Vrhadd, Size::S32) => {
+                let one = _mm_set1_epi32(1);
+                _mm_add_epi32(
+                    _mm_add_epi32(_mm_srai_epi32::<1>(a), _mm_srai_epi32::<1>(b)),
+                    _mm_and_si128(_mm_or_si128(a, b), one),
+                )
+            }
+            (Vhsub, Size::S16) => {
+                let corr = _mm_and_si128(_mm_andnot_si128(a, b), _mm_set1_epi16(1));
+                _mm_sub_epi16(
+                    _mm_sub_epi16(_mm_srai_epi16::<1>(a), _mm_srai_epi16::<1>(b)),
+                    corr,
+                )
+            }
+            (Vhsub, Size::S32) => {
+                let corr = _mm_and_si128(_mm_andnot_si128(a, b), _mm_set1_epi32(1));
+                _mm_sub_epi32(
+                    _mm_sub_epi32(_mm_srai_epi32::<1>(a), _mm_srai_epi32::<1>(b)),
+                    corr,
+                )
+            }
+            (Vabd, _) => match vabd128(a, b, size, unsigned, f) {
+                Some(v) => v,
+                None => return false,
+            },
+            (Vaba, _) => match vabd128(a, b, size, unsigned, f) {
+                Some(v) => match size {
+                    Size::S8 => _mm_add_epi8(old, v),
+                    Size::S16 => _mm_add_epi16(old, v),
+                    Size::S32 => _mm_add_epi32(old, v),
+                    Size::S64 => return false,
+                },
+                None => return false,
+            },
+            (Vqrdmulh, Size::S16) if f >= Feat::SsSe3 => {
+                let min = _mm_set1_epi16(-32768);
+                let sat = _mm_and_si128(_mm_cmpeq_epi16(a, min), _mm_cmpeq_epi16(b, min));
+                let v = mulhrs16(a, b);
+                if _mm_movemask_epi8(sat) != 0 {
+                    set_qc(cpu, true);
+                }
+                v
+            }
+            _ => return false,
+        };
+        store128(cpu, d, q, r);
+        true
+    }
+}
+
 fn three(cpu: &mut Cpu, op: Bin3, size: Size, unsigned: bool, q: bool, d: u8, n: u8, m: u8) {
     use Bin3::*;
     let r = regs(q);
@@ -923,6 +1597,11 @@ fn three(cpu: &mut Cpu, op: Bin3, size: Size, unsigned: bool, q: bool, d: u8, n:
             out = with_lane(out, size, i, x);
         }
         cpu.d[usize::from(d)] = out;
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if three_x86(cpu, op, size, unsigned, q, d, n, m) {
         return;
     }
 
@@ -1056,6 +1735,420 @@ fn poly_mul(a: u64, b: u64, bits: u32) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
+fn shift_x86(
+    cpu: &mut Cpu,
+    op: ShOp,
+    size: Size,
+    unsigned: bool,
+    q: bool,
+    d: u8,
+    m: u8,
+    shift: u32,
+) -> bool {
+    use ShOp::*;
+    let f = feat();
+    if f == Feat::Scalar {
+        return false;
+    }
+    unsafe { shift_x86_inner(cpu, op, size, unsigned, q, d, m, shift, f) }
+}
+
+#[cfg(target_arch = "x86_64")]
+/// Arithmetic epi64 shift by a variable amount, built from epi32 shifts
+/// (there is no SSE2 variable epi64 arithmetic shift; the intrinsic is
+/// AVX-512F's). `s` must be < 64.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn sra_epi64_var(x: __m128i, s: u32) -> __m128i {
+    unsafe {
+        if s == 0 {
+            return x;
+        }
+        let cnt = _mm_set_epi64x(0, s as i64);
+        let lo = _mm_srl_epi32(x, cnt);
+        // Interleave the even dwords of two vectors (result low/high halves
+        // of each epi64 lane live at dwords 0,2 and 1,3 respectively).
+        let interleave = |a: __m128i, b: __m128i| -> __m128i {
+            let m = _mm_setr_epi32(-1, 0, -1, 0);
+            _mm_or_si128(
+                _mm_and_si128(a, m),
+                _mm_bslli_si128::<4>(_mm_and_si128(b, m)),
+            )
+        };
+        if s < 32 {
+            // Low dword of each lane: logical shift plus bits crossed from
+            // the high dword (shuffled down). High dword: arithmetic shift
+            // of the high dword itself (shuffled down, shifted, even lanes).
+            let cross = _mm_sll_epi32(
+                _mm_shuffle_epi32::<0xF5>(x),
+                _mm_set_epi64x(0, (32 - s) as i64),
+            );
+            let lo32 = _mm_or_si128(lo, cross);
+            let hi32 = _mm_sra_epi32(_mm_shuffle_epi32::<0xF5>(x), cnt);
+            interleave(lo32, hi32)
+        } else {
+            // Every lane is the high dword's arithmetic shift by (s-32),
+            // sign-filled from the high dword's own sign. The shuffle puts
+            // each lane's high dword at the even positions first.
+            let hi_shuf = _mm_shuffle_epi32::<0xF5>(x);
+            let hi = _mm_sra_epi32(hi_shuf, _mm_set_epi64x(0, (s - 32) as i64));
+            let sign = _mm_sra_epi32(hi_shuf, _mm_set_epi64x(0, 31));
+            interleave(hi, sign)
+        }
+    }
+}
+
+/// Rounding right shift via the double-width lanes: the bias addition must
+/// not wrap in the lane's own width (near-max lanes carry into the result),
+/// so S16 lanes shift in epi32 and S32 lanes in epi64, then pack back.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn round_shift_wide(
+    a: __m128i,
+    size: Size,
+    unsigned: bool,
+    shift: u32,
+    bias: u64,
+) -> Option<__m128i> {
+    unsafe {
+        let zero = _mm_setzero_si128();
+        match size {
+            Size::S16 => {
+                let fill = if unsigned {
+                    zero
+                } else {
+                    _mm_cmpgt_epi16(zero, a)
+                };
+                let lo = _mm_add_epi32(
+                    _mm_unpacklo_epi16(a, fill),
+                    _mm_set1_epi32(bias as i32),
+                );
+                let hi = _mm_add_epi32(
+                    _mm_unpackhi_epi16(a, fill),
+                    _mm_set1_epi32(bias as i32),
+                );
+                let cnt = _mm_set_epi64x(0, shift as i64);
+                let (lo, hi) = if unsigned {
+                    (_mm_srl_epi32(lo, cnt), _mm_srl_epi32(hi, cnt))
+                } else {
+                    (_mm_sra_epi32(lo, cnt), _mm_sra_epi32(hi, cnt))
+                };
+                Some(if unsigned {
+                    _mm_packus_epi32(lo, hi)
+                } else {
+                    _mm_packs_epi32(lo, hi)
+                })
+            }
+            Size::S32 => {
+                let fill = if unsigned {
+                    zero
+                } else {
+                    _mm_cmpgt_epi32(zero, a)
+                };
+                let lo = _mm_add_epi64(
+                    _mm_unpacklo_epi32(a, fill),
+                    _mm_set1_epi64x(bias as i64),
+                );
+                let hi = _mm_add_epi64(
+                    _mm_unpackhi_epi32(a, fill),
+                    _mm_set1_epi64x(bias as i64),
+                );
+                let (lo, hi) = if unsigned {
+                    let cnt = _mm_set_epi64x(0, shift as i64);
+                    (_mm_srl_epi64(lo, cnt), _mm_srl_epi64(hi, cnt))
+                } else {
+                    (sra_epi64_var(lo, shift), sra_epi64_var(hi, shift))
+                };
+                let lo32 = _mm_shuffle_epi32::<0x08>(lo);
+                let hi32 = _mm_shuffle_epi32::<0x08>(hi);
+                Some(_mm_unpacklo_epi64(lo32, hi32))
+            }
+            _ => None,
+        }
+    }
+}
+
+unsafe fn shift_x86_inner(
+    cpu: &mut Cpu,
+    op: ShOp,
+    size: Size,
+    unsigned: bool,
+    q: bool,
+    d: u8,
+    m: u8,
+    shift: u32,
+    f: Feat,
+) -> bool {
+    use ShOp::*;
+    unsafe {
+        match op {
+            Vshrn | Vrshrn => {
+                let wide = size.double();
+                if shift > wide.bits() {
+                    return false;
+                }
+                let src = load128(cpu, m, true);
+                let biased = if op == Vrshrn && shift > 0 {
+                    match wide {
+                        Size::S16 => _mm_add_epi16(src, _mm_set1_epi16((1u32 << (shift - 1)) as i16)),
+                        Size::S32 => _mm_add_epi32(src, _mm_set1_epi32((1u32 << (shift - 1)) as i32)),
+                        _ => return false,
+                    }
+                } else {
+                    src
+                };
+                let shifted = match wide {
+                    Size::S16 => _mm_srl_epi16(biased, _mm_set_epi64x(0, shift as i64)),
+                    Size::S32 => _mm_srl_epi32(biased, _mm_set_epi64x(0, shift as i64)),
+                    _ => return false,
+                };
+                let packed = match size {
+                    Size::S8 => _mm_packus_epi16(
+                        _mm_and_si128(shifted, _mm_set1_epi16(0x00FF)),
+                        _mm_setzero_si128(),
+                    ),
+                    Size::S16 => {
+                        if f != Feat::Sse41 {
+                            return false;
+                        }
+                        _mm_packus_epi32(
+                            _mm_and_si128(shifted, _mm_set1_epi32(0x0000_FFFF)),
+                            _mm_and_si128(shifted, _mm_set1_epi32(0x0000_FFFF)),
+                        )
+                    }
+                    _ => return false,
+                };
+                store128(cpu, d, false, packed);
+                true
+            }
+            Vshll => {
+                let wide = size.double();
+                let src = load128(cpu, m, false);
+                let ext = match extend128(src, size, unsigned) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                if shift >= wide.bits() {
+                    store128(cpu, d, true, _mm_setzero_si128());
+                    return true;
+                }
+                let r = match wide {
+                    Size::S16 => _mm_sll_epi16(ext, _mm_set_epi64x(0, shift as i64)),
+                    Size::S32 => _mm_sll_epi32(ext, _mm_set_epi64x(0, shift as i64)),
+                    Size::S64 => _mm_sll_epi64(ext, _mm_set1_epi64x(shift as i64)),
+                    Size::S8 => unreachable!("wide is never S8"),
+                };
+                store128(cpu, d, true, r);
+                true
+            }
+            Vshr | Vrshr | Vsra | Vrsra | VshlImm | Vsli | Vsri => {
+                let bits = size.bits();
+                if shift > bits || (size == Size::S64 && shift >= 63) {
+                    return false;
+                }
+                if matches!(op, Vsli | Vsri) && shift >= bits {
+                    return false;
+                }
+                let a = load128(cpu, m, q);
+                let old = load128(cpu, d, q);
+                let rounding = matches!(op, Vrshr | Vrsra);
+                let bias = if rounding && shift > 0 {
+                    1u64 << (shift - 1)
+                } else {
+                    0
+                };
+                if rounding && size == Size::S64 {
+                    return false; // bias would wrap in-lane; scalar widens
+                }
+                if rounding && shift > 0 && matches!(size, Size::S16 | Size::S32) {
+                    if f != Feat::Sse41 {
+                        return false;
+                    }
+                    let Some(packed) = round_shift_wide(a, size, unsigned, shift, bias) else {
+                        return false;
+                    };
+                    let r = if matches!(op, Vsra | Vrsra) {
+                        match size {
+                            Size::S16 => _mm_add_epi16(old, packed),
+                            _ => _mm_add_epi32(old, packed),
+                        }
+                    } else {
+                        packed
+                    };
+                    store128(cpu, d, q, r);
+                    return true;
+                }
+                // Shift in the lane's own width (bytes go through words).
+                let shifted: __m128i = match size {
+                    Size::S8 => {
+                        let signfill = if unsigned {
+                            _mm_setzero_si128()
+                        } else {
+                            _mm_cmpgt_epi8(_mm_setzero_si128(), a)
+                        };
+                        let lo = _mm_unpacklo_epi8(a, signfill);
+                        let hi = _mm_unpackhi_epi8(a, signfill);
+                        let sh = |x: __m128i| -> __m128i {
+                            if op == VshlImm || op == Vsli {
+                                _mm_sll_epi16(x, _mm_set_epi64x(0, shift as i64))
+                            } else if unsigned {
+                                let b = _mm_add_epi16(x, _mm_set1_epi16(bias as i16));
+                                _mm_srl_epi16(b, _mm_set_epi64x(0, shift as i64))
+                            } else {
+                                let b = _mm_add_epi16(x, _mm_set1_epi16(bias as i16));
+                                _mm_sra_epi16(b, _mm_set_epi64x(0, shift as i64))
+                            }
+                        };
+                        match op {
+                            VshlImm => _mm_packus_epi16(
+                                _mm_and_si128(sh(lo), _mm_set1_epi16(0x00FF)),
+                                _mm_and_si128(sh(hi), _mm_set1_epi16(0x00FF)),
+                            ),
+                            Vsli => {
+                                let inserted = ((size.mask() << shift) & size.mask()) as i16;
+                                let mask = _mm_set1_epi16(inserted);
+                                let oldlo = _mm_unpacklo_epi8(old, _mm_setzero_si128());
+                                let oldhi = _mm_unpackhi_epi8(old, _mm_setzero_si128());
+                                _mm_packus_epi16(
+                                    _mm_or_si128(
+                                        _mm_andnot_si128(mask, oldlo),
+                                        _mm_and_si128(mask, sh(lo)),
+                                    ),
+                                    _mm_or_si128(
+                                        _mm_andnot_si128(mask, oldhi),
+                                        _mm_and_si128(mask, sh(hi)),
+                                    ),
+                                )
+                            }
+                            Vsri => {
+                                let kept = (!(size.mask() >> shift)) as u8;
+                                let keptv = _mm_set1_epi8(kept as i8);
+                                let s = _mm_packus_epi16(
+                                    _mm_srli_epi16::<0>(sh(lo)),
+                                    _mm_srli_epi16::<0>(sh(hi)),
+                                );
+                                _mm_or_si128(_mm_and_si128(old, keptv), _mm_andnot_si128(keptv, s))
+                            }
+                            _ => {
+                                // Right shifts / accumulating shifts, S8: the
+                                // shifted words pack straight back to bytes.
+                                let s = if unsigned {
+                                    _mm_packus_epi16(sh(lo), sh(hi))
+                                } else {
+                                    _mm_packs_epi16(sh(lo), sh(hi))
+                                };
+                                if matches!(op, Vsra | Vrsra) {
+                                    _mm_add_epi8(old, s)
+                                } else {
+                                    s
+                                }
+                            }
+                        }
+                    }
+                    Size::S16 => {
+                        let sh = |x: __m128i| -> __m128i {
+                            if op == VshlImm || op == Vsli {
+                                _mm_sll_epi16(x, _mm_set_epi64x(0, shift as i64))
+                            } else if unsigned {
+                                _mm_srl_epi16(
+                                    _mm_add_epi16(x, _mm_set1_epi16(bias as i16)),
+                                    _mm_set_epi64x(0, shift as i64),
+                                )
+                            } else {
+                                _mm_sra_epi16(
+                                    _mm_add_epi16(x, _mm_set1_epi16(bias as i16)),
+                                    _mm_set_epi64x(0, shift as i64),
+                                )
+                            }
+                        };
+                        match op {
+                            Vsli => {
+                                let mask = _mm_set1_epi16(((size.mask() << shift) & size.mask()) as i16);
+                                _mm_or_si128(_mm_andnot_si128(mask, old), _mm_and_si128(mask, sh(a)))
+                            }
+                            Vsri => {
+                                let kept = _mm_set1_epi16((!(size.mask() >> shift)) as i16);
+                                let s = _mm_srl_epi16(a, _mm_set_epi64x(0, shift as i64));
+                                _mm_or_si128(_mm_and_si128(old, kept), _mm_andnot_si128(kept, s))
+                            }
+                            Vsra | Vrsra => _mm_add_epi16(old, sh(a)),
+                            _ => sh(a),
+                        }
+                    }
+                    Size::S32 => {
+                        let sh = |x: __m128i| -> __m128i {
+                            if op == VshlImm || op == Vsli {
+                                _mm_sll_epi32(x, _mm_set_epi64x(0, shift as i64))
+                            } else if unsigned {
+                                _mm_srl_epi32(
+                                    _mm_add_epi32(x, _mm_set1_epi32(bias as i32)),
+                                    _mm_set_epi64x(0, shift as i64),
+                                )
+                            } else {
+                                _mm_sra_epi32(
+                                    _mm_add_epi32(x, _mm_set1_epi32(bias as i32)),
+                                    _mm_set_epi64x(0, shift as i64),
+                                )
+                            }
+                        };
+                        match op {
+                            Vsli => {
+                                let mask = _mm_set1_epi32(((size.mask() << shift) & size.mask()) as i32);
+                                _mm_or_si128(_mm_andnot_si128(mask, old), _mm_and_si128(mask, sh(a)))
+                            }
+                            Vsri => {
+                                let kept = _mm_set1_epi32((!(size.mask() >> shift)) as i32);
+                                let s = _mm_srl_epi32(a, _mm_set_epi64x(0, shift as i64));
+                                _mm_or_si128(_mm_and_si128(old, kept), _mm_andnot_si128(kept, s))
+                            }
+                            Vsra | Vrsra => _mm_add_epi32(old, sh(a)),
+                            _ => sh(a),
+                        }
+                    }
+                    Size::S64 => {
+                        // No SSE2 variable arithmetic shift for 64-bit lanes
+                        // (the intrinsic is AVX-512F's); scalar handles it.
+                        if !unsigned && !matches!(op, VshlImm | Vsli) {
+                            return false;
+                        }
+                        let sh = |x: __m128i| -> __m128i {
+                            if op == VshlImm || op == Vsli {
+                                _mm_sll_epi64(x, _mm_set1_epi64x(shift as i64))
+                            } else if unsigned {
+                                _mm_srl_epi64(
+                                    _mm_add_epi64(x, _mm_set1_epi64x(bias as i64)),
+                                    _mm_set1_epi64x(shift as i64),
+                                )
+                            } else {
+                                _mm_sra_epi64(
+                                    _mm_add_epi64(x, _mm_set1_epi64x(bias as i64)),
+                                    _mm_set1_epi64x(shift as i64),
+                                )
+                            }
+                        };
+                        match op {
+                            Vsli => {
+                                let mask = _mm_set1_epi64x(((size.mask() << shift) & size.mask()) as i64);
+                                _mm_or_si128(_mm_andnot_si128(mask, old), _mm_and_si128(mask, sh(a)))
+                            }
+                            Vsri => {
+                                let kept = _mm_set1_epi64x((!(size.mask() >> shift)) as i64);
+                                let s = _mm_srl_epi64(a, _mm_set1_epi64x(shift as i64));
+                                _mm_or_si128(_mm_and_si128(old, kept), _mm_andnot_si128(kept, s))
+                            }
+                            Vsra | Vrsra => _mm_add_epi64(old, sh(a)),
+                            _ => sh(a),
+                        }
+                    }
+                };
+                store128(cpu, d, q, shifted);
+                true
+            }
+        }
+    }
+}
+
 fn shift_op(
     cpu: &mut Cpu,
     op: ShOp,
@@ -1067,6 +2160,10 @@ fn shift_op(
     shift: u32,
 ) {
     use ShOp::*;
+    #[cfg(target_arch = "x86_64")]
+    if shift_x86(cpu, op, size, unsigned, q, d, m, shift) {
+        return;
+    }
     match op {
         Vshrn | Vrshrn => {
             // Q m (wide elements) to D d (narrow elements of `size`).
@@ -1130,7 +2227,167 @@ fn shift_op(
     }
 }
 
+/// Extend a D-register's narrow lanes to wide lanes in an `__m128i`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn extend128(src: __m128i, size: Size, unsigned: bool) -> Option<__m128i> {
+    unsafe {
+        let zero = _mm_setzero_si128();
+        Some(match size {
+            // SSE2 spelling of pmovsx/zx via unpack with a sign/zero mask.
+            Size::S8 => {
+                let fill = if unsigned {
+                    zero
+                } else {
+                    _mm_cmpgt_epi8(zero, src)
+                };
+                _mm_unpacklo_epi8(src, fill)
+            }
+            Size::S16 => {
+                let fill = if unsigned {
+                    zero
+                } else {
+                    _mm_cmpgt_epi16(zero, src)
+                };
+                _mm_unpacklo_epi16(src, fill)
+            }
+            Size::S32 => {
+                let fill = if unsigned {
+                    zero
+                } else {
+                    _mm_cmpgt_epi32(zero, src)
+                };
+                _mm_unpacklo_epi32(src, fill)
+            }
+            Size::S64 => return None,
+        })
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn long_x86(cpu: &mut Cpu, op: Long3, size: Size, unsigned: bool, d: u8, n: u8, m: u8) -> bool {
+    use Long3::*;
+    let f = feat();
+    if f == Feat::Scalar {
+        return false;
+    }
+    unsafe { long_x86_inner(cpu, op, size, unsigned, d, n, m, f) }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn long_x86_inner(
+    cpu: &mut Cpu,
+    op: Long3,
+    size: Size,
+    unsigned: bool,
+    d: u8,
+    n: u8,
+    m: u8,
+    f: Feat,
+) -> bool {
+    use Long3::*;
+    unsafe {
+        // Narrowing: Q wide operands to one D of narrow lanes (high halves).
+        if matches!(op, Vaddhn | Vraddhn | Vsubhn | Vrsubhn) {
+            let a = load128(cpu, n, true);
+            let b = load128(cpu, m, true);
+            let round = matches!(op, Vraddhn | Vrsubhn);
+            let bias_bits = size.bits() - 1;
+            let shifted = match size {
+                Size::S8 => {
+                    let mut s = if matches!(op, Vaddhn | Vraddhn) {
+                        _mm_add_epi16(a, b)
+                    } else {
+                        _mm_sub_epi16(a, b)
+                    };
+                    if round {
+                        s = _mm_add_epi16(s, _mm_set1_epi16((1i32 << bias_bits) as i16));
+                    }
+                    _mm_srli_epi16::<8>(s)
+                }
+                Size::S16 => {
+                    let mut s = if matches!(op, Vaddhn | Vraddhn) {
+                        _mm_add_epi32(a, b)
+                    } else {
+                        _mm_sub_epi32(a, b)
+                    };
+                    if round {
+                        s = _mm_add_epi32(s, _mm_set1_epi32((1i32 << bias_bits) as i32));
+                    }
+                    _mm_srli_epi32::<16>(s)
+                }
+                _ => return false,
+            };
+            let packed = match size {
+                Size::S8 => _mm_packus_epi16(shifted, _mm_setzero_si128()),
+                Size::S16 => {
+                    if f != Feat::Sse41 {
+                        return false;
+                    }
+                    _mm_packus_epi32(shifted, shifted)
+                }
+                _ => return false,
+            };
+            store128(cpu, d, false, packed);
+            return true;
+        }
+        let wide_n = matches!(op, Vaddw | Vsubw);
+        let a_narrow = load128(cpu, n, false);
+        let b_narrow = load128(cpu, m, false);
+        let a = if wide_n {
+            load128(cpu, n, true)
+        } else {
+            match extend128(a_narrow, size, unsigned) {
+                Some(v) => v,
+                None => return false,
+            }
+        };
+        let b = match extend128(b_narrow, size, unsigned) {
+            Some(v) => v,
+            None => return false,
+        };
+        let old = load128(cpu, d, true);
+        let r = match (op, size) {
+            (Vaddl | Vaddw, Size::S8) => _mm_add_epi16(a, b),
+            (Vaddl | Vaddw, Size::S16) => _mm_add_epi32(a, b),
+            (Vaddl | Vaddw, Size::S32) => _mm_add_epi64(a, b),
+            (Vsubl | Vsubw, Size::S8) => _mm_sub_epi16(a, b),
+            (Vsubl | Vsubw, Size::S16) => _mm_sub_epi32(a, b),
+            (Vsubl | Vsubw, Size::S32) => _mm_sub_epi64(a, b),
+            (Vmull, Size::S8) => _mm_mullo_epi16(a, b),
+            (Vmull, Size::S16) if f == Feat::Sse41 => mullo32(a, b),
+            (Vmull, Size::S32) if unsigned => _mm_mul_epu32(a, b),
+            (Vmlal, Size::S8) => _mm_add_epi16(old, _mm_mullo_epi16(a, b)),
+            (Vmlal, Size::S16) if f == Feat::Sse41 => _mm_add_epi32(old, mullo32(a, b)),
+            (Vmlal, Size::S32) if unsigned => _mm_add_epi64(old, _mm_mul_epu32(a, b)),
+            (Vmlsl, Size::S8) => _mm_sub_epi16(old, _mm_mullo_epi16(a, b)),
+            (Vmlsl, Size::S16) if f == Feat::Sse41 => _mm_sub_epi32(old, mullo32(a, b)),
+            (Vmlsl, Size::S32) if unsigned => _mm_sub_epi64(old, _mm_mul_epu32(a, b)),
+            (Vabdl, _) => match vabd128(a, b, size.double(), unsigned, f) {
+                Some(v) => v,
+                None => return false,
+            },
+            (Vabal, _) => match vabd128(a, b, size.double(), unsigned, f) {
+                Some(v) => match size {
+                    Size::S8 => _mm_add_epi16(old, v),
+                    Size::S16 => _mm_add_epi32(old, v),
+                    Size::S32 => _mm_add_epi64(old, v),
+                    Size::S64 => return false,
+                },
+                None => return false,
+            },
+            _ => return false,
+        };
+        store128(cpu, d, true, r);
+        true
+    }
+}
+
 fn long_op(cpu: &mut Cpu, op: Long3, size: Size, unsigned: bool, d: u8, n: u8, m: u8) {
+    #[cfg(target_arch = "x86_64")]
+    if long_x86(cpu, op, size, unsigned, d, n, m) {
+        return;
+    }
     use Long3::*;
     let wide = size.double();
     let narrow_out = matches!(op, Vaddhn | Vraddhn | Vsubhn | Vrsubhn);
@@ -1247,8 +2504,249 @@ fn scalar_op(
     write(cpu, d, &out[..usize::from(r)]);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn pabs8(a: __m128i) -> __m128i {
+    unsafe { _mm_abs_epi8(a) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn ext8_16(a: __m128i) -> __m128i {
+    unsafe { _mm_cvtepi8_epi16(a) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn ext16_32(a: __m128i) -> __m128i {
+    unsafe { _mm_cvtepi16_epi32(a) }
+}
+
+/// Saturation report for a pack: any lane whose source value did not survive.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn pack_saturated_epi16(src: __m128i, packed_ext: __m128i) -> bool {
+    unsafe { _mm_movemask_epi8(_mm_cmpeq_epi16(src, packed_ext)) != 0xFFFF }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn misc_x86(cpu: &mut Cpu, op: Misc2, size: Size, unsigned: bool, q: bool, d: u8, m: u8) -> bool {
+    use Misc2::*;
+    let f = feat();
+    if f == Feat::Scalar {
+        return false;
+    }
+    unsafe { misc_x86_inner(cpu, op, size, unsigned, q, d, m, f) }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn misc_x86_inner(
+    cpu: &mut Cpu,
+    op: Misc2,
+    size: Size,
+    unsigned: bool,
+    q: bool,
+    d: u8,
+    m: u8,
+    f: Feat,
+) -> bool {
+    use Misc2::*;
+    unsafe {
+        // Narrowing moves live in misc's early arm: Q wide source to D dest.
+        if matches!(op, Vmovn | Vqmovn | Vqmovun) {
+            let src = load128(cpu, m, true);
+            let (packed, saturated) = match (op, size) {
+                (Vmovn, Size::S8) => {
+                    let masked = _mm_and_si128(src, _mm_set1_epi16(0x00FF));
+                    (_mm_packus_epi16(masked, _mm_setzero_si128()), false)
+                }
+                (Vmovn, Size::S16) if f == Feat::Sse41 => {
+                    let masked = _mm_and_si128(src, _mm_set1_epi32(0x0000_FFFF));
+                    (_mm_packus_epi32(masked, masked), false)
+                }
+                (Vmovn, Size::S32) => (_mm_shuffle_epi32::<0x08>(src), false),
+                (Vqmovn, Size::S8) if f == Feat::Sse41 => {
+                    let packed = _mm_packs_epi16(src, src);
+                    let ext = ext8_16(packed);
+                    (packed, pack_saturated_epi16(src, ext))
+                }
+                (Vqmovn, Size::S16) if f == Feat::Sse41 => {
+                    let packed = _mm_packs_epi32(src, src);
+                    let ext = ext16_32(packed);
+                    let sat = _mm_movemask_epi8(_mm_cmpeq_epi32(src, ext)) != 0xFFFF;
+                    (packed, sat)
+                }
+                (Vqmovun, Size::S8) => {
+                    let packed = _mm_packus_epi16(src, _mm_setzero_si128());
+                    let sat = _mm_movemask_epi8(_mm_or_si128(
+                        _mm_cmpgt_epi16(src, _mm_set1_epi16(255)),
+                        _mm_cmpgt_epi16(_mm_setzero_si128(), src),
+                    )) != 0;
+                    (packed, sat)
+                }
+                (Vqmovun, Size::S16) if f == Feat::Sse41 => {
+                    let packed = _mm_packus_epi32(src, src);
+                    let sat = _mm_movemask_epi8(_mm_or_si128(
+                        _mm_cmpgt_epi32(src, _mm_set1_epi32(65535)),
+                        _mm_cmpgt_epi32(_mm_setzero_si128(), src),
+                    )) != 0;
+                    (packed, sat)
+                }
+                _ => return false,
+            };
+            store128(cpu, d, false, packed);
+            set_qc(cpu, saturated);
+            return true;
+        }
+        if matches!(op, Vswp | Vtrn | Vuzp | Vzip | VshllMax | Vcls | Vclz | Vrecpef | Vrecpeu | VcvtSf | VcvtUf | Vqmovn | Vqmovun | Vmovn) {
+            return false;
+        }
+        let a = load128(cpu, m, q);
+        let zero = _mm_setzero_si128();
+        let ones8 = _mm_set1_epi8(-1);
+        let r = match (op, size) {
+            (Vabs, Size::S8) if f >= Feat::SsSe3 => pabs8(a),
+            (Vabs, Size::S16) => _mm_abs_epi16(a),
+            (Vabs, Size::S32) => _mm_abs_epi32(a),
+            (Vneg, Size::S8) => _mm_sub_epi8(zero, a),
+            (Vneg, Size::S16) => _mm_sub_epi16(zero, a),
+            (Vneg, Size::S32) => _mm_sub_epi32(zero, a),
+            (Vneg, Size::S64) => _mm_sub_epi64(zero, a),
+            (Vqabs | Vqneg, _) => {
+                let min = match size {
+                    Size::S8 => _mm_set1_epi8(-128),
+                    Size::S16 => _mm_set1_epi16(-32768),
+                    Size::S32 => _mm_set1_epi32(i32::MIN),
+                    Size::S64 => return false,
+                };
+                let max = match size {
+                    Size::S8 => _mm_set1_epi8(127),
+                    Size::S16 => _mm_set1_epi16(32767),
+                    _ => _mm_set1_epi32(i32::MAX),
+                };
+                let hit = _mm_cmpeq_epi8(a, min);
+                let sat = _mm_movemask_epi8(hit) != 0;
+                let v = if op == Vqabs {
+                    match size {
+                        Size::S8 if f >= Feat::SsSe3 => pabs8(a),
+                        Size::S16 => _mm_abs_epi16(a),
+                        _ => _mm_abs_epi32(a),
+                    }
+                } else {
+                    match size {
+                        Size::S8 => _mm_sub_epi8(zero, a),
+                        Size::S16 => _mm_sub_epi16(zero, a),
+                        _ => _mm_sub_epi32(zero, a),
+                    }
+                };
+                if sat {
+                    set_qc(cpu, true);
+                }
+                _mm_or_si128(_mm_andnot_si128(hit, v), _mm_and_si128(hit, max))
+            }
+            (VcgtZ, _) => match cmp_epi(a, zero, size, unsigned, f) {
+                Some(v) => v,
+                None => return false,
+            },
+            (VcltZ, _) => match cmp_epi(zero, a, size, unsigned, f) {
+                Some(v) => v,
+                None => return false,
+            },
+            (VcgeZ, _) => match cmp_epi(zero, a, size, unsigned, f) {
+                Some(v) => _mm_xor_si128(v, ones8),
+                None => return false,
+            },
+            (VcleZ, _) => match cmp_epi(a, zero, size, unsigned, f) {
+                Some(v) => _mm_xor_si128(v, ones8),
+                None => return false,
+            },
+            (VceqZ, Size::S8) => _mm_cmpeq_epi8(a, zero),
+            (VceqZ, Size::S16) => _mm_cmpeq_epi16(a, zero),
+            (VceqZ, Size::S32) => _mm_cmpeq_epi32(a, zero),
+            (Vabsf, Size::S32) => _mm_castps_si128(_mm_andnot_ps(_mm_set1_ps(-0.0), _mm_castsi128_ps(a))),
+            (Vnegf, Size::S32) => _mm_castps_si128(_mm_xor_ps(_mm_castsi128_ps(a), _mm_set1_ps(-0.0))),
+            (VcgtZf, Size::S32) => _mm_castps_si128(_mm_cmpgt_ps(flush_ps(_mm_castsi128_ps(a)), _mm_setzero_ps())),
+            (VceqZf, Size::S32) => _mm_castps_si128(_mm_cmpeq_ps(flush_ps(_mm_castsi128_ps(a)), _mm_setzero_ps())),
+            (VcgeZf, Size::S32) => _mm_castps_si128(_mm_cmple_ps(_mm_setzero_ps(), flush_ps(_mm_castsi128_ps(a)))),
+            (VcltZf, Size::S32) => _mm_castps_si128(_mm_cmplt_ps(flush_ps(_mm_castsi128_ps(a)), _mm_setzero_ps())),
+            (VcleZf, Size::S32) => _mm_castps_si128(_mm_cmple_ps(flush_ps(_mm_castsi128_ps(a)), _mm_setzero_ps())),
+            (Vcnt, _) if f >= Feat::SsSe3 => {
+                let lut = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+                let lo = _mm_shuffle_epi8(lut, _mm_and_si128(a, _mm_set1_epi8(0x0F)));
+                let hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(a), _mm_set1_epi8(0x0F)));
+                _mm_add_epi8(lo, hi)
+            }
+            (Vrev64, Size::S8) if f >= Feat::SsSe3 => _mm_shuffle_epi8(
+                a,
+                _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8),
+            ),
+            (Vrev64, Size::S16) if f >= Feat::SsSe3 => _mm_shuffle_epi8(
+                a,
+                _mm_setr_epi8(6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9),
+            ),
+            (Vrev64, Size::S32) if f >= Feat::SsSe3 => _mm_shuffle_epi8(
+                a,
+                _mm_setr_epi8(4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11),
+            ),
+            (Vrev32, Size::S8) if f >= Feat::SsSe3 => _mm_shuffle_epi8(
+                a,
+                _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12),
+            ),
+            (Vrev32, Size::S16) if f >= Feat::SsSe3 => _mm_shuffle_epi8(
+                a,
+                _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13),
+            ),
+            (Vrev16, Size::S8) if f >= Feat::SsSe3 => _mm_shuffle_epi8(
+                a,
+                _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14),
+            ),
+            (Vpaddl | Vpadal, Size::S8) if f >= Feat::SsSe3 => {
+                let fill = if unsigned {
+                    _mm_setzero_si128()
+                } else {
+                    _mm_cmpgt_epi8(zero, a)
+                };
+                let lo = _mm_unpacklo_epi8(a, fill);
+                let hi = _mm_unpackhi_epi8(a, fill);
+                let sums = _mm_hadd_epi16(lo, hi);
+                if op == Vpadal {
+                    _mm_add_epi16(load128(cpu, d, q), sums)
+                } else {
+                    sums
+                }
+            }
+            (Vpaddl | Vpadal, Size::S16) if f >= Feat::SsSe3 => {
+                let fill = if unsigned {
+                    _mm_setzero_si128()
+                } else {
+                    _mm_cmpgt_epi16(zero, a)
+                };
+                let lo = _mm_unpacklo_epi16(a, fill);
+                let hi = _mm_unpackhi_epi16(a, fill);
+                let sums = _mm_hadd_epi32(lo, hi);
+                if op == Vpadal {
+                    _mm_add_epi32(load128(cpu, d, q), sums)
+                } else {
+                    sums
+                }
+            }
+            (VcvtFs, Size::S32) => _mm_castps_si128(_mm_cvtepi32_ps(a)),
+            // VcvtFu stays scalar: the SSE4.1 unsigned convert intrinsic is
+            // unstable in this rustc, and the shift-and-add emulation can
+            // double-round at the mantissa edge.
+            _ => return false,
+        };
+        store128(cpu, d, q, r);
+        true
+    }
+}
+
 fn misc(cpu: &mut Cpu, op: Misc2, size: Size, unsigned: bool, q: bool, d: u8, m: u8) {
     use Misc2::*;
+    #[cfg(target_arch = "x86_64")]
+    if misc_x86(cpu, op, size, unsigned, q, d, m) {
+        return;
+    }
     let r = regs(q);
     let mut saturated = false;
     match op {

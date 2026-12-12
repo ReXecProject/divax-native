@@ -31,7 +31,7 @@ root=$(pwd)
 out="$root/target/appimage"
 appdir="$out/AppDir"
 cache="$out/cache"
-levels=${LEVELS:-"x86-64-v3 x86-64-v2"}
+levels=${LEVELS:-"x86-64-v4 x86-64-v3 x86-64-v2"}
 lto=${LTO:-fat}
 ffmpeg_version=${FFMPEG_VERSION:-7.1.1}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
@@ -49,10 +49,11 @@ for level in $levels; do
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
   CARGO_PROFILE_RELEASE_STRIP=symbols \
   RUSTFLAGS="-C target-cpu=$level -C link-arg=-Wl,-rpath,\$ORIGIN/../../lib" \
-    cargo build --release -p divax-ui -p divax-cli
+    cargo build --release -p divax-ui -p divax-cli -p divax-debug
   mkdir -p "$appdir/usr/bin/$level"
   cp "$root/target/linux-$level/release/divax" "$appdir/usr/bin/$level/divax-native"
   cp "$root/target/linux-$level/release/divaxctl" "$appdir/usr/bin/$level/divaxctl"
+  cp "$root/target/linux-$level/release/divax-debug" "$appdir/usr/bin/$level/divax-debug"
 done
 
 # 2. The runtime source the installer compiles the game against (everything but the launcher),
@@ -64,11 +65,13 @@ mkdir -p "$stage/crates"
 for c in crates/*/; do
   name=$(basename "$c")
   [ "$name" = "divax-ui" ] && continue
+  # The debug tool ships as a binary (below), not as runtime source.
+  [ "$name" = "divax-debug" ] && continue
   # crates/platform/{macos,linux,windows}/… keep their layout.
   rsync -a --exclude target --exclude tests --exclude .DS_Store "$c" "$stage/crates/$name/"
 done
 cp -a assets "$stage/assets"
-sed '/"crates\/divax-ui",/d' Cargo.toml > "$stage/Cargo.toml"
+sed -e '/"crates\/divax-ui",/d' -e '/"crates\/divax-debug",/d' Cargo.toml > "$stage/Cargo.toml"
 cp Cargo.lock "$stage/Cargo.lock"
 cargo update --workspace --offline --quiet --manifest-path "$stage/Cargo.toml"
 cargo vendor --quiet --versioned-dirs --manifest-path "$stage/Cargo.toml" "$stage/vendor" >/dev/null
@@ -149,12 +152,37 @@ if nm -D --undefined-only "$appdir/usr/lib/"libavcodec.so.* | grep -q ' ff_'; th
   exit 1
 fi
 
-# 5b. The same FFmpeg with GPU (VA-API) H.264 decoding, when libva's headers are here to build
-#     it: `usr/lib/ffmpeg-hw/` is tried before `usr/lib/`, and a machine whose driver cannot
-#     load it (no libva, an unsupported GPU) falls back to the software pair.
+# 5b. The same FFmpeg with GPU (VA-API) H.264 decoding. Hardware video is the default,
+#     not an option: `usr/lib/ffmpeg-hw/` is tried before `usr/lib/`, and only a machine
+#     whose driver cannot load it (no libva, an unsupported GPU) falls back to the
+#     software pair. When the build host has libva's headers they are used; when it has
+#     only the runtime libraries, libva's headers are fetched and linked against those,
+#     so building the AppImage never needs a `-dev` package.
 hwbuild="$cache/ffmpeg-$ffmpeg_version-hw"
+va_cflags=""
+va_ldflags=""
+if [ ! -f "$hwbuild/.done" ] && ! { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva 2>/dev/null; }; then
+  va_version=2.24.0
+  va_src="$cache/libva-$va_version"
+  va_link="$cache/libva-link"
+  if [ ! -f "$va_src/va/va.h" ]; then
+    mkdir -p "$va_src"
+    curl -fL --retry 3 -o "$cache/libva-$va_version.tar.gz" \
+      "https://gitlab.freedesktop.org/libva/libva/-/archive/$va_version/libva-$va_version.tar.gz"
+    tar -xzf "$cache/libva-$va_version.tar.gz" -C "$va_src" --strip-components=1
+  fi
+  mkdir -p "$va_link"
+  for lib in libva libva-drm; do
+    so=$(ldconfig -p 2>/dev/null | awk -v pat="$lib.so.2" '$1 == pat { print $NF; exit }')
+    [ -n "$so" ] && ln -sf "$so" "$va_link/$lib.so"
+  done
+  if [ -f "$va_src/va/va.h" ] && [ -e "$va_link/libva.so" ]; then
+    va_cflags="-I$va_src"
+    va_ldflags="-L$va_link"
+  fi
+fi
 # A cached VA-API build is enough on its own: the headers are only needed to make a new one.
-if [ -f "$hwbuild/.done" ] || { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva 2>/dev/null; }; then
+if [ -f "$hwbuild/.done" ] || [ -n "$va_cflags" ] || { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva 2>/dev/null; }; then
   say "FFmpeg $ffmpeg_version (H.264 decoder, VA-API)"
   if [ ! -f "$hwbuild/.done" ]; then
     rm -rf "$hwbuild"
@@ -165,6 +193,7 @@ if [ -f "$hwbuild/.done" ] || { command -v pkg-config >/dev/null 2>&1 && pkg-con
         --disable-programs --disable-doc --disable-debug --disable-autodetect --disable-network \
         --disable-everything --enable-decoder=h264 --enable-parser=h264 \
         --enable-vaapi --enable-hwaccel=h264_vaapi \
+        --extra-cflags="$va_cflags" --extra-ldflags="$va_ldflags" \
         --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale \
         --disable-swresample $asm
       make -j"$(nproc)"
@@ -207,7 +236,10 @@ level=${DIVAX_CPU_LEVEL:-}
 if [ -z "$level" ]; then
   flags=$(grep -m1 '^flags' /proc/cpuinfo)
   has() { case " $flags " in *" $1 "*) return 0;; esac; return 1; }
-  if has avx2 && has fma && has bmi1 && has bmi2 && has movbe && has f16c && has abm \
+  if has avx512f && has avx512bw && has avx512cd && has avx512dq && has avx512vl \
+     && [ -d "$APPDIR/usr/bin/x86-64-v4" ]; then
+    level=x86-64-v4
+  elif has avx2 && has fma && has bmi1 && has bmi2 && has movbe && has f16c && has abm \
      && [ -d "$APPDIR/usr/bin/x86-64-v3" ]; then
     level=x86-64-v3
   elif has sse4_2 && has popcnt && has ssse3 && has cx16; then
@@ -220,6 +252,10 @@ fi
 if [ "${1:-}" = divaxctl ]; then
   shift
   exec "$APPDIR/usr/bin/$level/divaxctl" "$@"
+fi
+if [ "${1:-}" = divax-debug ]; then
+  shift
+  exec "$APPDIR/usr/bin/$level/divax-debug" "$@"
 fi
 exec "$APPDIR/usr/bin/$level/divax-native" "$@"
 APPRUN

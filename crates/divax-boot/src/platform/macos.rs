@@ -45,6 +45,16 @@ pub fn frame_thread_priority() {
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
 }
 
+/// Guest-thread placement: macOS owns placement (no affinity API), so this is
+/// the QoS bump only — the scheduler spreads guest threads over performance
+/// cores itself on Apple silicon.
+pub fn guest_thread(_index: usize) {
+    frame_thread_priority();
+}
+
+/// Placement is the scheduler's on macOS (no affinity API).
+pub fn pin_to(_index: usize) {}
+
 /// Sleep `wait` under the time-constraint policy, whose wakeups the kernel does not defer; the
 /// thread goes back to the standard policy for the frame's work.
 pub fn sleep_precise(wait: Duration) {

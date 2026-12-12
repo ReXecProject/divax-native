@@ -7,7 +7,8 @@
 //! The decoder runs in low-delay mode: each access unit gives its picture back at once, in
 //! decode order, as VideoToolbox does on macOS, and `avc_order` puts them in display order.
 //! Only the stable head of FFmpeg's structures is touched (`AVPacket.data`, `AVFrame.data`,
-//! `linesize`, `width`, `height`, `format`), laid out the same from FFmpeg 4 to 7.
+//! `linesize`, `width`, `height`, `format`), laid out the same from FFmpeg 4 to 8
+//! (offsets measured in FFmpeg 8's headers too; hardware decode covers libavcodec 61..=63).
 
 use super::DecodedFrame;
 use divax_gfx::video_frames::{Plane, Surface};
@@ -27,11 +28,16 @@ const AV_HWDEVICE_TYPE_QSV: c_int = 5;
 const AV_HWDEVICE_TYPE_VAAPI: c_int = 3;
 /// `AV_HWDEVICE_TYPE_CUDA`: NVIDIA's decoder (NVDEC), for the proprietary driver.
 const AV_HWDEVICE_TYPE_CUDA: c_int = 2;
-/// `AVCodecContext` fields (FFmpeg 7 / libavcodec 61, the only major this table is for).
+/// `AVCodecContext` fields (FFmpeg 7 / libavcodec 61; measured identical in FFmpeg 8's
+/// libavcodec 62/63 headers, so the hardware table covers 61..=63).
 const HW_DEVICE_CTX: usize = 560;
 const GET_FORMAT: usize = 192;
-/// FFmpeg 7 (libavcodec 61): the only major whose hardware decoder this table is checked for.
-const HW_MAJOR: c_uint = 61;
+/// libavcodec majors whose `AVCodecContext` layout this table was measured against:
+/// 61 (FFmpeg 7) and 62/63 (FFmpeg 8), including `AVPacket`/`AVFrame` (the same offsets).
+/// A newer major stays software-only until its offsets are measured too.
+fn hw_major_ok(major: c_uint) -> bool {
+    (61..=63).contains(&major)
+}
 /// `AVERROR(EAGAIN)`: no picture yet.
 const EAGAIN: c_int = -11;
 
@@ -175,6 +181,16 @@ fn folders() -> Vec<PathBuf> {
         dirs.push(bin.join("../lib/ffmpeg-hw"));
         dirs.push(bin.join("../lib"));
     }
+    // A pair dropped into the data folder is found with no environment set (source
+    // builds have no AppImage `lib` beside them): hardware pair first, by design.
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    if let Some(d) = data {
+        let d = d.join("divax");
+        dirs.push(d.join("ffmpeg-hw"));
+        dirs.push(d.join("ffmpeg"));
+    }
     dirs
 }
 
@@ -198,12 +214,16 @@ fn system_dirs() -> Vec<PathBuf> {
 }
 
 const UTIL_NAMES: &[&str] = &[
+    "libavutil.so.61",
+    "libavutil.so.60",
     "libavutil.so.59",
     "libavutil.so.58",
     "libavutil.so.57",
     "libavutil.so.56",
 ];
 const CODEC_NAMES: &[&str] = &[
+    "libavcodec.so.63",
+    "libavcodec.so.62",
     "libavcodec.so.61",
     "libavcodec.so.60",
     "libavcodec.so.59",
@@ -273,7 +293,7 @@ fn has_hw_decoder(folder: Option<&PathBuf>) -> bool {
             let find: unsafe extern "C" fn(c_int) -> *const c_void = symbol(find);
             let configs: unsafe extern "C" fn(*const c_void, c_int) -> *const HwConfig =
                 symbol(configs);
-            version() >> 16 == HW_MAJOR && !hw_backends_of(find, configs).is_empty()
+            hw_major_ok(version() >> 16) && !hw_backends_of(find, configs).is_empty()
         }
     };
     // SAFETY: handles from `dlopen`, closed once.
@@ -371,7 +391,7 @@ fn av() -> Option<&'static Av> {
             };
             let version: unsafe extern "C" fn() -> c_uint =
                 symbol(sym(codec, c"avcodec_version")?);
-            let hw = if want_hw && version() >> 16 == HW_MAJOR {
+            let hw = if want_hw && hw_major_ok(version() >> 16) {
                 Some(Hw {
                     find_decoder: symbol(sym(codec, c"avcodec_find_decoder")?),
                     get_hw_config: symbol(sym(codec, c"avcodec_get_hw_config")?),

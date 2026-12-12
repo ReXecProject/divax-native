@@ -772,8 +772,14 @@ pub(crate) fn wait_vblank(count: u32) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         let prev = LOCKED_TARGET.load(Ordering::Relaxed);
         let wanted = prev + count * period;
-        let target = if prev == 0 || now > wanted + period {
+        let target = if prev == 0 {
             grid_after(now, anchor, period)
+        } else if now > wanted + period {
+            // A frame of guest work ran past the whole next refresh: hand this
+            // one over now and resync on the following grid point, instead of
+            // sleeping to the next grid point and turning one late frame into
+            // a two-period gap (measured as regular ~33 ms guest stalls).
+            now
         } else {
             grid_nearest(wanted, anchor, period).max(prev + period / 2)
         };

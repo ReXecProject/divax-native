@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Boot a recompiled PS Vita module: load it, bind its imports, run module_start"
 
 [dependencies]
+divax-core.workspace = true
 divax-rt.workspace = true
 divax-native.workspace = true
 divax-loader.workspace = true

@@ -36,6 +36,7 @@ mod prefetch;
 mod platform;
 pub use divax_native::rtc;
 pub use divax_native::ult;
+pub use platform::pin_to;
 pub mod video;
 
 /// The whole 32-bit guest address space.
@@ -287,6 +288,9 @@ pub fn boot_with(
     config: &Config,
 ) -> Result<Outcome, String> {
     let started = std::time::Instant::now();
+    // The guest main thread owns physical core 0 (see `platform::guest_thread`):
+    // it paces every guest frame, so it should neither migrate nor share a core.
+    platform::guest_thread(0);
     devices::start_clock();
     let elf = Elf32::open(elf).map_err(|e| format!("ELF: {e}"))?;
     let mut mem = GuestMemory::new(GUEST_SPACE).map_err(|e| format!("memory: {e}"))?;

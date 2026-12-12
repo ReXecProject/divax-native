@@ -48,6 +48,115 @@ struct Compiled {
     info: Function,
 }
 
+/// An `MTLFunction` handed to a pipeline worker thread.
+// SAFETY: a created MTLFunction is immutable and thread-safe (Metal documentation);
+// pipelines may be created from it on any thread.
+struct SendFn(Object<dyn MTLFunction>);
+// SAFETY: as above.
+unsafe impl Send for SendFn {}
+/// SAFETY: as above.
+unsafe impl Sync for SendFn {}
+
+/// The device, likewise: `MTLDevice` is documented thread-safe.
+struct SendDevice(Object<dyn MTLDevice>);
+// SAFETY: as above.
+unsafe impl Send for SendDevice {}
+/// SAFETY: as above.
+unsafe impl Sync for SendDevice {}
+
+/// A pipeline to build on a worker thread.
+struct MetalJob {
+    vertex: SendFn,
+    fragment: SendFn,
+    format: u32,
+    depth: bool,
+    blend: Option<Blend>,
+}
+
+/// What `pipeline` answers while a worker builds it.
+const COMPILING: &str = "compiling";
+
+/// Per-frame texture-upload budget in bytes (`DIVAX_UPLOAD_MB`, default 4 MiB).
+fn upload_budget_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("DIVAX_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|mb| (1..=64).contains(mb))
+            .map_or(4 << 20, |mb| mb << 20)
+    })
+}
+
+/// A decoded texture: format, pixels, and bytes per row.
+type DecodedTex = (MTLPixelFormat, Vec<u8>, usize);
+
+/// Which shader translation the workers owe, by cache key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ProgKey {
+    Vertex(VertexKey),
+    Fragment(u64, u32),
+    /// Parse-only job for a program hash (the draw waits for it like a translation).
+    Parse(u64),
+}
+
+/// One shader translation job, with everything it needs owned.
+enum ProgJob {
+    Vertex {
+        program: Program,
+        primary: Code,
+        vp: VertexProgram,
+    },
+    Fragment {
+        program: Program,
+        primary: Code,
+        natural: u32,
+    },
+    /// Parse a program's bytes (USSE decode is the same order of work as the
+    /// translation that follows, and a scene brings dozens at once: frames
+    /// must not pay it, measured 38 ms in one frame at song starts).
+    Parse {
+        bytes: Arc<Vec<u8>>,
+    },
+}
+
+/// What a shader worker finished: a translation, or a parsed program.
+enum ProgOutcome {
+    Translated(Result<ProgDone, String>),
+    Parsed(Result<Arc<Parsed>, String>),
+}
+
+/// Parse one program's bytes: header, primary and secondary USSE decode, and
+/// the sampler/cube precomputation [`Parsed`] carries. Shared by the warm-up
+/// path (synchronous, in bulk) and the parse workers.
+fn parse_program(bytes: &[u8]) -> Result<Parsed, String> {
+    let program = Program::parse(bytes).map_err(|e| e.to_string())?;
+    let primary = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
+    let secondary = Code::decode(&program.secondary, true).map_err(|e| e.to_string())?;
+    let mut sampler_units: Vec<u32> = program
+        .parameters
+        .iter()
+        .filter(|p| p.category == Category::Sampler)
+        .map(|p| p.resource_index)
+        .collect();
+    sampler_units.sort_unstable();
+    sampler_units.dedup();
+    let cubes = program.cubes();
+    Ok(Parsed {
+        program,
+        primary,
+        secondary,
+        sampler_units,
+        cubes,
+    })
+}
+
+/// A finished translation, before it joins the caches.
+struct ProgDone {
+    function: SendFn,
+    info: Function,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct VertexKey {
     hash: u64,
@@ -252,6 +361,29 @@ pub struct Renderer {
     vertex: HashMap<VertexKey, Result<Rc<Compiled>, String>>,
     fragment: HashMap<(u64, u32), Result<Rc<Compiled>, String>>,
     pipelines: HashMap<PipelineKey, Result<Object<dyn MTLRenderPipelineState>, String>>,
+    /// Run-time pipeline builds in flight on worker threads, and when each was handed
+    /// over: a draw needing one is skipped until it lands instead of stalling the
+    /// frame on a synchronous compile. Off while warming, which builds in bulk.
+    compiling: HashMap<PipelineKey, std::time::Instant>,
+    async_tx: Option<std::sync::mpsc::Sender<(PipelineKey, MetalJob)>>,
+    async_rx:
+        Option<std::sync::mpsc::Receiver<(PipelineKey, Result<Object<dyn MTLRenderPipelineState>, String>)>>,
+    warming: bool,
+    /// Shader translations in flight on worker threads (MSL generation and the
+    /// library compile take longer than a frame budget on their own).
+    pending_progs: HashMap<ProgKey, std::time::Instant>,
+    prog_tx: Option<std::sync::mpsc::Sender<(ProgKey, ProgJob)>>,
+    prog_rx: Option<std::sync::mpsc::Receiver<(ProgKey, ProgOutcome)>>,
+    /// Texture decodes in flight, their finished pixels, and their failures.
+    pending_textures: HashMap<(u64, Texture), std::time::Instant>,
+    decoded_textures: HashMap<(u64, Texture), DecodedTex>,
+    tex_errors: HashMap<(u64, Texture), String>,
+    tex_tx: Option<std::sync::mpsc::Sender<((u64, Texture), Texture, Vec<u8>, Option<(MTLPixelFormat, usize)>)>>,
+    tex_rx: Option<std::sync::mpsc::Receiver<((u64, Texture), Result<DecodedTex, String>)>>,
+    /// Texture-upload bytes spent this frame (see `upload_budget`).
+    upload_frame: u64,
+    upload_bytes: u64,
+    upload_count: u32,
     depth_states: HashMap<(u32, bool), Object<dyn MTLDepthStencilState>>,
     samplers: HashMap<(bool, u32, u32), Object<dyn MTLSamplerState>>,
     textures: HashMap<(u64, Texture), CachedTex>,
@@ -470,6 +602,21 @@ impl Renderer {
             vertex: HashMap::new(),
             fragment: HashMap::new(),
             pipelines: HashMap::new(),
+            compiling: HashMap::new(),
+            async_tx: None,
+            async_rx: None,
+            warming: false,
+            pending_progs: HashMap::new(),
+            prog_tx: None,
+            prog_rx: None,
+            pending_textures: HashMap::new(),
+            decoded_textures: HashMap::new(),
+            tex_errors: HashMap::new(),
+            tex_tx: None,
+            tex_rx: None,
+            upload_frame: 0,
+            upload_bytes: 0,
+            upload_count: 0,
             depth_states: HashMap::new(),
             samplers: HashMap::new(),
             textures: HashMap::new(),
@@ -604,6 +751,32 @@ impl Renderer {
         self.device.name().to_string()
     }
 
+    /// Compile MSL on an explicit device (the translation workers' path; see
+    /// `compile` for the render thread's). Runs inside the caller's pool.
+    fn compile_on(
+        device: &Object<dyn MTLDevice>,
+        source: &str,
+        name: &str,
+    ) -> Result<Object<dyn MTLFunction>, String> {
+        if let Some(dir) = std::env::var_os("DIVAX_DUMP_MSL") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!(
+                "{name}-{:016x}.metal",
+                divax_gfx::hash64(source.as_bytes())
+            ));
+            let _ = std::fs::write(file, source);
+        }
+        let options = MTLCompileOptions::new();
+        options.setMathMode(MTLMathMode::Safe);
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+            .map_err(|e| format!("shader: {}", e.localizedDescription()))?;
+        library
+            .newFunctionWithName(&NSString::from_str(name))
+            .ok_or_else(|| format!("{name} missing"))
+    }
+
     /// Compile MSL; the function `name` of it.
     pub fn compile(&self, source: &str, name: &str) -> Result<Object<dyn MTLFunction>, String> {
         if let Some(dir) = std::env::var_os("DIVAX_DUMP_MSL") {
@@ -632,28 +805,7 @@ impl Renderer {
             return p.clone();
         }
         let bytes = store.program(hash).ok_or("program missing")?;
-        let parse = || -> Result<Arc<Parsed>, String> {
-            let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
-            let primary = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
-            let secondary = Code::decode(&program.secondary, true).map_err(|e| e.to_string())?;
-            let mut sampler_units: Vec<u32> = program
-                .parameters
-                .iter()
-                .filter(|p| p.category == Category::Sampler)
-                .map(|p| p.resource_index)
-                .collect();
-            sampler_units.sort_unstable();
-            sampler_units.dedup();
-            let cubes = program.cubes();
-            Ok(Arc::new(Parsed {
-                program,
-                primary,
-                secondary,
-                sampler_units,
-                cubes,
-            }))
-        };
-        let p = parse();
+        let p = parse_program(&bytes).map(Arc::new);
         self.programs.insert(hash, p.clone());
         p
     }
@@ -711,6 +863,30 @@ impl Renderer {
     }
 
     /// A texture in memory, decoded (or raw-unswizzled for BC1/BC2/BC3) and uploaded.
+    /// Whether this frame may still take `cost` more bytes of texture uploads:
+    /// a transition's worth of new textures is spread over frames (texture
+    /// creation and buffer fills are host work, and dozens at once stall the
+    /// frame they land in) instead of stalling one of them.
+    fn upload_budget(&mut self, cost: u64) -> bool {
+        if self.upload_frame != self.frame as u64 {
+            self.upload_frame = self.frame as u64;
+            self.upload_bytes = 0;
+            self.upload_count = 0;
+        }
+        (self.upload_bytes == 0 && self.upload_count == 0)
+            || (self.upload_bytes + cost <= upload_budget_bytes() && self.upload_count < 8)
+    }
+
+    fn upload_spend(&mut self, cost: u64) {
+        if self.upload_frame != self.frame as u64 {
+            self.upload_frame = self.frame as u64;
+            self.upload_bytes = 0;
+            self.upload_count = 0;
+        }
+        self.upload_bytes += cost;
+        self.upload_count += 1;
+    }
+
     fn uploaded(&mut self, t: &Texture, data: &Data) -> Result<Tex, String> {
         let size = texture::top_level_size(t).map_err(|e| e.to_string())?;
         let hash = match data.direct() {
@@ -728,7 +904,6 @@ impl Renderer {
             return Ok(found.texture.clone());
         }
         let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
-        let slice = &bytes[..];
         let base = t.format >> 24;
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
@@ -748,19 +923,46 @@ impl Renderer {
         } else {
             None
         };
-        let (format, raw, row) = if let Some((fmt, block_bytes)) = hw_bc {
-            let raw = texture::unswizzle_bc(t, slice).map_err(|e| e.to_string())?;
-            let row = (t.width as usize / 4) * block_bytes;
-            (fmt, raw, row)
-        } else if base == texture::F16X4 {
-            let raw = texture::decode_f16x4(t, slice).map_err(|e| e.to_string())?;
-            let row = t.width as usize * 8;
-            (MTLPixelFormat::RGBA16Float, raw, row)
-        } else {
-            let raw = texture::decode_rgba8(t, slice).map_err(|e| e.to_string())?;
-            let row = t.width as usize * 4;
-            (MTLPixelFormat::RGBA8Unorm, raw, row)
+        // Decoding (unswizzle, RGBA expansion) is the slowest CPU work a new
+        // texture brings, and transitions bring many at once: workers decode,
+        // and this draw waits for the pixels instead of stalling the frame.
+        self.drain_textures();
+        if let Some(e) = self.tex_errors.get(&(hash, *t)) {
+            return Err(e.clone());
+        }
+        let pending = self.pending_textures.get(&(hash, *t)).copied();
+        if let Some((_, raw, _)) = self.decoded_textures.get(&(hash, *t)) {
+            if !self.upload_budget(raw.len() as u64) {
+                return Err(COMPILING.into());
+            }
+        }
+        let (format, raw, row) = match self.decoded_textures.remove(&(hash, *t)) {
+            Some(d) => d,
+            None => match pending {
+                // Queued decode jobs back up for seconds at a transition (many
+                // textures at once): skipping the draw until the workers finish
+                // beats decoding on the frame thread. Only a job stale for half
+                // a minute (a lost worker) is re-queued; synchronous decode is
+                // solely the no-workers fallback below.
+                Some(at) if at.elapsed() < std::time::Duration::from_secs(30) => {
+                    return Err(COMPILING.into());
+                }
+                Some(_) => {
+                    self.pending_textures.remove(&(hash, *t));
+                    if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
+                        return Err(COMPILING.into());
+                    }
+                    Self::decode_now(t, &bytes, hw_bc)?
+                }
+                None => {
+                    if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
+                        return Err(COMPILING.into());
+                    }
+                    Self::decode_now(t, &bytes, hw_bc)?
+                }
+            },
         };
+        self.upload_spend(raw.len() as u64);
         let made = if cube {
             // SAFETY: a plain size; Metal validates it.
             let d = unsafe {
@@ -814,12 +1016,21 @@ impl Renderer {
             order.sort_by_key(|x| x.1);
             let target_bytes = self.max_texture_bytes * 3 / 4;
             let target_count = CACHED_TEXTURES * 3 / 4;
+            // Evict gradually: destroying a whole over-budget working set in
+            // one insert stalls the frame on image/memory frees (measured
+            // 50 ms+ at scene transitions). The cap is soft; later inserts
+            // keep trimming toward the target.
+            let mut evicted = 0usize;
             for (k, _, b) in order {
                 if self.texture_bytes <= target_bytes && self.textures.len() < target_count {
                     break;
                 }
                 if self.textures.remove(&k).is_some() {
                     self.texture_bytes = self.texture_bytes.saturating_sub(b);
+                    evicted += 1;
+                    if evicted >= 8 {
+                        break;
+                    }
                 }
             }
         }
@@ -922,6 +1133,232 @@ impl Renderer {
     /// The functions and pipeline for one shader variant, compiled on first use. A new one is
     /// recorded in the shader cache, so the next start compiles it before the first frame.
     #[allow(clippy::type_complexity)]
+    /// Shader translations finished on worker threads, moved into the caches.
+    fn drain_progs(&mut self) {
+        let Some(rx) = &self.prog_rx else { return };
+        while let Ok((key, made)) = rx.try_recv() {
+            self.pending_progs.remove(&key);
+            match (key, made) {
+                (ProgKey::Parse(hash), ProgOutcome::Parsed(p)) => {
+                    self.programs.insert(hash, p);
+                }
+                (ProgKey::Vertex(k), ProgOutcome::Translated(m)) => {
+                    let made = m.map(|d| {
+                        Rc::new(Compiled {
+                            function: d.function.0,
+                            info: d.info,
+                        })
+                    });
+                    self.vertex.insert(k, made);
+                }
+                (ProgKey::Fragment(fragment, natural), ProgOutcome::Translated(m)) => {
+                    let made = m.map(|d| {
+                        Rc::new(Compiled {
+                            function: d.function.0,
+                            info: d.info,
+                        })
+                    });
+                    self.fragment.insert((fragment, natural), made);
+                }
+                // A mismatched outcome (a worker answering for the wrong job
+                // kind): pending is cleared, the next draw re-enqueues.
+                _ => {}
+            }
+        }
+    }
+
+    /// Hand a shader translation to the worker threads. False when they cannot
+    /// take it: the caller translates synchronously then.
+    fn enqueue_prog(&mut self, key: ProgKey, job: ProgJob) -> bool {
+        let Some(tx) = self.prog_sender() else {
+            return false;
+        };
+        self.pending_progs.insert(key.clone(), std::time::Instant::now());
+        tx.send((key, job)).is_ok()
+    }
+
+    /// The parsed program for `hash`, or the draw waits: a program never seen
+    /// is parsed on the workers (a scene brings dozens at once; parsing them
+    /// on the frame thread was measured at 38 ms in a single frame). Only a
+    /// job stale for half a minute (a lost worker) is re-queued, and the
+    /// synchronous parse remains solely the no-workers fallback.
+    fn parsed_or_parse(
+        &mut self,
+        hash: u64,
+        store: &dyn Store,
+        outcome: &mut Outcome,
+    ) -> Result<Arc<Parsed>, String> {
+        self.drain_progs();
+        if let Some(p) = self.programs.get(&hash) {
+            return p.clone();
+        }
+        let key = ProgKey::Parse(hash);
+        let stale = self
+            .pending_progs
+            .get(&key)
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
+        if stale {
+            self.pending_progs.remove(&key);
+        }
+        if self.pending_progs.contains_key(&key) {
+            outcome.compiled += 1;
+            return Err(COMPILING.into());
+        }
+        let Some(bytes) = store.program(hash) else {
+            return Err("program missing".into());
+        };
+        let enqueued = self
+            .prog_sender()
+            .is_some_and(|tx| {
+                self.pending_progs.insert(key.clone(), std::time::Instant::now());
+                tx.send((key, ProgJob::Parse { bytes })).is_ok()
+            });
+        if enqueued {
+            outcome.compiled += 1;
+            return Err(COMPILING.into());
+        }
+        self.parsed(hash, store)
+    }
+
+    /// The translation workers' channel, spawning them on first use. MSL
+    /// generation is pure CPU work; the library compile runs on the shared
+    /// device inside each worker's own autorelease pool.
+    fn prog_sender(&mut self) -> Option<std::sync::mpsc::Sender<(ProgKey, ProgJob)>> {
+        if self.prog_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<(ProgKey, ProgJob)>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<(ProgKey, ProgOutcome)>();
+            self.prog_rx = Some(done_rx);
+            let jobs = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            let device = SendDevice(self.device.clone());
+            for _ in 0..3 {
+                let jobs = std::sync::Arc::clone(&jobs);
+                let done_tx = done_tx.clone();
+                let device = SendDevice(device.0.clone());
+                std::thread::spawn(move || loop {
+                    let msg = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((key, job)) = msg else { break };
+                    let made = match job {
+                        ProgJob::Parse { bytes } => ProgOutcome::Parsed(
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                parse_program(&bytes)
+                            }))
+                            .unwrap_or_else(|_| Err("program worker panicked".to_string()))
+                            .map(Arc::new),
+                        ),
+                        ProgJob::Vertex { program, primary, vp } => {
+                            ProgOutcome::Translated(
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    autoreleasepool(|| -> Result<ProgDone, String> {
+                                        let info = msl::vertex(&program, &primary, &vp)?;
+                                        let function =
+                                            Self::compile_on(&device.0, &info.source, "vmain")?;
+                                        Ok(ProgDone { function: SendFn(function), info })
+                                    })
+                                }))
+                                .unwrap_or_else(|_| Err("shader worker panicked".to_string())),
+                            )
+                        }
+                        ProgJob::Fragment { program, primary, natural } => {
+                            ProgOutcome::Translated(
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    autoreleasepool(|| -> Result<ProgDone, String> {
+                                        let info = msl::fragment(&program, &primary, natural)?;
+                                        let function =
+                                            Self::compile_on(&device.0, &info.source, "fmain")?;
+                                        Ok(ProgDone { function: SendFn(function), info })
+                                    })
+                                }))
+                                .unwrap_or_else(|_| Err("shader worker panicked".to_string())),
+                            )
+                        }
+                    };
+                    let _ = done_tx.send((key, made));
+                });
+            }
+            self.prog_tx = Some(tx);
+        }
+        self.prog_tx.clone()
+    }
+
+    /// Texture decodes finished on worker threads, and their failures.
+    fn drain_textures(&mut self) {
+        let Some(rx) = &self.tex_rx else { return };
+        while let Ok(((hash, t), made)) = rx.try_recv() {
+            self.pending_textures.remove(&(hash, t));
+            match made {
+                Ok(d) => {
+                    self.decoded_textures.insert((hash, t), d);
+                }
+                Err(e) => {
+                    self.tex_errors.insert((hash, t), e);
+                }
+            }
+        }
+    }
+
+    /// Hand a texture's decode to the worker threads (bytes already owned).
+    fn enqueue_texture(
+        &mut self,
+        hash: u64,
+        t: Texture,
+        hw_bc: Option<(MTLPixelFormat, usize)>,
+        bytes: Vec<u8>,
+    ) -> bool {
+        let Some(tx) = self.tex_sender() else {
+            return false;
+        };
+        self.pending_textures.insert((hash, t), std::time::Instant::now());
+        tx.send(((hash, t), t, bytes, hw_bc)).is_ok()
+    }
+
+    /// The decode workers' channel, spawning them on first use.
+    fn tex_sender(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Sender<((u64, Texture), Texture, Vec<u8>, Option<(MTLPixelFormat, usize)>)>> {
+        if self.tex_tx.is_none() {
+            let (tx, rx) =
+                std::sync::mpsc::channel::<((u64, Texture), Texture, Vec<u8>, Option<(MTLPixelFormat, usize)>)>();
+            let (done_tx, done_rx) =
+                std::sync::mpsc::channel::<((u64, Texture), Result<DecodedTex, String>)>();
+            self.tex_rx = Some(done_rx);
+            let jobs = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            for _ in 0..3 {
+                let jobs = std::sync::Arc::clone(&jobs);
+                let done_tx = done_tx.clone();
+                std::thread::spawn(move || loop {
+                    let msg = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((key, t, bytes, hw_bc)) = msg else { break };
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::decode_now(&t, &bytes, hw_bc)
+                    }))
+                    .unwrap_or_else(|_| Err("texture worker panicked".to_string()));
+                    let _ = done_tx.send((key, made));
+                });
+            }
+            self.tex_tx = Some(tx);
+        }
+        self.tex_tx.clone()
+    }
+
+    /// One texture decoded: BC unswizzled in place, or expanded, with its row bytes.
+    fn decode_now(
+        t: &Texture,
+        bytes: &[u8],
+        hw_bc: Option<(MTLPixelFormat, usize)>,
+    ) -> Result<DecodedTex, String> {
+        Ok(if let Some((fmt, block_bytes)) = hw_bc {
+            let raw = texture::unswizzle_bc(t, bytes).map_err(|e| e.to_string())?;
+            let row = (t.width as usize / 4) * block_bytes;
+            (fmt, raw, row)
+        } else if t.format >> 24 == texture::F16X4 {
+            let raw = texture::decode_f16x4(t, bytes).map_err(|e| e.to_string())?;
+            (MTLPixelFormat::RGBA16Float, raw, t.width as usize * 8)
+        } else {
+            let raw = texture::decode_rgba8(t, bytes).map_err(|e| e.to_string())?;
+            (MTLPixelFormat::RGBA8Unorm, raw, t.width as usize * 4)
+        })
+    }
+
     fn prepare(
         &mut self,
         v: &Variant,
@@ -938,9 +1375,41 @@ impl Renderer {
     > {
         let vp = &v.vertex;
         let vertex_key = VertexKey::new(vp);
+        if !self.warming {
+            self.drain_progs();
+        }
         let vertex = match self.vertex.get(&vertex_key) {
             Some(f) => f.clone(),
             None => {
+                if !self.warming {
+                    // Queued translations back up for seconds when a scene brings
+                    // many new programs at once: the draw waits for the workers
+                    // instead of the frame thread translating synchronously (the
+                    // old 300 ms fallback put whole translation queues onto one
+                    // frame, measured at 38 ms at song starts). Only a job stale
+                    // for half a minute (a lost worker) is re-queued.
+                    let pkey = ProgKey::Vertex(vertex_key.clone());
+                    let stale = self
+                        .pending_progs
+                        .get(&pkey)
+                        .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
+                    if stale {
+                        self.pending_progs.remove(&pkey);
+                    }
+                    if self.pending_progs.contains_key(&pkey) {
+                        outcome.compiled += 1;
+                        return Err(COMPILING.into());
+                    }
+                    let job = ProgJob::Vertex {
+                        program: vs.program.clone(),
+                        primary: vs.primary.clone(),
+                        vp: vp.clone(),
+                    };
+                    if self.enqueue_prog(pkey, job) {
+                        outcome.compiled += 1;
+                        return Err(COMPILING.into());
+                    }
+                }
                 outcome.compiled += 1;
                 let f = msl::vertex(&vs.program, &vs.primary, vp).and_then(|info| {
                     let function = self.compile(&info.source, "vmain")?;
@@ -955,6 +1424,29 @@ impl Renderer {
         let fragment = match self.fragment.get(&fragment_key) {
             Some(f) => f.clone(),
             None => {
+                if !self.warming {
+                    let pkey = ProgKey::Fragment(fragment_key.0, fragment_key.1);
+                    let stale = self
+                        .pending_progs
+                        .get(&pkey)
+                        .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
+                    if stale {
+                        self.pending_progs.remove(&pkey);
+                    }
+                    if self.pending_progs.contains_key(&pkey) {
+                        outcome.compiled += 1;
+                        return Err(COMPILING.into());
+                    }
+                    let job = ProgJob::Fragment {
+                        program: fs.program.clone(),
+                        primary: fs.primary.clone(),
+                        natural: v.natural,
+                    };
+                    if self.enqueue_prog(pkey, job) {
+                        outcome.compiled += 1;
+                        return Err(COMPILING.into());
+                    }
+                }
                 outcome.compiled += 1;
                 let f = msl::fragment(&fs.program, &fs.primary, v.natural).and_then(|info| {
                     let function = self.compile(&info.source, "fmain")?;
@@ -983,7 +1475,16 @@ impl Renderer {
             depth: v.depth,
         };
         let fresh = !self.pipelines.contains_key(&key);
-        let pipeline = self.pipeline(key, &vertex, &fragment, v.blend, outcome)?;
+        let pipeline = match self.pipeline(key, &vertex, &fragment, v.blend, outcome) {
+            Ok(p) => p,
+            Err(e) if e == COMPILING => {
+                if fresh && let Some(cache) = &mut self.shader_cache {
+                    cache.record(v, store);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if fresh && let Some(cache) = &mut self.shader_cache {
             cache.record(v, store);
         }
@@ -1118,6 +1619,7 @@ impl Renderer {
         let mut ready = 0;
         let mut outcome = Outcome::default();
         let pv_len = parsed_variants.len().max(1);
+        self.warming = true;
         for (i, (v, vs, fs)) in parsed_variants.into_iter().enumerate() {
             autoreleasepool(|_| {
                 if self.prepare(v, (&vs, &fs), &store, &mut outcome).is_ok() {
@@ -1126,31 +1628,104 @@ impl Renderer {
             });
             progress(self, shown(0.2 + 0.8 * ((i + 1) as f64 / pv_len as f64)), n);
         }
+        self.warming = false;
         progress(self, n, n);
         self.shader_cache = Some(cache);
         ready
     }
 
-    fn pipeline(
+    /// Move pipelines finished on worker threads into the cache.
+    fn drain_pending(&mut self) {
+        let Some(rx) = &self.async_rx else { return };
+        while let Ok((key, made)) = rx.try_recv() {
+            self.compiling.remove(&key);
+            self.pipelines.insert(key, made);
+        }
+    }
+
+    /// Hand a pipeline build to the worker threads. False when they cannot take
+    /// it: the caller builds synchronously then.
+    fn enqueue_async(
         &mut self,
         key: PipelineKey,
-        vertex: &Compiled,
-        fragment: &Compiled,
+        vertex_fn: &Object<dyn MTLFunction>,
+        fragment_fn: &Object<dyn MTLFunction>,
         blend: Option<Blend>,
-        outcome: &mut Outcome,
-    ) -> Result<Object<dyn MTLRenderPipelineState>, String> {
-        if let Some(p) = self.pipelines.get(&key) {
-            return p.clone();
+    ) -> bool {
+        if surface_format(key.format).is_none() {
+            return false;
         }
-        outcome.compiled += 1;
-        let build = || -> Result<Object<dyn MTLRenderPipelineState>, String> {
+        let Some(tx) = self.async_sender() else {
+            return false;
+        };
+        let job = MetalJob {
+            vertex: SendFn(vertex_fn.clone()),
+            fragment: SendFn(fragment_fn.clone()),
+            format: key.format,
+            depth: key.depth,
+            blend,
+        };
+        self.compiling.insert(key.clone(), std::time::Instant::now());
+        tx.send((key, job)).is_ok()
+    }
+
+    /// The workers' job channel, spawning them on first use. Pipeline creation is
+    /// thread-safe on Metal; descriptors are made inside each worker's own
+    /// autorelease pool.
+    fn async_sender(&mut self) -> Option<std::sync::mpsc::Sender<(PipelineKey, MetalJob)>> {
+        if self.async_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<(PipelineKey, MetalJob)>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<(
+                PipelineKey,
+                Result<Object<dyn MTLRenderPipelineState>, String>,
+            )>();
+            self.async_rx = Some(done_rx);
+            let jobs = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            let device = SendDevice(self.device.clone());
+            for _ in 0..3 {
+                let jobs = std::sync::Arc::clone(&jobs);
+                let done_tx = done_tx.clone();
+                let device = SendDevice(device.0.clone());
+                std::thread::spawn(move || loop {
+                    let msg = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((key, job)) = msg else { break };
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Self::build_pso(
+                            &device.0,
+                            &job.vertex.0,
+                            &job.fragment.0,
+                            job.format,
+                            job.depth,
+                            job.blend,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err("pipeline worker panicked".to_string()));
+                    let _ = done_tx.send((key, made));
+                });
+            }
+            self.async_tx = Some(tx);
+        }
+        self.async_tx.clone()
+    }
+
+    /// One pipeline state from two functions. Associated so worker threads build
+    /// run-time pipelines with it; the descriptor lives in an autorelease pool.
+    fn build_pso(
+        device: &Object<dyn MTLDevice>,
+        vertex_fn: &Object<dyn MTLFunction>,
+        fragment_fn: &Object<dyn MTLFunction>,
+        format: u32,
+        depth: bool,
+        blend: Option<Blend>,
+    ) -> Result<Object<dyn MTLRenderPipelineState>, String> {
+        autoreleasepool(|_| {
             let d = MTLRenderPipelineDescriptor::new();
-            d.setVertexFunction(Some(&vertex.function));
-            d.setFragmentFunction(Some(&fragment.function));
+            d.setVertexFunction(Some(vertex_fn));
+            d.setFragmentFunction(Some(fragment_fn));
             // SAFETY: attachment 0 always exists.
             let c = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
-            c.setPixelFormat(surface_format(key.format).ok_or("surface format")?);
-            if key.depth {
+            c.setPixelFormat(surface_format(format).ok_or("surface format")?);
+            if depth {
                 d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
             }
             if let Some(b) = blend {
@@ -1179,11 +1754,53 @@ impl Renderer {
                 c.setDestinationAlphaBlendFactor(dst);
                 c.setBlendingEnabled(true);
             }
-            self.device
+            device
                 .newRenderPipelineStateWithDescriptor_error(&d)
                 .map_err(|e| format!("pipeline: {}", e.localizedDescription()))
-        };
-        let p = build();
+        })
+    }
+
+    fn pipeline(
+        &mut self,
+        key: PipelineKey,
+        vertex: &Compiled,
+        fragment: &Compiled,
+        blend: Option<Blend>,
+        outcome: &mut Outcome,
+    ) -> Result<Object<dyn MTLRenderPipelineState>, String> {
+        if let Some(p) = self.pipelines.get(&key) {
+            return p.clone();
+        }
+        if !self.warming {
+            // A variant never drawn before: build it on a worker thread. The draw
+            // is skipped for the few milliseconds that takes rather than stalling
+            // this frame on the driver's pipeline compiler. Queued builds back
+            // up for seconds at a scene change, so a queued key simply keeps the
+            // draw skipped; only a build stale for half a minute (a lost worker)
+            // is re-queued, and the synchronous path below remains solely for
+            // builds the workers cannot take.
+            self.drain_pending();
+            if let Some(p) = self.pipelines.get(&key) {
+                return p.clone();
+            }
+            let stale = self
+                .compiling
+                .get(&key)
+                .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
+            if stale {
+                self.compiling.remove(&key);
+            }
+            if self.compiling.contains_key(&key) {
+                outcome.compiled += 1;
+                return Err(COMPILING.into());
+            }
+            if self.enqueue_async(key.clone(), &vertex.function, &fragment.function, blend) {
+                outcome.compiled += 1;
+                return Err(COMPILING.into());
+            }
+        }
+        outcome.compiled += 1;
+        let p = Self::build_pso(&self.device, &vertex.function, &fragment.function, key.format, key.depth, blend);
         self.pipelines.insert(key, p.clone());
         p
     }
@@ -1361,8 +1978,8 @@ impl Renderer {
         if left >= right || top >= bottom || draw.index_count < 3 {
             return Ok(None);
         }
-        let vs = self.parsed(vp.hash, data.store)?;
-        let fs = self.parsed(fp.hash, data.store)?;
+        let vs = self.parsed_or_parse(vp.hash, data.store, outcome)?;
+        let fs = self.parsed_or_parse(fp.hash, data.store, outcome)?;
         if fs.program.kind != Kind::Fragment {
             return Err("not a fragment program".into());
         }
@@ -1543,8 +2160,21 @@ impl Renderer {
     pub fn render(&mut self, frame: &Frame, store: &dyn Store) -> Outcome {
         autoreleasepool(|_| {
             let mut outcome = Outcome::default();
-            self.surfaces
-                .retain(|_, s| frame.index.saturating_sub(s.drawn) <= surface_life());
+            // Expired surfaces are let go gradually, oldest first: a whole
+            // scene's surfaces share a last-drawn frame (the loading screen
+            // after a menu), so they expire together, and dropping them all
+            // here stalls this frame (measured 39 ms at song starts).
+            let life = surface_life();
+            let mut expired: Vec<(u64, u32)> = self
+                .surfaces
+                .iter()
+                .filter(|(_, t)| frame.index.saturating_sub(t.drawn) > life)
+                .map(|(&k, t)| (t.drawn, k))
+                .collect();
+            expired.sort_unstable();
+            for (_, k) in expired.into_iter().take(8) {
+                self.surfaces.remove(&k);
+            }
             self.frame += 1;
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
@@ -1577,8 +2207,21 @@ impl Renderer {
     ) -> (Outcome, Result<(), String>) {
         autoreleasepool(|_| {
             let mut outcome = Outcome::default();
-            self.surfaces
-                .retain(|_, s| frame.index.saturating_sub(s.drawn) <= surface_life());
+            // Expired surfaces are let go gradually, oldest first: a whole
+            // scene's surfaces share a last-drawn frame (the loading screen
+            // after a menu), so they expire together, and dropping them all
+            // here stalls this frame (measured 39 ms at song starts).
+            let life = surface_life();
+            let mut expired: Vec<(u64, u32)> = self
+                .surfaces
+                .iter()
+                .filter(|(_, t)| frame.index.saturating_sub(t.drawn) > life)
+                .map(|(&k, t)| (t.drawn, k))
+                .collect();
+            expired.sort_unstable();
+            for (_, k) in expired.into_iter().take(8) {
+                self.surfaces.remove(&k);
+            }
             self.frame += 1;
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
@@ -1622,7 +2265,9 @@ impl Renderer {
         let Some(fp) = &draw.fragment else {
             return false;
         };
-        let Ok(fs) = self.parsed(fp.hash, store) else {
+        // Cache only: an unparsed program's draws are skipped this frame
+        // anyway (see `parsed_or_parse`), so no pass is recorded for it yet.
+        let Some(Ok(fs)) = self.programs.get(&fp.hash) else {
             return false;
         };
         fs.sampler_units.iter().any(|&unit| {

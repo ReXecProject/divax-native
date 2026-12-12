@@ -224,9 +224,10 @@ impl WindowLayer {
             .copied()
             .find(|m| modes.contains(m))
             .unwrap_or(vk::PresentModeKHR::FIFO);
-        // 4 images under VSync prevent FIFO acquire stalls on XWayland/DRM while keeping
-        // 2 images when VSync is off for minimal frame latency.
-        let desired = if vsync { 4 } else { 2 };
+        // 6 images under VSync: with 3 frames in flight and FIFO, fewer lets
+        // acquire block whole refreshes behind a slow compositor release
+        // (measured 64 ms stalls at 4). VSync off keeps 2 for minimal latency.
+        let desired = if vsync { 6 } else { 2 };
         let mut count = caps.min_image_count.max(desired);
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);

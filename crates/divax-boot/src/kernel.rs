@@ -72,6 +72,14 @@ fn current() -> u32 {
 
 /// A view of the guest memory for a new host thread.
 /// `kernel::Platform::spawn`: guest code on a new host thread with its own TLS (ulthreads).
+/// Round-robin placement slot for guest worker threads: slot 0 is the guest
+/// main thread (set in `boot_with`), slot 1 the display queue, the rest spread
+/// over the remaining physical cores in turn.
+fn next_guest_slot() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn spawn_guest(
     name: String,
     id: u32,
@@ -91,6 +99,7 @@ pub(crate) fn spawn_guest(
         .name(name.clone())
         .stack_size(64 << 20)
         .spawn(move || {
+            crate::platform::guest_thread(next_guest_slot());
             init_thread_tls(
                 &mut new,
                 &mut thread_mem,
@@ -248,6 +257,7 @@ pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_p
         .name(format!("guest {name}"))
         .stack_size(64 << 20)
         .spawn(move || {
+            crate::platform::guest_thread(next_guest_slot());
             divax_rt::system::set_thread_id(uid);
             init_thread_tls(&mut new, &mut thread_mem, uid, (base, base + size));
             let status = match exec::run(&mut new, &mut thread_mem, entry) {
@@ -333,6 +343,7 @@ pub(crate) fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32>
         .name("guest SceGxmDisplayQueue".into())
         .stack_size(64 << 20)
         .spawn(move || {
+            crate::platform::guest_thread(1);
             divax_rt::system::set_thread_id(uid);
             let Some(mut mem) = view else { return };
             let mut tls = Cpu::new();

@@ -1244,6 +1244,7 @@ name = "divax-boot"
 version = "0.3.0"
 dependencies = [
  "divax-codegen",
+ "divax-core",
  "divax-gfx",
  "divax-loader",
  "divax-native",
@@ -1274,6 +1275,7 @@ dependencies = [
  "divax-metal",
  "divax-native",
  "divax-rt",
+ "divax-translate",
  "divax-xbone",
  "libc",
  "naga",
@@ -1315,6 +1317,17 @@ dependencies = [
  "naga",
  "raw-window-handle",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "divax-debug"
+version = "0.3.0"
+dependencies = [
+ "divax-core",
+ "flate2",
+ "serde",
+ "sha2",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1393,10 +1406,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "divax-translate"
+version = "0.3.0"
+dependencies = [
+ "divax-analyze",
+ "divax-boot",
+ "divax-codegen",
+ "divax-core",
+ "divax-loader",
+ "divax-native",
+]
+
+[[package]]
 name = "divax-ui"
 version = "0.3.0"
 dependencies = [
  "divax-core",
+ "divax-debug",
  "divax-input",
  "flate2",
  "fontique",
@@ -1412,6 +1438,7 @@ version = "0.3.0"
 dependencies = [
  "ash",
  "ash-window",
+ "divax-core",
  "divax-gfx",
  "libc",
  "naga",
@@ -4708,6 +4735,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

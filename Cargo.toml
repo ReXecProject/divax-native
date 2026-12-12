@@ -8,6 +8,8 @@ members = [
     "crates/divax-codegen",
     "crates/divax-ui",
     "crates/divax-cli",
+    "crates/divax-translate",
+    "crates/divax-debug",
     "crates/divax-boot",
     "crates/divax-gfx",
     "crates/divax-gpu",
@@ -41,6 +43,8 @@ divax-analyze = { path = "crates/divax-analyze" }
 divax-rt = { path = "crates/divax-rt" }
 divax-codegen = { path = "crates/divax-codegen" }
 divax-boot = { path = "crates/divax-boot" }
+divax-translate = { path = "crates/divax-translate" }
+divax-debug = { path = "crates/divax-debug" }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4.8", default-features = false }
 divax-audio = { path = "crates/divax-audio" }
@@ -52,7 +56,7 @@ divax-gpu = { path = "crates/divax-gpu" }
 divax-gfx = { path = "crates/divax-gfx" }
 divax-input = { path = "crates/divax-input" }
 flate2 = "1"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["asm"] }
 
 [profile.release]
 lto = "thin"

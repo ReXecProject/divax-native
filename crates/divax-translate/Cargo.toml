@@ -1,0 +1,15 @@
+[package]
+name = "divax-translate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native recompilation pipeline: decrypted guest ELF + modules -> generated Rust workspace. See docs/native-layer.md."
+
+[dependencies]
+divax-analyze.workspace = true
+divax-boot.workspace = true
+divax-codegen.workspace = true
+divax-core.workspace = true
+divax-loader.workspace = true
+divax-native.workspace = true

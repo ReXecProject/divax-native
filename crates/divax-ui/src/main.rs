@@ -392,6 +392,41 @@ fn main() -> Result<(), slint::PlatformError> {
             refresh_library(&ui, &launcher);
         }
     });
+    ui.on_export_save({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let game = launcher.selected_game();
+            let file_name = format!("{}.divaxsave", game.spec().title_id);
+            let Some(dest) = desktop::save_file_destination("Export save file", &file_name) else {
+                return;
+            };
+            match divax_debug::save::export_saves(&launcher.paths, game, &dest) {
+                Ok(m) => toast(&ui, format!("Exported {} to {}", m.label(), dest.display())),
+                Err(e) => toast(&ui, format!("Could not export: {e}")),
+            }
+        }
+    });
+    ui.on_import_save({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let Some(src) = desktop::choose_save_file("Import save file") else {
+                return;
+            };
+            match divax_debug::save::import_into_saves(&launcher.paths, None, &src) {
+                Ok(m) => toast(
+                    &ui,
+                    format!("Imported {}. The previous saves were backed up too.", m.label()),
+                ),
+                Err(e) => toast(&ui, format!("Could not import: {e}")),
+            }
+            ui.set_backup_index(0);
+            refresh_library(&ui, &launcher);
+        }
+    });
     ui.on_uninstall({
         let weak = ui.as_weak();
         let launcher = launcher.clone();

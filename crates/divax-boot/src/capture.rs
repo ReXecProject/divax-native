@@ -198,14 +198,18 @@ fn done() -> &'static (Mutex<BTreeSet<u64>>, Condvar) {
 }
 
 /// Frames the GPU may still be drawing when the engine starts the next one.
+/// How many frames the guest may be ahead of the renderer before its display
+/// thread waits for the GPU: deeper absorbs a host burst (an upload-heavy
+/// frame) without the guest stalling on it; the cost is one more frame of
+/// guest buffers in flight, not present latency.
 fn frames_ahead() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("DIVAX_FRAMES_AHEAD")
             .ok()
             .and_then(|v| v.parse().ok())
-            .filter(|n| (1..=2).contains(n))
-            .unwrap_or(2)
+            .filter(|n| (1..=4).contains(n))
+            .unwrap_or(3)
     })
 }
 

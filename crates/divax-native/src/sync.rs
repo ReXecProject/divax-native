@@ -10,13 +10,22 @@
 //! that one. A released mutex goes straight to the thread that has waited longest, so the thread
 //! that released it cannot take it back first; the game relies on that (it sets a flag under a
 //! mutex its worker waits for, releases it, and takes it again to wait for the worker).
+//!
+//! These are native-layer primitives, not a service emulation: the state is a host object with an
+//! atomically-checked owner and, only when a thread truly blocks, a futex-backed per-waiter
+//! condvar. The object tables are consulted only on a cache miss (create/delete/generation
+//! change); the lock/unlock/signal hot path resolves the object from a thread-local cache and
+//! never touches a global lock. What a guest thread waits *for* is still its own frame's work —
+//! that waiting is the guest's, and exists on the console too; what is gone is any translation
+//! or dispatch overhead around it.
 
 use divax_rt::exec::GuestFn;
 use divax_rt::{Cpu, GuestMemory};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use divax_rt::exec::FastMap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::thread::LocalKey;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -75,15 +84,15 @@ struct MutexState {
     owner: u32,
     count: u32,
     recursive: bool,
-    /// Threads waiting for it, longest first.
-    queue: VecDeque<u32>,
+    /// Threads waiting for it, longest first, each on its own condvar so a
+    /// handoff wakes exactly the next owner (no thundering herd).
+    queue: VecDeque<(u32, Arc<Condvar>)>,
     deleted: bool,
 }
 
 #[derive(Default)]
 struct LwMutex {
     state: Mutex<MutexState>,
-    handed: Condvar,
 }
 
 #[derive(Default)]
@@ -122,6 +131,77 @@ fn find<T>(table: &Table<T>, work: u32) -> Option<Arc<T>> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&work)
         .cloned()
+}
+
+// ---- lookup cache --------------------------------------------------------------------------------
+//
+// Lock/unlock/signal run thousands of times a frame, and every one used to take the table's
+// RwLock read side (a shared-cacheline RMW every core fights over) and hash the work address.
+// The object for an address is stable between create and delete, so each thread caches the last
+// few it touched, validated by a generation counter that create/delete bump: a hit costs one
+// atomic load (shared read, no RMW) and a pointer compare. A miss falls back to the table.
+
+static MUTEX_GEN: AtomicU64 = AtomicU64::new(0);
+static COND_GEN: AtomicU64 = AtomicU64::new(0);
+static SEMA_GEN: AtomicU64 = AtomicU64::new(0);
+
+const CACHE_SLOTS: usize = 16;
+
+struct Slot<T> {
+    work: u32,
+    stamp: u64,
+    obj: Option<Arc<T>>,
+}
+
+thread_local! {
+    static MUTEX_CACHE: RefCell<[Slot<LwMutex>; CACHE_SLOTS]> =
+        RefCell::new(std::array::from_fn(|_| Slot { work: 0, stamp: u64::MAX, obj: None }));
+    static COND_CACHE: RefCell<[Slot<LwCond>; CACHE_SLOTS]> =
+        RefCell::new(std::array::from_fn(|_| Slot { work: 0, stamp: u64::MAX, obj: None }));
+    static SEMA_CACHE: RefCell<[Slot<Sema>; CACHE_SLOTS]> =
+        RefCell::new(std::array::from_fn(|_| Slot { work: 0, stamp: u64::MAX, obj: None }));
+}
+
+fn lookup<T>(
+    cache: &'static LocalKey<RefCell<[Slot<T>; CACHE_SLOTS]>>,
+    stamp: &AtomicU64,
+    table: &Table<T>,
+    work: u32,
+) -> Option<Arc<T>> {
+    let g = stamp.load(Ordering::SeqCst);
+    let ix = ((work ^ (work >> 16)) as usize) & (CACHE_SLOTS - 1);
+    let hit = cache.with(|c| {
+        let slots = c.borrow();
+        let s = &slots[ix];
+        (s.work == work && s.stamp == g)
+            .then(|| s.obj.clone())
+            .flatten()
+    });
+    if let Some(obj) = hit {
+        return Some(obj);
+    }
+    let obj = find(table, work)?;
+    // If the generation moved while we looked, the stored entry simply never validates.
+    cache.with(|c| {
+        c.borrow_mut()[ix] = Slot {
+            work,
+            stamp: g,
+            obj: Some(obj.clone()),
+        };
+    });
+    Some(obj)
+}
+
+fn mutex_of(work: u32) -> Option<Arc<LwMutex>> {
+    lookup(&MUTEX_CACHE, &MUTEX_GEN, mutexes(), work)
+}
+
+fn cond_of(work: u32) -> Option<Arc<LwCond>> {
+    lookup(&COND_CACHE, &COND_GEN, conds(), work)
+}
+
+fn sema_of(uid: u32) -> Option<Arc<Sema>> {
+    lookup(&SEMA_CACHE, &SEMA_GEN, semas(), uid)
 }
 
 /// A guest timeout: microseconds at `ptr`, none if `ptr` is 0.
@@ -173,7 +253,7 @@ fn lock(work: u32, count: u32, timeout: u32, mem: &GuestMemory) -> u32 {
     if count == 0 {
         return ERROR_ILLEGAL_COUNT;
     }
-    let Some(m) = find(mutexes(), work) else {
+    let Some(m) = mutex_of(work) else {
         return ERROR_UNKNOWN_LW_MUTEX_ID;
     };
     let me = me();
@@ -190,16 +270,17 @@ fn lock(work: u32, count: u32, timeout: u32, mem: &GuestMemory) -> u32 {
         s.count = count;
         return 0;
     }
-    s.queue.push_back(me);
+    let handed = Arc::new(Condvar::new());
+    s.queue.push_back((me, handed.clone()));
     let describe = |s: &MutexState| {
-        let queue: Vec<String> = s.queue.iter().map(|&t| name(t)).collect();
+        let queue: Vec<String> = s.queue.iter().map(|(t, _)| name(*t)).collect();
         format!(
             "LwMutex 0x{work:08x}, owner {} (count {}), queue {queue:?}",
             name(s.owner),
             s.count
         )
     };
-    let (mut s, got) = wait(&m.handed, s, deadline(mem, timeout), &describe, |s| {
+    let (mut s, got) = wait(&handed, s, deadline(mem, timeout), &describe, |s| {
         s.owner == me || s.deleted
     });
     if s.deleted {
@@ -209,7 +290,7 @@ fn lock(work: u32, count: u32, timeout: u32, mem: &GuestMemory) -> u32 {
         s.count = count;
         return 0;
     }
-    s.queue.retain(|t| *t != me);
+    s.queue.retain(|(t, _)| *t != me);
     drop(s);
     if timeout != 0 {
         let _ = timeout_expired(mem, timeout);
@@ -225,7 +306,7 @@ fn timeout_expired(mem: &GuestMemory, ptr: u32) -> Option<()> {
 }
 
 fn unlock(work: u32, count: u32) -> u32 {
-    let Some(m) = find(mutexes(), work) else {
+    let Some(m) = mutex_of(work) else {
         return ERROR_UNKNOWN_LW_MUTEX_ID;
     };
     let mut s = guard(&m.state);
@@ -242,12 +323,16 @@ fn unlock(work: u32, count: u32) -> u32 {
     0
 }
 
-/// Give the mutex to the longest waiter, if any.
-fn release(m: &LwMutex, s: &mut MutexState) {
+/// Give the mutex to the longest waiter, if any: only that waiter's
+/// condvar is signalled, so a handoff costs one wakeup, not a herd.
+fn release(_m: &LwMutex, s: &mut MutexState) {
     s.count = 0;
-    s.owner = s.queue.pop_front().unwrap_or(0);
-    if s.owner != 0 {
-        m.handed.notify_all();
+    match s.queue.pop_front() {
+        Some((tid, cv)) => {
+            s.owner = tid;
+            cv.notify_one();
+        }
+        None => s.owner = 0,
     }
 }
 
@@ -271,6 +356,7 @@ fn create_mutex(work: u32, attr: u32, init: u32) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(work, Arc::new(m));
+    MUTEX_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
 pub fn delete_lw_mutex(cpu: &mut Cpu, _: &mut GuestMemory) {
@@ -282,10 +368,14 @@ fn delete_mutex(work: u32) -> u32 {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&work);
+    MUTEX_GEN.fetch_add(1, Ordering::SeqCst);
     match removed {
         Some(m) => {
-            guard(&m.state).deleted = true;
-            m.handed.notify_all();
+            let mut s = guard(&m.state);
+            s.deleted = true;
+            for (_, cv) in s.queue.iter() {
+                cv.notify_one();
+            }
             0
         }
         None => ERROR_UNKNOWN_LW_MUTEX_ID,
@@ -299,7 +389,7 @@ pub fn lock_lw_mutex(cpu: &mut Cpu, mem: &mut GuestMemory) {
 
 pub fn try_lock_lw_mutex(cpu: &mut Cpu, _: &mut GuestMemory) {
     let (work, count) = (cpu.r[0], cpu.r[1]);
-    let Some(m) = find(mutexes(), work) else {
+    let Some(m) = mutex_of(work) else {
         cpu.r[0] = ERROR_UNKNOWN_LW_MUTEX_ID;
         return;
     };
@@ -333,6 +423,7 @@ pub fn create_lw_cond(cpu: &mut Cpu, _: &mut GuestMemory) {
             ..LwCond::default()
         }),
     );
+    COND_GEN.fetch_add(1, Ordering::SeqCst);
     cpu.r[0] = 0;
 }
 
@@ -341,6 +432,7 @@ pub fn delete_lw_cond(cpu: &mut Cpu, _: &mut GuestMemory) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&cpu.r[0]);
+    COND_GEN.fetch_add(1, Ordering::SeqCst);
     cpu.r[0] = match removed {
         Some(c) => {
             guard(&c.state).deleted = true;
@@ -354,10 +446,10 @@ pub fn delete_lw_cond(cpu: &mut Cpu, _: &mut GuestMemory) {
 /// `int sceKernelWaitLwCond(work, unsigned *timeout)`: give up the cond's mutex entirely, wait for
 /// a signal, then take the mutex back with the count it had.
 fn wait_cond(work: u32, timeout: u32, mem: &GuestMemory) -> u32 {
-    let Some(c) = find(conds(), work) else {
+    let Some(c) = cond_of(work) else {
         return ERROR_LW_COND_ERROR;
     };
-    let Some(m) = find(mutexes(), c.mutex) else {
+    let Some(m) = mutex_of(c.mutex) else {
         return ERROR_UNKNOWN_LW_MUTEX_ID;
     };
     let me = me();
@@ -396,7 +488,8 @@ fn wait_cond(work: u32, timeout: u32, mem: &GuestMemory) -> u32 {
     // Take the mutex back whatever happened: the caller expects to hold it.
     let mut s = guard(&m.state);
     if s.owner != 0 || !s.queue.is_empty() {
-        s.queue.push_back(me);
+        let handed = Arc::new(Condvar::new());
+        s.queue.push_back((me, handed.clone()));
         let describe = |s: &MutexState| {
             format!(
                 "LwMutex 0x{:08x} (after cond), owner {}",
@@ -404,10 +497,7 @@ fn wait_cond(work: u32, timeout: u32, mem: &GuestMemory) -> u32 {
                 name(s.owner)
             )
         };
-        s = wait(&m.handed, s, None, &describe, |s| {
-            s.owner == me || s.deleted
-        })
-        .0;
+        s = wait(&handed, s, None, &describe, |s| s.owner == me || s.deleted).0;
     }
     if !s.deleted {
         s.owner = me;
@@ -421,16 +511,17 @@ pub fn wait_lw_cond(cpu: &mut Cpu, mem: &mut GuestMemory) {
 }
 
 fn signal(work: u32, all: bool) -> u32 {
-    let Some(c) = find(conds(), work) else {
+    let Some(c) = cond_of(work) else {
         return ERROR_LW_COND_ERROR;
     };
     let mut s = guard(&c.state);
     if all {
         s.permits = s.waiters;
+        c.signalled.notify_all();
     } else if s.waiters > s.permits {
         s.permits += 1;
+        c.signalled.notify_one();
     }
-    c.signalled.notify_all();
     0
 }
 
@@ -451,6 +542,8 @@ const ERROR_SEMA_OVF: u32 = 0x8002_8103;
 struct SemaState {
     count: i32,
     max: i32,
+    /// Threads currently in `wait_sema` (bounds signal wakeups).
+    waiters: u32,
     deleted: bool,
 }
 
@@ -478,6 +571,7 @@ pub fn create_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
         state: Mutex::new(SemaState {
             count: init,
             max,
+            waiters: 0,
             deleted: false,
         }),
         changed: Condvar::new(),
@@ -486,6 +580,7 @@ pub fn create_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(uid, Arc::new(sema));
+    SEMA_GEN.fetch_add(1, Ordering::SeqCst);
     cpu.r[0] = uid;
 }
 
@@ -495,6 +590,7 @@ pub fn delete_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&cpu.r[0]);
+    SEMA_GEN.fetch_add(1, Ordering::SeqCst);
     cpu.r[0] = match removed {
         Some(sema) => {
             guard(&sema.state).deleted = true;
@@ -508,19 +604,21 @@ pub fn delete_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
 /// `int sceKernelWaitSema(SceUID, int needCount, SceUInt *timeout)`.
 pub fn wait_sema(cpu: &mut Cpu, mem: &mut GuestMemory) {
     let (uid, need, timeout) = (cpu.r[0], cpu.r[1] as i32, cpu.r[2]);
-    let Some(sema) = find(semas(), uid) else {
+    let Some(sema) = sema_of(uid) else {
         cpu.r[0] = ERROR_UNKNOWN_SEMA_ID;
         return;
     };
-    let s = guard(&sema.state);
+    let mut s = guard(&sema.state);
     if need < 1 || need > s.max {
         cpu.r[0] = ERROR_ILLEGAL_COUNT;
         return;
     }
+    s.waiters += 1;
     let describe = |s: &SemaState| format!("Sema 0x{uid:08x}, count {}/{need}", s.count);
     let (mut s, got) = wait(&sema.changed, s, deadline(mem, timeout), &describe, |s| {
         s.count >= need || s.deleted
     });
+    s.waiters -= 1;
     cpu.r[0] = if s.deleted {
         ERROR_UNKNOWN_SEMA_ID
     } else if got {
@@ -536,7 +634,7 @@ pub fn wait_sema(cpu: &mut Cpu, mem: &mut GuestMemory) {
 /// `int sceKernelSignalSema(SceUID, int signalCount)`.
 pub fn signal_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
     let (uid, n) = (cpu.r[0], cpu.r[1] as i32);
-    let Some(sema) = find(semas(), uid) else {
+    let Some(sema) = sema_of(uid) else {
         cpu.r[0] = ERROR_UNKNOWN_SEMA_ID;
         return;
     };
@@ -545,7 +643,11 @@ pub fn signal_sema(cpu: &mut Cpu, _: &mut GuestMemory) {
         ERROR_SEMA_OVF
     } else {
         s.count += n;
-        sema.changed.notify_all();
+        // Wake only as many waiters as the new count can satisfy (one
+        // notify per unit, bounded by who is waiting): no herd per signal.
+        for _ in 0..n.min(s.waiters as i32) {
+            sema.changed.notify_one();
+        }
         0
     };
 }
@@ -995,7 +1097,7 @@ mod tests {
             flag.store(true, Ordering::SeqCst);
             assert_eq!(call(unlock_lw_mutex, &[work, 1], &mut mem), 0);
         });
-        let m = find(mutexes(), work).unwrap();
+        let m = mutex_of(work).unwrap();
         while guard(&m.state).queue.is_empty() {
             std::thread::yield_now();
         }

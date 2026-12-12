@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 divax-core.workspace = true
+divax-debug.workspace = true
 divax-input.workspace = true
 slint = { workspace = true, features = ["unstable-winit-030"] }
 

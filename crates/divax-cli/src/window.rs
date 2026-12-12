@@ -551,6 +551,9 @@ impl Pacer {
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
+        // One wild frame (a scene load, a stall) must not move the average by more
+        // than a sustained overload would: cap its say at twice the budget.
+        let seconds = seconds.min(budget * 2.0);
         self.average += (seconds - self.average) * if self.frames < 10 { 0.35 } else { 0.08 };
         // Shader compilation, scene loads and the change itself spike: judge once settled.
         if self.frames < 30 || now - started < Duration::from_millis(700) {
@@ -589,10 +592,12 @@ impl Pacer {
             self.restart();
             return Some(next);
         }
-        // Up: as far as the time fits, once it has fitted for a moment.
+        // Up: one quarter-step at a time, once the time has fitted for a moment.
+        // Jumping several steps at once overshoots on the next heavier scene and
+        // the scale pumps back down within seconds (visible breathing); a single
+        // step every 1.5 s of headroom is what consoles do.
         let up = (scale_q + 1..=ceiling_q)
-            .take_while(|&q| self.predict(average, scale_q, q, now) <= budget * Self::AIM)
-            .last();
+            .find(|&q| self.predict(average, scale_q, q, now) <= budget * Self::AIM);
         self.fast_since = if up.is_some() { self.fast_since.or(Some(now)) } else { None };
         if let Some(next) = up
             && self.fast_since.is_some_and(|t| now - t >= Duration::from_millis(1500))
@@ -705,6 +710,10 @@ pub(crate) fn render_gpu(
     options: WindowOptions,
 ) -> Result<(), String> {
     divax_boot::devices::boost_realtime_thread();
+    // The last physical core: the guest main thread owns the first, and the
+    // render thread sharing either's core (or an SMT sibling of it) is what
+    // used to slip guest frames by a whole refresh.
+    divax_boot::pin_to(usize::MAX);
     let mut renderer = divax_gpu::Renderer::new()?;
     // Cached secondary-program results name programs by address: none from an earlier renderer.
     divax_gfx::raster::forget_secondary();
@@ -1040,6 +1049,12 @@ pub(crate) fn render_gpu(
                 renderer.set_scale_q(ceiling_q);
             }
             pacer = Pacer::default();
+        } else if outcome.compiled > 0 {
+            // A pipeline compiled this frame spikes the measured time without saying
+            // anything about the scene's sustained load: judge the scale on clean
+            // frames only, both timers restarted from now.
+            pacer.slow_since = None;
+            pacer.fast_since = None;
         } else if let Some((next_q, gpu)) = {
             // The scale is what the GPU pays for: judged on its time when there is one.
             let gpu = pacer.average;

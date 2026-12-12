@@ -10,6 +10,12 @@ pub enum GpuVendor {
     Amd,
     Intel,
     Nvidia,
+    /// Qualcomm Adreno (phones, handhelds; Turnip or the proprietary driver).
+    Qualcomm,
+    /// Arm Mali (phones, single-board computers).
+    Arm,
+    /// Imagination PowerVR (phones, handhelds).
+    Imagination,
     Other,
 }
 
@@ -19,6 +25,9 @@ impl GpuVendor {
             0x1002 => Self::Amd,
             0x8086 => Self::Intel,
             0x10DE => Self::Nvidia,
+            0x5143 => Self::Qualcomm,
+            0x13B5 => Self::Arm,
+            0x1010 => Self::Imagination,
             _ => Self::Other,
         }
     }
@@ -28,8 +37,18 @@ impl GpuVendor {
             Self::Amd => "AMD",
             Self::Intel => "Intel",
             Self::Nvidia => "NVIDIA",
+            Self::Qualcomm => "Qualcomm (Adreno)",
+            Self::Arm => "Arm (Mali)",
+            Self::Imagination => "Imagination (PowerVR)",
             Self::Other => "Other",
         }
+    }
+
+    /// Tile-based phone GPUs: pipeline compilation is comparatively slow there (Mali and
+    /// Adreno drivers especially), so background work is kept to fewer threads than a
+    /// desktop GPU's host can afford.
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Qualcomm | Self::Arm | Self::Imagination)
     }
 }
 

@@ -177,19 +177,62 @@ fn polygon_mode(mode: u32) -> u32 {
 /// (parameter or byte offset), a source offset, and flags (bit 28: convert floats for the
 /// parameter; bits 29..31 = 1, vertex only: bone matrices, as many as the device has).
 fn upload(m: &mut GuestMemory, entries: u32, count: u32, uniforms: u32, buffer: u32, vertex: bool) {
-    for i in 0..count {
-        let e = entries + 12 * i;
-        let (destination, source, flags) = (r32(m, e), r32(m, e + 4), r32(m, e + 8));
+    // Snapshot the entry table once (one bounds check for the whole table,
+    // then local reads): per draw this runs hundreds of times, and three
+    // checked guest reads per entry dominated its cost. The bone limit is
+    // read once, not per bone entry.
+    let total = count.saturating_mul(12);
+    let mut stack = [0u8; 768];
+    let heap: Vec<u8>;
+    let table: &[u8] = if total as usize <= stack.len() {
+        match m.slice(entries, total) {
+            Some(s) => {
+                stack[..s.len()].copy_from_slice(s);
+                &stack[..s.len()]
+            }
+            None => return,
+        }
+    } else {
+        match m.slice(entries, total) {
+            Some(s) => {
+                heap = s.to_vec();
+                &heap
+            }
+            None => return,
+        }
+    };
+    let bone_limit = if vertex {
+        r32(m, DEVICE + D_BONES).wrapping_mul(48).wrapping_add(0x180)
+    } else {
+        0
+    };
+    for i in 0..count as usize {
+        let e = &table[i * 12..i * 12 + 12];
+        let destination = u32::from_le_bytes(e[0..4].try_into().expect("entry word"));
+        let source = u32::from_le_bytes(e[4..8].try_into().expect("entry word"));
+        let flags = u32::from_le_bytes(e[8..12].try_into().expect("entry word"));
         let size = flags & 0x0fff_ffff;
         if vertex && flags >> 29 == 1 {
-            let limit = r32(m, DEVICE + D_BONES)
-                .wrapping_mul(48)
-                .wrapping_add(0x180);
-            let _ = m.copy_within(uniforms + source, buffer + destination, size.min(limit));
+            let _ = m.copy_within(
+                uniforms.wrapping_add(source),
+                buffer.wrapping_add(destination),
+                size.min(bone_limit),
+            );
         } else if flags & 0x1000_0000 != 0 {
-            (fe().write_uniforms_f)(m, buffer, destination, 0, size, uniforms + source * 4);
+            (fe().write_uniforms_f)(
+                m,
+                buffer,
+                destination,
+                0,
+                size,
+                uniforms.wrapping_add(source.wrapping_mul(4)),
+            );
         } else {
-            let _ = m.copy_within(uniforms + source, buffer + destination, size);
+            let _ = m.copy_within(
+                uniforms.wrapping_add(source),
+                buffer.wrapping_add(destination),
+                size,
+            );
         }
     }
 }

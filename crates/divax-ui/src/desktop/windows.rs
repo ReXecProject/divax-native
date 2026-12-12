@@ -41,3 +41,49 @@ pub fn choose_folder(prompt: &str) -> Option<PathBuf> {
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
+
+fn run_dialog(script: String) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// An existing `.divaxsave` to open. None when cancelled.
+pub fn choose_save_file(prompt: &str) -> Option<PathBuf> {
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost = $true}}; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = '{}'; \
+         $d.Filter = 'DivaX save (*.divaxsave)|*.divaxsave'; \
+         if ($d.ShowDialog($owner) -eq 'OK') {{ $d.FileName }}",
+        prompt.replace('\'', "''")
+    );
+    run_dialog(script)
+}
+
+/// Where to write a new `.divaxsave`. None when cancelled.
+pub fn save_file_destination(prompt: &str, file_name: &str) -> Option<PathBuf> {
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost = $true}}; \
+         $d = New-Object System.Windows.Forms.SaveFileDialog; \
+         $d.Title = '{}'; \
+         $d.Filter = 'DivaX save (*.divaxsave)|*.divaxsave'; \
+         $d.DefaultExt = 'divaxsave'; \
+         $d.FileName = '{}'; \
+         if ($d.ShowDialog($owner) -eq 'OK') {{ $d.FileName }}",
+        prompt.replace('\'', "''"),
+        file_name.replace('\'', "''")
+    );
+    run_dialog(script)
+}
