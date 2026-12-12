@@ -3,7 +3,9 @@
 //!
 //! - **Files:** the installed game lives in the app's external files folder
 //!   (`/sdcard/Android/data/<package>/files`), which is also the data folder: `Game/<id>/exec`,
-//!   `Game/<id>/app0`, saves and the shader cache. `divaxctl` puts it there over adb.
+//!   `Game/<id>/app0`, saves and the shader cache. A normal APK carries the game in its
+//!   `assets/game/` and extracts it there on first run ([`extract_embedded_game`]); a folder
+//!   pushed over adb (the developer path) is used as-is.
 //!   `env.txt` there holds `DIVAX_…=value` lines, read at start (switches for testing).
 //! - **Log:** stdout and stderr go to logcat under the tag `DivaX`.
 //! - **Window:** the activity's native window gets the GPU renderer's layer; when the app goes to
@@ -113,6 +115,108 @@ fn game_folder(data: &Path, game: divax_core::GameId) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
+/// Extract the game embedded in the APK (`assets/game/app0/…`, `assets/game/exec/…`) into
+/// `Game/<TitleId>/`, where [`game_folder`] expects it. Extraction goes to a staging folder
+/// and is renamed into place, so an interrupted first run leaves no half-game behind and the
+/// next launch simply extracts again. Returns whether the game is in place afterwards.
+fn extract_embedded_game(app: &AndroidApp, data: &Path, game: divax_core::GameId) -> bool {
+    let manager = app.asset_manager();
+    let root = CString::new("game").unwrap();
+    if manager.open_dir(&root).is_none() {
+        eprintln!("[android] no embedded game in the APK (assets/game is absent)");
+        return false;
+    }
+    let games = data.join("Game");
+    let target = games.join(game.spec().title_id);
+    let staging = games.join(format!(".part-{}", game.spec().title_id));
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        eprintln!("[android] cannot create {}: {e}", staging.display());
+        return false;
+    }
+    let started = Instant::now();
+    let mut state = (0u64, 0u64, 0u64); // bytes, files, last progress report in bytes
+    let result = extract_assets(&manager, "game", &staging, &mut state);
+    let (bytes, files, _) = state;
+    if let Err(e) = result {
+        eprintln!("[android] extracting the embedded game failed: {e}");
+        let _ = std::fs::remove_dir_all(&staging);
+        return false;
+    }
+    if !staging.join("exec/eboot.elf").is_file() {
+        eprintln!("[android] the embedded game has no exec/eboot.elf");
+        let _ = std::fs::remove_dir_all(&staging);
+        return false;
+    }
+    let _ = std::fs::remove_dir_all(&target);
+    if let Err(e) = std::fs::rename(&staging, &target) {
+        eprintln!("[android] cannot move the extracted game into place: {e}");
+        let _ = std::fs::remove_dir_all(&staging);
+        return false;
+    }
+    eprintln!(
+        "[android] extracted the embedded game: {files} files, {:.2} GiB in {:.1} s",
+        bytes as f64 / (1u64 << 30) as f64,
+        started.elapsed().as_secs_f32()
+    );
+    true
+}
+
+/// Copy the asset subtree at `prefix` into `out`, recursively. `state` is (bytes, files,
+/// bytes at last report) for the progress log.
+fn extract_assets(
+    manager: &android_activity::ndk::asset::AssetManager,
+    prefix: &str,
+    out: &Path,
+    state: &mut (u64, u64, u64),
+) -> Result<(), String> {
+    use std::io::Read;
+    let prefix_c = CString::new(prefix).map_err(|e| e.to_string())?;
+    let dir = manager
+        .open_dir(&prefix_c)
+        .ok_or_else(|| format!("cannot open asset directory {prefix}"))?;
+    let names: Vec<String> = dir
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    for name in names {
+        // `AAssetDir` yields either bare names or full asset paths, depending on the platform
+        // version; accept both.
+        let child = if name.contains('/') {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let relative = child.strip_prefix("game/").unwrap_or(&child);
+        let destination = out.join(relative);
+        let child_c = CString::new(child.clone()).map_err(|e| e.to_string())?;
+        if manager.open_dir(&child_c).is_some() {
+            std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
+            extract_assets(manager, &child, &destination, state)?;
+            continue;
+        }
+        let mut asset = manager
+            .open(&child_c)
+            .ok_or_else(|| format!("cannot open asset {child}"))?;
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut file = std::io::BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(&destination).map_err(|e| e.to_string())?,
+        );
+        let copied = std::io::copy(&mut asset, &mut file).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        file.flush().map_err(|e| e.to_string())?;
+        state.0 += copied;
+        state.1 += 1;
+        if state.0 - state.2 >= 256 << 20 {
+            state.2 = state.0;
+            eprintln!("[android] extracting the game: {} MiB…", state.0 >> 20);
+        }
+    }
+    Ok(())
+}
+
 /// The game's entry on Android, from the generated `android_main` (defaults to DivaX).
 pub fn main_with(app: AndroidApp, functions: &'static [(u32, divax_rt::exec::GuestFn)]) {
     main_with_game(app, divax_core::GameId::DivaX, functions);
@@ -135,6 +239,12 @@ pub fn main_with_game(
     return_freed_memory();
     // SAFETY: as in `read_env`.
     unsafe { std::env::set_var("DIVAX_DATA_DIR", &data) };
+    // One-APK installs carry the game in `assets/game/`; a folder pushed over adb (the
+    // developer path) is found as-is and nothing is extracted.
+    let exact = data.join("Game").join(game.spec().title_id);
+    if !exact.join("exec/eboot.elf").is_file() {
+        extract_embedded_game(&app, &data, game);
+    }
     let Some(game) = game_folder(&data, game) else {
         eprintln!(
             "[android] no game in {}: install it from the PC with `divaxctl install --android`",

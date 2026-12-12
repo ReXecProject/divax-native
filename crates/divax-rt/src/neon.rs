@@ -1869,6 +1869,7 @@ unsafe fn round_shift_wide(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe fn shift_x86_inner(
     cpu: &mut Cpu,
     op: ShOp,

@@ -78,7 +78,6 @@ const CHUNK: usize = 8 << 20;
 /// Frames the CPU may be ahead of the GPU.
 const IN_FLIGHT: usize = 3;
 const CACHED_TEXTURES: usize = 1024;
-const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 
 /// The last frame's waits in µs: for the GPU to finish the frame whose resources this one
@@ -971,7 +970,7 @@ impl Renderer {
             samplers: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
-            max_texture_bytes: DEFAULT_MAX_TEXTURE_BYTES,
+            max_texture_bytes: divax_gfx::texture_budget_bytes(),
             copies: HashMap::new(),
             stale: HashMap::new(),
             depths: HashMap::new(),

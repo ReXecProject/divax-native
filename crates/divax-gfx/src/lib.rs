@@ -22,6 +22,95 @@ pub mod usse;
 pub mod video_frames;
 pub mod wgsl;
 
+/// The texture cache budget every backend shares: a sixteenth of the machine's RAM, clamped
+/// to [256 MiB, 1.5 GiB] — the Vita-era 256 MiB constant stays the floor on small machines
+/// and gives way to the device on big ones. `DIVAX_TEXTURE_MB` overrides it outright.
+/// The guest, the OS and the driver share the rest of RAM, which is why the fraction is
+/// small; unified-memory parts (Apple Silicon, phones) report their whole RAM here too,
+/// so the same fraction keeps the cache a modest slice of it.
+pub fn texture_budget_bytes() -> usize {
+    if let Some(mb) = std::env::var("DIVAX_TEXTURE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return (mb.clamp(16, 8192) << 20) as usize;
+    }
+    const FLOOR: u64 = 256 << 20;
+    const CEIL: u64 = 1536 << 20;
+    match system_memory_bytes() {
+        Some(total) => (total / 16).clamp(FLOOR, CEIL) as usize,
+        None => FLOOR as usize,
+    }
+}
+
+/// This machine's RAM in bytes, where the OS volunteers it.
+fn system_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(kib * 1024);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                oldlenp: *mut usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of_val(&bytes);
+        let ok = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut bytes).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+        };
+        return ok.then_some(bytes);
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        #[repr(C)]
+        struct MemoryStatusEx {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) != 0 };
+        return ok.then_some(status.total_phys);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// FNV-1a over bytes: stable identities for programs and dumped data.
 pub fn hash64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {

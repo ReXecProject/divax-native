@@ -210,6 +210,16 @@ fn thumb32(low: u16, high: u16, address: u32) -> Decoded {
             _ => {}
         }
     }
+    // LDMIA.W / POP.W (`11101 00x1x0x Rn`, reglist): loading the pc ends the function, like the
+    // 16-bit pop above. Without this the walk falls through the literal pool after the pop and
+    // claims the next stub (`bx lr` thunks sit right behind epilogues) as part of this body, so a
+    // vtable pointer to that stub is then never made an entry of its own.
+    if low & 0xFE00 == 0xE800 && low & 0x0040 == 0 && low & 0x0010 != 0 && high & 0x8000 != 0 {
+        return Decoded {
+            size: 4,
+            flow: Flow::Return,
+        };
+    }
     NEXT_32
 }
 
@@ -369,6 +379,8 @@ mod tests {
     fn thumb_returns_and_stops() {
         assert_eq!(thumb(0x4770, 0, 0).flow, Flow::Return); // bx lr
         assert_eq!(thumb(0xBD10, 0, 0).flow, Flow::Return); // pop {r4, pc}
+        assert_eq!(thumb(0xE8BD, 0x87F0, 0).flow, Flow::Return); // pop.w {r4-r10, pc}
+        assert_eq!(thumb(0xE8BD, 0x07F0, 0).flow, Flow::Next); // ldmia.w sp!, {r4-r10}
         assert_eq!(thumb(0x4780, 0, 0).flow, Flow::Next); // blx r0: an indirect call returns
         // beq.w from the game (0x81000996: f000 8084) -> 0x81000aa2, per capstone.
         assert_eq!(

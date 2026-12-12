@@ -47,7 +47,6 @@ fn note(outcome: &mut Outcome, text: String) {
 /// Raw SRV alignment: 16 bytes (`FirstElement` is in 4-byte `u32` elements).
 const RAW_ALIGN: usize = 16;
 const CACHED_TEXTURES: usize = 1024;
-const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
 const SRV_SLOTS: usize = (TEXTURE_BINDINGS + MAX_UNITS) as usize;
 
@@ -716,7 +715,7 @@ impl Renderer11 {
             stale: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
-            max_texture_bytes: DEFAULT_MAX_TEXTURE_BYTES,
+            max_texture_bytes: divax_gfx::texture_budget_bytes(),
             parsed: HashMap::new(),
             vshaders: HashMap::new(),
             pshaders: HashMap::new(),

@@ -659,7 +659,6 @@ fn optimal_layouts() -> bool {
 }
 
 const CACHED_TEXTURES: usize = 1024;
-const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
 /// Descriptor sets per pool; a frame takes another pool when one runs out.
 const SETS_PER_POOL: u32 = 2048;
 /// The bytes a dynamic binding of a draw's set covers: the most a draw's attribute words
@@ -2198,7 +2197,7 @@ impl Renderer {
             samplers: HashMap::default(),
             textures: HashMap::default(),
             texture_bytes: 0,
-            max_texture_bytes: DEFAULT_MAX_TEXTURE_BYTES,
+            max_texture_bytes: divax_gfx::texture_budget_bytes(),
             copies: HashMap::default(),
             stale: HashMap::default(),
             depths: HashMap::default(),

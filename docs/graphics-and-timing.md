@@ -50,15 +50,17 @@ First-run pipeline compilation stalls are eliminated cleanly via:
 
 ## Frame-rate rules & VSync
 
-Players choose **60 FPS**, **120 FPS**, or **Unlimited** (capped at 240):
+Players choose **60 FPS**, **120 FPS**, or **Unlimited** (pacing capped at 480; the refresh rate
+reported to the game follows the measured rate):
 
-- **The setting is the game's frame rate,** whatever rate it was made for. The vblanks the game
-  waits between two shown frames are measured (1 for a 60 FPS game, 2 for a 30 FPS one;
-  `devices::vblanks_per_frame`). A vblank then lasts `1 / (fps × that)` and the refresh rate the
-  game is told is `fps × that`, so a 60 FPS game is not run at 120 by a setting of 60.
-- **Project DIVA X** applies the setting during songs (its PV clock follows the music); its
-  menus step their animation once a frame and stay at 60. F and F 2nd apply it everywhere.
-- **Movies** play at 60 so 29.97 FPS videos keep their speed.
+- **The setting is the game's frame rate everywhere** — menus and movies included — whatever
+  rate it was made for. The vblanks the game waits between two shown frames are measured
+  (1 for a 60 FPS game, 2 for a 30 FPS one; `devices::vblanks_per_frame`). A vblank then lasts
+  `1 / (fps × that)` and the refresh rate the game is told is `fps × that`, so a 60 FPS game is
+  not run at 120 by a setting of 60. A setting of **30** always means the native Vita clock.
+- **Songs** follow the music's clock regardless of menu state.
+- **Movies** keep their speed at any rate: `align_movie_frame` spaces the frames of each
+  29.97 FPS picture so exactly one frame per picture opens the player's >16.667 ms gate.
 - **Known artefact:** a 30 FPS game run at 60 steps its animations by half frames. DIVA X's
   difficulty plate over a song blinks out for one frame every 16 frames this way; at 30 FPS it
   does not.

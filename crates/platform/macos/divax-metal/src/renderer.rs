@@ -234,7 +234,6 @@ const CHUNK: usize = 8 << 20;
 /// Frames the CPU may be ahead of the GPU (triple buffered).
 const IN_FLIGHT: usize = 3;
 const CACHED_TEXTURES: usize = 1024;
-const DEFAULT_MAX_TEXTURE_BYTES: usize = 256 << 20;
 const DEFAULT_MAX_STATIC_BYTES: usize = 64 << 20;
 const STATIC_BUFFER_THRESHOLD: usize = 4096;
 
@@ -621,7 +620,7 @@ impl Renderer {
             samplers: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
-            max_texture_bytes: DEFAULT_MAX_TEXTURE_BYTES,
+            max_texture_bytes: divax_gfx::texture_budget_bytes(),
             static_buffers: HashMap::new(),
             seen_static: HashSet::new(),
             static_bytes: 0,

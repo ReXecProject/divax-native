@@ -278,8 +278,12 @@ pub fn analyze(elf: &Elf32, module: &ModuleInfo, nids: &NidMap) -> Analysis {
     }
 
     // Leaves: a short body ending in `bx lr` right where a function ends. Empty virtual methods and
-    // `return 0` stubs are exactly this, and nothing but their position proves they exist.
-    for _ in 0..2 {
+    // `return 0` stubs are exactly this, and nothing but their position proves they exist. To a
+    // fixpoint, not a fixed count: a leaf added in one round is the terminator the next leaf in a
+    // stub pool is found after, and the drain can claim a neighbouring function (with its epilogue)
+    // only after the leaf that calls it exists — two rounds miss the second-order neighbours.
+    loop {
+        let before = discovery.functions.len();
         let found = discovery.walker.uncovered_leaves();
         if found.is_empty() {
             break;
@@ -288,6 +292,9 @@ pub fn analyze(elf: &Elf32, module: &ModuleInfo, nids: &NidMap) -> Analysis {
             discovery.add(entry, thumb, Source::Leaf, None);
         }
         discovery.drain();
+        if discovery.functions.len() == before {
+            break;
+        }
     }
 
     // 3. ARM prologues, but only where nothing is claimed: this game's text is Thumb throughout, and
@@ -734,8 +741,9 @@ impl Walker<'_> {
         (prologues, callees, pointers)
     }
 
-    /// A `bx lr` / `pop {pc}` right after a covered instruction that ends a function: a leaf with no
-    /// prologue. Only its position is evidence, so the instruction before it has to be a terminator
+    /// A leaf right after a covered instruction that ends a function: a `bx lr` / `pop {pc}`, or a
+    /// short body that walks cleanly to a return (a comparator has no prologue and no caller in the
+    /// image). Only its position is evidence, so the instruction before it has to be a terminator
     /// that a body already claims.
     fn uncovered_leaves(&self) -> Vec<Seed> {
         let mut found = Vec::new();
@@ -753,6 +761,20 @@ impl Walker<'_> {
                 };
                 let returns = matches!(decode::thumb(low, high, address).flow, Flow::Return);
                 if returns && self.ends_before(address) {
+                    found.push((address, true));
+                } else if self.terminator_before(address) == Some(Flow::Return)
+                    && let Some(walked) = self.walk(address, true)
+                    && walked.clean
+                    && (2..=32).contains(&walked.body.len())
+                    && self.leaf_body(&walked)
+                {
+                    // A leaf with a body, not just `bx lr`: a qsort comparator is the type specimen
+                    // (`ldr r0,[r0]` ×2, `subs`, `bx lr` right after the previous function's pop).
+                    // Nothing calls it directly and no word in the image holds its address, so this
+                    // position — a short, contiguous, uncovered body ending in a return, starting
+                    // where a covered return ends — is the only evidence it exists. The constraints
+                    // keep switch case blocks (which branch into a covered continuation) and literal
+                    // pools (which walk into the next entry and stop there) from qualifying.
                     found.push((address, true));
                 }
             }
@@ -805,20 +827,9 @@ impl Walker<'_> {
 
     /// Whether a covered instruction that ends a function ends exactly at `address`.
     fn ends_before(&self, address: u32) -> bool {
-        let previous = address.wrapping_sub(2);
-        if !self.covered.contains_key(&previous) {
-            return false;
-        }
-        let low = self.elf.u16(previous).unwrap_or(0);
-        let high = if low >= 0xE800 {
-            self.elf.u16(previous.wrapping_add(2)).unwrap_or(0)
-        } else {
-            0
-        };
-        let prev = decode::thumb(low, high, previous);
-        previous + u32::from(prev.size) == address
-            && matches!(
-                prev.flow,
+        matches!(
+            self.terminator_before(address),
+            Some(
                 Flow::Return
                     | Flow::Stop
                     | Flow::Branch {
@@ -826,6 +837,54 @@ impl Walker<'_> {
                         ..
                     }
             )
+        )
+    }
+
+    /// The flow of the covered instruction ending exactly at `address`, if there is one. The
+    /// terminator may be a 16-bit instruction ending at `address` or a 32-bit one (`pop.w {…, pc}`)
+    /// starting four bytes before it.
+    fn terminator_before(&self, address: u32) -> Option<Flow> {
+        let previous = [2u32, 4].into_iter().find_map(|size| {
+            let at = address.wrapping_sub(size);
+            self.covered.contains_key(&at).then_some(at)
+        })?;
+        let low = self.elf.u16(previous).unwrap_or(0);
+        let high = if low >= 0xE800 {
+            self.elf.u16(previous.wrapping_add(2)).unwrap_or(0)
+        } else {
+            0
+        };
+        let prev = decode::thumb(low, high, previous);
+        (previous + u32::from(prev.size) == address).then_some(prev.flow)
+    }
+
+    /// Whether a walked body looks like a whole leaf function standing in an uncovered gap: one
+    /// contiguous range, nothing in it already claimed, every call/branch target inside it or a
+    /// known entry, and its last instruction a return.
+    fn leaf_body(&self, walked: &Walked) -> bool {
+        let mut addresses: Vec<u32> = walked.body.keys().copied().collect();
+        addresses.sort_unstable();
+        let Some(&last) = addresses.last() else {
+            return false;
+        };
+        let contiguous = addresses.windows(2).all(|pair| {
+            pair[0] + u32::from(walked.body[&pair[0]]) == pair[1]
+        });
+        let low = self.elf.u16(last).unwrap_or(0);
+        let high = if low >= 0xE800 {
+            self.elf.u16(last.wrapping_add(2)).unwrap_or(0)
+        } else {
+            0
+        };
+        contiguous
+            && !walked.body.keys().any(|at| self.covered.contains_key(at))
+            && matches!(decode::thumb(low, high, last).flow, Flow::Return)
+            && walked.calls.iter().all(|call| {
+                let target = call.target & !1;
+                self.entries.contains(&target)
+                    || self.stubs.contains(&target)
+                    || walked.body.contains_key(&target)
+            })
     }
 
     /// `stmdb sp!, {..., lr }` at 4-aligned addresses no function covers: ARM entries.

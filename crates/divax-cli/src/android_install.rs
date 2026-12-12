@@ -672,6 +672,46 @@ fn build(tc: &Toolchain, layout: &Layout, ndk: &Path, jobs: u32) -> Result<PathB
     }
 }
 
+/// Every file of the installed game (`app0/` and `exec/`), as `(name in the APK, source, size)`,
+/// sorted by APK name so packing is deterministic. The runtime extracts them on first run.
+fn embedded_game_files(layout: &Layout) -> Result<Vec<(String, PathBuf, u64)>, String> {
+    let mut files = Vec::new();
+    for (root, prefix) in [(&layout.app0, "assets/game/app0"), (&layout.exec, "assets/game/exec")] {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in
+                std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?
+            {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+                    let mut name = String::from(prefix);
+                    for part in relative.components() {
+                        name.push('/');
+                        name.push_str(&part.as_os_str().to_string_lossy());
+                    }
+                    let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                    files.push((name, path, size));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    // The hand-written zip in `apk.rs` is a 32-bit zip: the whole package must stay under 4 GiB.
+    let total: u64 = files.iter().map(|(_, _, size)| *size).sum();
+    if total > (4u64 << 30) - (512u64 << 20) {
+        return Err(format!(
+            "The game is too large for one APK ({:.2} GiB); the package format caps at 4 GiB.",
+            total as f64 / (1u64 << 30) as f64
+        ));
+    }
+    Ok(files)
+}
+
 /// The installed game's title id.
 fn title_id(layout: &Layout) -> String {
     let text = std::fs::read_to_string(&layout.manifest).unwrap_or_default();
@@ -737,6 +777,15 @@ fn install(args: &[String]) -> Result<(), String> {
         let (legacy, foreground) = crate::android_icon::pictures()?;
         let icon = apk::icon_resources(&package, &legacy, &foreground, crate::android_icon::BACKGROUND);
         let key = apk::signing_key(&paths.root.join("android-signing-key.der"))?;
+        // The whole game rides inside the APK (`assets/game/…`): one file to copy to the phone,
+        // extracted on first run (see `android::extract_embedded_game`). No separate data push.
+        let game_files = embedded_game_files(&layout)?;
+        let game_bytes: u64 = game_files.iter().map(|(_, _, size)| *size).sum();
+        eprintln!(
+            "packing {} game files ({:.2} GiB) into the APK",
+            game_files.len(),
+            game_bytes as f64 / (1u64 << 30) as f64
+        );
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         apk::write(
             &apk_path,
@@ -757,6 +806,11 @@ fn install(args: &[String]) -> Result<(), String> {
                 name,
                 source: apk::Source::Bytes(bytes),
                 // Android 11 and later map `resources.arsc` from the package: stored, aligned.
+                align: 4,
+            }))
+            .chain(game_files.iter().map(|(name, path, _)| apk::Entry {
+                name,
+                source: apk::Source::File(path),
                 align: 4,
             }))
             .collect::<Vec<_>>(),

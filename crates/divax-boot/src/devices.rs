@@ -340,8 +340,10 @@ static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(60.0f32.to_bits());
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
 
-/// The most frames a second "unlimited" gives: the ceiling of the measured rate.
-const UNLIMITED_CAP: u32 = 240;
+/// The most frames a second "unlimited" gives: the ceiling of the measured rate. The refresh
+/// rate reported to the game follows the *measured* rate (see [`refresh_rate_hz`]), so the cap
+/// only bounds pacing, never what the game is told.
+const UNLIMITED_CAP: u32 = 480;
 
 /// Vertical blanks the game waits between two frames it shows: 1 for a game made for 60 FPS,
 /// 2 for one made for 30. A frame rate setting is a rate of the game's frames, so a vblank lasts
@@ -398,19 +400,15 @@ pub fn target_fps() -> u32 {
     TARGET_FPS.load(Ordering::Relaxed)
 }
 
-/// The frame rate outside songs. The movie player takes a picture only when a frame starts more
-/// than 16.667 ms after the one before (see [`align_movie_frame`]), so above 60 a movie stalls;
-/// and the menus step much of their animation once a frame, so above 60 they run fast. Songs
-/// follow the music's clock, so the setting applies only while one is played.
-const BASE_FPS: u32 = 60;
-
-/// The frame rate in force now: the setting while a song is played (and the game's own 30 fps
-/// always), otherwise [`BASE_FPS`].
-fn effective_fps(now: u64) -> u32 {
+/// The frame rate in force now: the setting, everywhere — menus and movies included. (It used
+/// to apply only while a song played, with menus and movies held at 60: the movie player takes
+/// a picture only when a frame starts more than 16.667 ms after the one before, which
+/// [`align_movie_frame`] now spaces out at any rate, and frame-stepped menu animation runs at
+/// the target rate. Songs follow the music's clock regardless; the game's own 30 fps setting
+/// always means its native clock.)
+fn effective_fps(_now: u64) -> u32 {
     match target_fps() {
         30 => 30,
-        _ if crate::video::movie_playing(now) => BASE_FPS,
-        _ if !divax_rt::system::song_playing() => BASE_FPS,
         fps => fps,
     }
 }
@@ -716,7 +714,7 @@ fn fast_load_enabled() -> bool {
 /// the rate the frame-rate setting gives.
 pub(crate) fn wait_vblank(count: u32) {
     frame_thread_priority();
-    // Unlimited still stops at the rate the measured clock can follow (240), so the refresh rate
+    // Unlimited still stops at the cap the measured clock can follow, so the refresh rate
     // the game scales its timing by always matches the frames it really gets.
     let now = boot_time().elapsed().as_nanos() as u64;
     let fps = match effective_fps(now) {
@@ -1023,8 +1021,8 @@ mod press_tests {
     #[test]
     fn refresh_rate_scales_with_target_fps() {
         // One vblank a frame until a 30 FPS rhythm is proven (see VBLANKS_PER_FRAME):
-        // outside a song the rate is capped at 60, in a song the setting is the rate.
-        for (fps, expected) in [(30, 59.940_05f32), (60, 60.0), (120, 60.0), (0, 60.0)] {
+        // the setting is the rate everywhere now, menus and movies included.
+        for (fps, expected) in [(30, 59.940_05f32), (60, 60.0), (120, 120.0), (0, 60.0)] {
             set_target_fps(fps);
             let got = refresh_rate_hz();
             assert!((got - expected).abs() < 1e-4, "menu fps={fps} got={got}");
@@ -1122,7 +1120,7 @@ mod movie_pacing_tests {
     #[test]
     fn movie_frames_open_the_player_gate_once_per_picture() {
         const GATE: u64 = 16_667_000;
-        for (fps, want) in [(60, 2), (120, 4), (UNLIMITED_CAP, 8)] {
+        for (fps, want) in [(60, 2), (120, 4), (240, 8), (UNLIMITED_CAP, 16)] {
             let (frames, short) = movie_frames(fps);
             assert_eq!(frames, want, "{fps} fps");
             let long = MOVIE_PICTURE_NS - (frames - 1) * short;
