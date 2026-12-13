@@ -4,12 +4,12 @@
 
 use crate::{Dump, Options};
 #[cfg(target_os = "macos")]
-use divax_gfx::gxp::{Kind, Program};
+use divax_engine::gxp::{Kind, Program};
 #[cfg(target_os = "macos")]
-use divax_gfx::stream::{Attribute, StreamLayout, VertexProgram};
+use divax_engine::stream::{Attribute, StreamLayout, VertexProgram};
 #[cfg(target_os = "macos")]
-use divax_gfx::{msl, usse::exec::Code};
-use divax_gfx::raster;
+use divax_engine::{msl, usse::exec::Code};
+use divax_engine::raster;
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -86,7 +86,7 @@ pub fn translate(args: &[String]) -> ExitCode {
 fn layout(program: &Program) -> VertexProgram {
     let mut attributes = Vec::new();
     for p in &program.parameters {
-        if p.category == divax_gfx::gxp::Category::Attribute {
+        if p.category == divax_engine::gxp::Category::Attribute {
             attributes.push(Attribute {
                 stream: 0,
                 offset: 16 * attributes.len() as u16,
@@ -118,7 +118,7 @@ pub fn compare(args: &[String]) -> ExitCode {
         eprintln!("--file is required");
         return ExitCode::from(2);
     };
-    let frame: divax_gfx::stream::Frame = match std::fs::read_to_string(&path)
+    let frame: divax_engine::stream::Frame = match std::fs::read_to_string(&path)
         .map_err(|e| e.to_string())
         .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
     {
@@ -239,7 +239,7 @@ pub fn compare(args: &[String]) -> ExitCode {
                     let _ = std::fs::create_dir_all(out);
                     let file = out.join(format!("{}_{address:08x}_gpu.png", frame.index));
                     if let Err(e) =
-                        divax_gfx::png::encode(gw, gh, &b).and_then(|d| std::fs::write(file, d))
+                        divax_engine::png::encode(gw, gh, &b).and_then(|d| std::fs::write(file, d))
                     {
                         eprintln!("{e}");
                     }
@@ -269,7 +269,7 @@ pub fn compare(args: &[String]) -> ExitCode {
             for (name, data) in [("software", &a), ("gpu", &b)] {
                 let file = out.join(format!("{}_{address:08x}_{name}.png", frame.index));
                 if let Err(e) =
-                    divax_gfx::png::encode(w, h, data).and_then(|b| std::fs::write(file, b))
+                    divax_engine::png::encode(w, h, data).and_then(|b| std::fs::write(file, b))
                 {
                     eprintln!("{e}");
                 }
@@ -290,10 +290,10 @@ pub fn compare(args: &[String]) -> ExitCode {
 /// use. The first check to run on a new Windows machine.
 #[cfg(any(windows, target_os = "linux"))]
 pub fn gpu_check(args: &[String]) -> ExitCode {
-    use divax_gfx::gxp::Program;
-    use divax_gfx::raster::Store;
-    use divax_gfx::shader_cache::ShaderCache;
-    use divax_gfx::usse::exec::Code;
+    use divax_engine::gxp::Program;
+    use divax_engine::raster::Store;
+    use divax_engine::shader_cache::ShaderCache;
+    use divax_engine::usse::exec::Code;
     use std::collections::HashSet;
     let dir = args
         .windows(2)
@@ -324,7 +324,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
         let code = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
         Ok((program, code))
     };
-    let check = |wgsl: Result<divax_gfx::wgsl::Function, String>,
+    let check = |wgsl: Result<divax_engine::wgsl::Function, String>,
                  entry: &str,
                  stage: naga::ShaderStage|
      -> Result<(), String> {
@@ -333,7 +333,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
         if let Some(out) = std::env::var_os("DIVAX_DUMP_WGSL") {
             let out = std::path::PathBuf::from(out);
             let _ = std::fs::create_dir_all(&out);
-            let name = format!("{entry}-{:016x}.wgsl", divax_gfx::hash64(wgsl.source.as_bytes()));
+            let name = format!("{entry}-{:016x}.wgsl", divax_engine::hash64(wgsl.source.as_bytes()));
             let _ = std::fs::write(out.join(name), &wgsl.source);
         }
         let (hlsl, _name) = divax_d3d12::hlsl::translate(&wgsl.source, entry, stage)?;
@@ -342,7 +342,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
         if let Some(out) = std::env::var_os("DIVAX_DUMP_HLSL") {
             let out = std::path::PathBuf::from(out);
             let _ = std::fs::create_dir_all(&out);
-            let name = format!("{entry}-{:016x}.hlsl", divax_gfx::hash64(hlsl.as_bytes()));
+            let name = format!("{entry}-{:016x}.hlsl", divax_engine::hash64(hlsl.as_bytes()));
             let _ = std::fs::write(out.join(name), &hlsl);
         }
         #[cfg(windows)]
@@ -369,7 +369,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
                 Err(_) => missing += 1,
                 Ok((program, code)) => {
                     match check(
-                        divax_gfx::wgsl::vertex(&program, &code, &v.vertex),
+                        divax_engine::wgsl::vertex(&program, &code, &v.vertex),
                         "vmain",
                         naga::ShaderStage::Vertex,
                     ) {
@@ -384,7 +384,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
                 Err(_) => missing += 1,
                 Ok((program, code)) => {
                     match check(
-                        divax_gfx::wgsl::fragment(&program, &code, v.natural),
+                        divax_engine::wgsl::fragment(&program, &code, v.natural),
                         "fmain",
                         naga::ShaderStage::Fragment,
                     ) {
@@ -401,7 +401,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
         } else {
             naga::ShaderStage::Fragment
         };
-        divax_d3d12::hlsl::translate(divax_gfx::wgsl::SHOW, entry, stage).map(|_| ())
+        divax_d3d12::hlsl::translate(divax_engine::wgsl::SHOW, entry, stage).map(|_| ())
     });
     for (entry, r) in ["vshow", "fshow"].iter().zip(show) {
         if let Err(e) = r {

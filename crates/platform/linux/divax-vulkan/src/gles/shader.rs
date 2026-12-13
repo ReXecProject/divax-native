@@ -1,7 +1,7 @@
 //! WGSL → GLSL ES 3.00 (`#version 300 es`) with naga, for the Android OpenGL ES 3.0 fallback.
 //!
 //! OpenGL ES 3.0 has no shader storage buffers (SSBOs arrived in 3.1). Every storage buffer in
-//! `divax_gfx::wgsl` is lowered before naga runs:
+//! `divax_engine::wgsl` is lowered before naga runs:
 //! - `sa` (secondary attributes, ≤ 256 words) → uniform buffer (`array<vec4<u32>, 64>`, binding 0).
 //! - `info` (≤ 32 words) → uniform buffer (`array<vec4<u32>, 8>`, binding 1).
 //! - `ub` and all vertex streams `v0`–`v15` → one shared `GL_R32UI` 2D integer texture
@@ -84,7 +84,7 @@ fn rewrite_indexed(source: &str, name: &str, func: &str) -> String {
     out
 }
 
-/// Lower a `divax_gfx::wgsl` game shader so it uses no `var<storage, ...>` bindings and validates
+/// Lower a `divax_engine::wgsl` game shader so it uses no `var<storage, ...>` bindings and validates
 /// cleanly for OpenGL ES 3.0.
 pub fn lower_wgsl(source: &str, stage: naga::ShaderStage) -> String {
     let mut lines = Vec::new();
@@ -182,8 +182,8 @@ pub fn translate(
         if let Some(binding) = &module.global_variables[mapping.texture].binding {
             let unit = if binding.binding == TEX_MEM_BINDING {
                 TEX_MEM_BINDING
-            } else if binding.binding >= divax_gfx::wgsl::TEXTURE_BINDINGS {
-                binding.binding - divax_gfx::wgsl::TEXTURE_BINDINGS
+            } else if binding.binding >= divax_engine::wgsl::TEXTURE_BINDINGS {
+                binding.binding - divax_engine::wgsl::TEXTURE_BINDINGS
             } else {
                 binding.binding
             };
@@ -223,9 +223,9 @@ mod tests {
 
     #[test]
     fn show_pass_translates_to_gles300() {
-        let vs = translate(divax_gfx::wgsl::SHOW, "vshow", naga::ShaderStage::Vertex, false).unwrap();
-        let fs = translate(divax_gfx::wgsl::SHOW, "fshow", naga::ShaderStage::Fragment, false).unwrap();
-        let ov = translate(divax_gfx::wgsl::SHOW, "fover", naga::ShaderStage::Fragment, false).unwrap();
+        let vs = translate(divax_engine::wgsl::SHOW, "vshow", naga::ShaderStage::Vertex, false).unwrap();
+        let fs = translate(divax_engine::wgsl::SHOW, "fshow", naga::ShaderStage::Fragment, false).unwrap();
+        let ov = translate(divax_engine::wgsl::SHOW, "fover", naga::ShaderStage::Fragment, false).unwrap();
         for s in [&vs, &fs, &ov] {
             assert!(s.source.starts_with("#version 300 es"), "{}", s.source);
             assert!(!s.source.contains("buffer "), "no SSBOs in ES 3.0: {}", s.source);

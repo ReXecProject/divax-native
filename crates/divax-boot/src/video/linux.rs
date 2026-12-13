@@ -11,7 +11,7 @@
 //! (offsets measured in FFmpeg 8's headers too; hardware decode covers libavcodec 61..=63).
 
 use super::DecodedFrame;
-use divax_gfx::video_frames::{Plane, Surface};
+use divax_engine::video_frames::{Plane, Surface};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -482,7 +482,7 @@ impl HostDecoder {
     /// Leave the next pictures on the GPU when the decoder and a renderer can (`on`), else
     /// copy them out.
     pub(crate) fn want_gpu_frames(&mut self, on: bool) {
-        self.gpu_out = on && divax_gfx::video_frames::accepted();
+        self.gpu_out = on && divax_engine::video_frames::accepted();
     }
 
     /// The picture in `self.frame` (a VA-API surface) as DMA-BUFs: waits for its decode, and
@@ -492,7 +492,7 @@ impl HostDecoder {
         if let Err(why) = &picture {
             eprintln!("[video] pictures are copied out of the GPU: {why}");
             self.gpu_out = false;
-            divax_gfx::video_frames::refuse();
+            divax_engine::video_frames::refuse();
         }
         picture.ok()
     }
@@ -594,7 +594,7 @@ impl HostDecoder {
             })
         };
         Ok(Surface {
-            id: divax_gfx::video_frames::surface_id(),
+            id: divax_engine::video_frames::surface_id(),
             width: u32_at(4),
             height: u32_at(8),
             modifier,

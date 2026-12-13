@@ -9,7 +9,7 @@ description = "Draws captured GXM frames on the GPU with Vulkan (Linux)"
 
 [dependencies]
 divax-core.workspace = true
-divax-gfx.workspace = true
+divax-engine.workspace = true
 
 # Everything is loaded at run time (libvulkan.so.1) or pure Rust (naga), so building the game
 # on the player's machine needs no Vulkan SDK or system headers.

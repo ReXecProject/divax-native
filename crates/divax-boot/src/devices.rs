@@ -792,7 +792,7 @@ pub(crate) fn wait_vblank(count: u32) {
     static LAST_FPS: AtomicU32 = AtomicU32::new(0);
     if LAST_FPS.swap(fps, Ordering::Relaxed) != fps {
         // Surfaces are kept for a time, counted in frames at this rate.
-        divax_gfx::raster::set_frame_rate(fps);
+        divax_engine::raster::set_frame_rate(fps);
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         LOCKED_IDEAL.store(0, Ordering::Relaxed);
     }

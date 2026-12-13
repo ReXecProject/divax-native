@@ -49,7 +49,7 @@ impl Side {
                 (tile * 1024 + in_tile) * i64::from(bpp)
             }
             SWIZZLED => {
-                let m = divax_gfx::texture::morton(
+                let m = divax_engine::texture::morton(
                     dx,
                     dy,
                     width.next_power_of_two(),
@@ -101,12 +101,12 @@ pub fn copy(c: &mut Cpu, m: &mut GuestMemory) {
         && (src.x, src.y, dest.x, dest.y) == (0, 0, 0, 0)
         && src.stride == dest.stride
         && pixel_bytes(src_format).is_some_and(|bpp| src.stride as u32 == width * bpp)
-        && divax_gfx::video_frames::alias(src.address, dest.address, src.stride as u32 * height);
+        && divax_engine::video_frames::alias(src.address, dest.address, src.stride as u32 * height);
     #[cfg(not(unix))]
     let aliased = false;
     #[cfg(unix)]
     if !aliased {
-        divax_gfx::video_frames::forget(dest.address);
+        divax_engine::video_frames::forget(dest.address);
     }
     c.r[0] = if aliased {
         0

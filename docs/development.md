@@ -41,7 +41,7 @@ divaxctl install --xbone   --game <divax|divaf2nd|divaf>   # Windows PC required
 
 ## Updating runtime crates on an installed game
 
-When developing `divax-native`, `divax-boot`, `divax-rt`, `divax-gpu`, `divax-gfx`, `divax-audio`,
+When developing `divax-native`, `divax-boot`, `divax-rt`, `divax-gpu`, `divax-engine`, `divax-audio`,
 `divax-input`, `divax-d3d12`, `divax-vulkan`, `divax-metal`, or `divax-xbone`, rebuild an existing
 installation cleanly from the decrypted folder it was installed from:
 

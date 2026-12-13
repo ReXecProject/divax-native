@@ -859,12 +859,12 @@ fn surfaces(
     color_ptr: u32,
     depth_ptr: u32,
 ) -> (
-    divax_gfx::stream::ColorSurface,
-    Option<divax_gfx::stream::DepthSurface>,
+    divax_engine::stream::ColorSurface,
+    Option<divax_engine::stream::DepthSurface>,
 ) {
     let word = |p: u32, i: u32| mem.read_u32(p + 4 * i).unwrap_or(0);
     let color = if color_ptr != 0 {
-        divax_gfx::stream::ColorSurface {
+        divax_engine::stream::ColorSurface {
             format: word(color_ptr, 0),
             surface_type: word(color_ptr, 1),
             scale_mode: word(color_ptr, 2),
@@ -875,9 +875,9 @@ fn surfaces(
             data: word(color_ptr, 7),
         }
     } else {
-        divax_gfx::stream::ColorSurface::default()
+        divax_engine::stream::ColorSurface::default()
     };
-    let depth = (depth_ptr != 0).then(|| divax_gfx::stream::DepthSurface {
+    let depth = (depth_ptr != 0).then(|| divax_engine::stream::DepthSurface {
         format: word(depth_ptr, 0) & 0xFFFF,
         surface_type: word(depth_ptr, 0) >> 16,
         depth_data: word(depth_ptr, 1),
@@ -901,8 +901,8 @@ pub(crate) fn begin_scene_at(
 
 fn begin_scene_on(
     handle: u32,
-    color: divax_gfx::stream::ColorSurface,
-    depth: Option<divax_gfx::stream::DepthSurface>,
+    color: divax_engine::stream::ColorSurface,
+    depth: Option<divax_engine::stream::DepthSurface>,
 ) -> u32 {
     if gxm().contexts.get(&handle).is_some_and(|c| !c.in_scene) {
         crate::capture::begin_scene(color, depth);
@@ -1012,7 +1012,7 @@ pub(crate) static FRONTEND: divax_native::gfx::Frontend = divax_native::gfx::Fro
     set_depth_write: |ctx, on| crate::capture::with_state(ctx, |s| s.state.depth_write = on),
     set_viewport: |ctx, offset, scale| {
         crate::capture::with_state(ctx, |s| {
-            s.state.viewport = divax_gfx::stream::Viewport {
+            s.state.viewport = divax_engine::stream::Viewport {
                 enabled: true,
                 offset,
                 scale,
@@ -1130,11 +1130,11 @@ pub(crate) fn set_texture_sampler(
 }
 
 /// A texture object as the draw stream describes it.
-pub(crate) fn read_texture(mem: &GuestMemory, texture: u32) -> divax_gfx::stream::Texture {
+pub(crate) fn read_texture(mem: &GuestMemory, texture: u32) -> divax_engine::stream::Texture {
     let w = |o: u32| mem.read_u32(texture + o).unwrap_or(0);
     let (size, bits) = (w(TEX_SIZE), w(TEX_BITS));
     let kind = bits & 0xF;
-    divax_gfx::stream::Texture {
+    divax_engine::stream::Texture {
         format: w(TEX_FORMAT),
         texture_type: kind,
         data: w(TEX_DATA),

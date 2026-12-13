@@ -2,13 +2,13 @@
 
 use crate::WindowLayer;
 use crate::shader_cache::{ShaderCache, Variant};
-use divax_gfx::gxp::{Category, Kind, Program};
-use divax_gfx::msl::{self, Function};
-use divax_gfx::raster::{Store, secondary_attributes, surface_life};
-use divax_gfx::screen::{scale_coord, scale_dim};
-use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
-use divax_gfx::texture;
-use divax_gfx::usse::exec::Code;
+use divax_engine::gxp::{Category, Kind, Program};
+use divax_engine::msl::{self, Function};
+use divax_engine::raster::{Store, secondary_attributes, surface_life};
+use divax_engine::screen::{scale_coord, scale_dim};
+use divax_engine::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
+use divax_engine::texture;
+use divax_engine::usse::exec::Code;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -620,7 +620,7 @@ impl Renderer {
             samplers: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
-            max_texture_bytes: divax_gfx::texture_budget_bytes(),
+            max_texture_bytes: divax_engine::texture_budget_bytes(),
             static_buffers: HashMap::new(),
             seen_static: HashSet::new(),
             static_bytes: 0,
@@ -762,7 +762,7 @@ impl Renderer {
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join(format!(
                 "{name}-{:016x}.metal",
-                divax_gfx::hash64(source.as_bytes())
+                divax_engine::hash64(source.as_bytes())
             ));
             let _ = std::fs::write(file, source);
         }
@@ -783,7 +783,7 @@ impl Renderer {
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join(format!(
                 "{name}-{:016x}.metal",
-                divax_gfx::hash64(source.as_bytes())
+                divax_engine::hash64(source.as_bytes())
             ));
             let _ = std::fs::write(file, source);
         }

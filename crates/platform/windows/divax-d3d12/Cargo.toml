@@ -11,7 +11,7 @@ description = "Draws captured GXM frames on the GPU with Direct3D 12 (Windows)"
 # WGSL → HLSL is pure Rust and checked on every platform (`divaxctl gpu-check`); the HLSL is
 # compiled with d3dcompiler_47.dll, part of Windows 10 and 11: no SDK to install.
 naga = { version = "31", default-features = false, features = ["wgsl-in", "hlsl-out"] }
-divax-gfx.workspace = true
+divax-engine.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

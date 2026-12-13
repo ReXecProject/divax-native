@@ -8,14 +8,14 @@ use super::shader::{
 };
 use crate::layer::WindowLayer as VkLayer;
 use crate::renderer::{Completed, Outcome, Overlay, visible_rects};
-use divax_gfx::gxp::{Category, Kind, Program};
-use divax_gfx::raster::{Store, secondary_attributes, surface_life};
-use divax_gfx::screen::{scale_coord, scale_dim};
-use divax_gfx::shader_cache::{ShaderCache, Variant};
-use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
-use divax_gfx::texture;
-use divax_gfx::usse::exec::Code;
-use divax_gfx::wgsl::{self, MAX_UNITS, fragment_info, vertex_info};
+use divax_engine::gxp::{Category, Kind, Program};
+use divax_engine::raster::{Store, secondary_attributes, surface_life};
+use divax_engine::screen::{scale_coord, scale_dim};
+use divax_engine::shader_cache::{ShaderCache, Variant};
+use divax_engine::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
+use divax_engine::texture;
+use divax_engine::usse::exec::Code;
+use divax_engine::wgsl::{self, MAX_UNITS, fragment_info, vertex_info};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1993,6 +1993,6 @@ impl Drop for RendererGles {
             let _ = (self.probe.egl.destroy_surface)(self.probe.display, self.pbuffer);
             let _ = (self.probe.egl.destroy_context)(self.probe.display, self.context);
         }
-        divax_gfx::shader_cache::flush_writes();
+        divax_engine::shader_cache::flush_writes();
     }
 }

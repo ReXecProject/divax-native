@@ -47,7 +47,7 @@ Status key: ✅ already native / done · 🔨 in progress · ☐ planned.
 
 - ✅ Texture cache budget (was a 256 MiB constant in every backend) scales with the device:
   one sixth of RAM clamped to [256 MiB, 1.5 GiB], shared by Vulkan/Metal/D3D12/D3D11 through
-  `divax_gfx::texture_budget_bytes()`; `DIVAX_TEXTURE_MB` overrides it.
+  `divax_engine::texture_budget_bytes()`; `DIVAX_TEXTURE_MB` overrides it.
 - ✅ Guest pools: the memblock range the engine's pools come from is a
   host-scaled budget now (`divax_native::memory::range_size`: RAM/8 clamped to
   [752 MiB, ~1.28 GiB], `DIVAX_POOL_MB` overrides) — the address space is sparse,
@@ -92,7 +92,7 @@ Already native everywhere; the remaining work is depth, not existence:
   supported) + ProMotion 120 Hz via preferred frame-rate range; no Intel-era fallbacks.
 - ☐ Android: see Phase 1 (fast-track audio, frame-boundary signalling).
 - ✅ Linux: VA-API zero-copy video (DMA-BUF export `divax_boot::video::linux` →
-  `divax_gfx::video_frames` → Vulkan `VK_EXT_image_drm_format_modifier` import) is
+  `divax_engine::video_frames` → Vulkan `VK_EXT_image_drm_format_modifier` import) is
   in place and verified on the Steam Deck (RADV: "[video] pictures stay on the GPU");
   the copies into guest memory remain only as the fallback when a surface cannot
   be imported or no renderer samples the pictures.
@@ -155,7 +155,7 @@ State at this commit (session of 12 Dec 2026, base `c13fedd` + these changes):
   leaves, leaves phase to a fixpoint. `divax-rt`: the missing x86_64 gate on
   `shift_x86_inner` that broke arm64/Android.
 - Phase 1: FPS setting applies everywhere (menus/movies included), unlimited cap 480;
-  texture budget scales with RAM (`divax_gfx::texture_budget_bytes`, `DIVAX_TEXTURE_MB`);
+  texture budget scales with RAM (`divax_engine::texture_budget_bytes`, `DIVAX_TEXTURE_MB`);
   single-APK Android packaging (`assets/game/…` embedded at build, extracted on first run).
 
 **Built but NOT yet on a device** (phone install deliberately deferred)
@@ -172,7 +172,7 @@ State at this commit (session of 12 Dec 2026, base `c13fedd` + these changes):
   disk predate Phase 1.
 
 **Deck note (12–13 Dec 2026, `cd81d42` pulled and verified on the Steam Deck):**
-builds clean; unit tests green (`divax-analyze`, `divax-boot`, `divax-gfx`,
+builds clean; unit tests green (`divax-analyze`, `divax-boot`, `divax-engine`,
 `divax-rt` incl. NEON forms, `divax-cli`, `divax-native`); DivaX rebuilt with
 Phase 0+1 and smoke-tested (frames ticking, no `stopped:`, VA-API video).
 Since then on this machine: Phase 3 clock separation and display-lock pacing
@@ -197,7 +197,7 @@ Per roadmap item, for all three games:
 - **Phase 0 analyser fixes** — ✅ all three (Diva f boot verified on Linux and
   the A50; DivaX/F 2nd smoke-clean on PC, launched on the A50).
 - **Phase 1 FPS unlock, texture budget, guest pools, display-lock pacing,
-  single-APK packaging** — shared code in `divax-boot`/`divax-gfx`/
+  single-APK packaging** — shared code in `divax-boot`/`divax-engine`/
   `divax-native`/`divax-cli`, so each lands for every title with its rebuild.
   Verified end-to-end for DivaX on the Deck (Linux run + APK build); F 2nd and
   Diva f counterparts are their pending rebuilds + smokes + APKs on the machine
@@ -246,6 +246,18 @@ Per roadmap item, for all three games:
   frames), then compare that frame; if it still matches, the difference is in what
   the guest uploads under time pressure (uniform/texture upload timing), which needs
   a live trace, not a dump.
+  **Update (13 Dec, second capture):** with sparse dumps (every 600th frame, negligible
+  overhead) the red phase and its multiply-blend cones never triggered at all in the
+  dumped run — the phase selection drifts with wall/audio clock vs guest frames, which
+  is also why the artifact is absent at low FPS. Isolated wedge draws match the
+  interpreter exactly; counted as fixed for now. Related new symptom on the same run:
+  occasional white static flicker (no errors logged; texture uploads are gated on
+  readiness, so the suspects are present/surface lifetime races — needs a repro with
+  timestamps). The software renderer gained real `Dsx`/`Dsy` derivative support
+  (neighbour-pixel evaluation in `usse::exec` + raster), which also fixed the floor
+  draws the interpreter used to skip whole; compare divergence on the main scene
+  dropped from 23.9% to 9.5% of pixels (remaining: cross-draw feedback/order effects).
+  `divax-gfx` is now **`divax-engine`** (crate renamed workspace-wide).
 
 **Resume here, in order**
 1. `export PATH="$HOME/.cargo/bin:$PATH"` (Rust lives in `~/.cargo/bin`), then

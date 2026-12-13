@@ -825,14 +825,93 @@ struct Setup {
     area: f32,
 }
 
+/// The neighbouring pixel's run, for `Dsx`/`Dsy`: loads and samples go to the base world;
+/// a derivative evaluates the same fragment at the neighbouring pixel (extrapolating the
+/// barycentric weights) up to the derivative instruction and subtracts ours — the quad
+/// semantics the GPU backends get from `dpdx`/`dpdy`, so floor reflections and their ilk
+/// execute in the software renderer instead of being skipped whole.
+struct DerivativeWorld<'a> {
+    base: &'a World<'a>,
+    shading: &'a Shading<'a>,
+    setup: &'a Setup,
+    weights: [f32; 3],
+    x: u32,
+    y: u32,
+    depth: usize,
+}
+
+impl Outside for DerivativeWorld<'_> {
+    fn load(&self, address: u32) -> Option<u32> {
+        self.base.load(address)
+    }
+
+    fn sample(&self, register: u16, coord: [f32; 3]) -> Option<([f32; 4], Type)> {
+        self.base.sample(register, coord)
+    }
+
+    fn derivative(
+        &self,
+        machine: &Machine,
+        operand: &crate::usse::Operand,
+        shift: i32,
+        lane: usize,
+        is_x: bool,
+        pc: usize,
+    ) -> Result<f32, Fault> {
+        if self.depth >= 8 {
+            return Ok(0.0);
+        }
+        let [a, b, c] = self.setup.window;
+        let area = self.setup.area;
+        // Barycentric gradients: w0 = edge(b,c)/area, w1 = edge(c,a)/area, w2 = edge(a,b)/area.
+        let grad = if is_x {
+            [
+                -(c.y - b.y) / area,
+                -(a.y - c.y) / area,
+                -(b.y - a.y) / area,
+            ]
+        } else {
+            [
+                (c.x - b.x) / area,
+                (a.x - c.x) / area,
+                (b.x - a.x) / area,
+            ]
+        };
+        let weights = [
+            self.weights[0] + grad[0],
+            self.weights[1] + grad[1],
+            self.weights[2] + grad[2],
+        ];
+        let (nx, ny) = if is_x {
+            (self.x.saturating_add(1), self.y)
+        } else {
+            (self.x, self.y.saturating_add(1))
+        };
+        let mut neighbour = self.shading.prepare(self.setup, weights, nx, ny)?;
+        let world = DerivativeWorld {
+            base: self.base,
+            shading: self.shading,
+            setup: self.setup,
+            weights,
+            x: nx,
+            y: ny,
+            depth: self.depth + 1,
+        };
+        exec::run_until(&self.shading.stage.primary, &mut neighbour, &world, pc)?;
+        Ok(neighbour.float(operand, lane, shift)? - machine.float(operand, lane, shift)?)
+    }
+}
+
 impl Shading<'_> {
-    fn fragment(
+    /// A machine ready to run the fragment program at pixel (x, y) with these weights:
+    /// the stage's start state plus this pixel's interpolated feeds.
+    fn prepare(
         &self,
         t: &Setup,
         weights: [f32; 3],
         x: u32,
         y: u32,
-    ) -> Result<Option<[f32; 4]>, Fault> {
+    ) -> Result<Machine, Fault> {
         let inv_w: f32 = (0..3).map(|i| weights[i] * t.window[i].inv_w).sum();
         let varying = |slot: usize| -> [f32; 4] {
             std::array::from_fn(|c| {
@@ -895,7 +974,27 @@ impl Shading<'_> {
                 }
             }
         }
-        exec::run(&self.stage.primary, &mut m, &self.world)?;
+        Ok(m)
+    }
+
+    fn fragment(
+        &self,
+        t: &Setup,
+        weights: [f32; 3],
+        x: u32,
+        y: u32,
+    ) -> Result<Option<[f32; 4]>, Fault> {
+        let mut m = self.prepare(t, weights, x, y)?;
+        let world = DerivativeWorld {
+            base: &self.world,
+            shading: self,
+            setup: t,
+            weights,
+            x,
+            y,
+            depth: 0,
+        };
+        exec::run(&self.stage.primary, &mut m, &world)?;
         if m.killed {
             return Ok(None);
         }

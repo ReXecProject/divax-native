@@ -1,5 +1,5 @@
 //! WGSL → HLSL (Shader Model 5.1) with naga: the same WGSL the Vulkan renderer turns into
-//! SPIR-V (`divax_gfx::wgsl`), so both backends draw from one translation of the console's
+//! SPIR-V (`divax_engine::wgsl`), so both backends draw from one translation of the console's
 //! shaders. Pure Rust, so it is checked on every platform; only compiling the HLSL
 //! ([`crate::compile`]) needs Windows.
 //!
@@ -20,7 +20,7 @@ pub const SAMPLER_INDICES_SPACE: u8 = 2;
 
 /// Direct3D links a vertex shader's outputs to a pixel shader's inputs register by register, so
 /// the pixel shader must declare every output the vertex shader writes, in its order (Metal and
-/// Vulkan match by location). Every vertex shader writes all [`divax_gfx::raster::SLOTS`]
+/// Vulkan match by location). Every vertex shader writes all [`divax_engine::raster::SLOTS`]
 /// locations (`VOut`); a fragment shader's `FIn` lists only those it reads, so it is given all of
 /// them here. Unread inputs cost nothing.
 fn full_fragment_input(source: &str) -> std::borrow::Cow<'_, str> {
@@ -32,7 +32,7 @@ fn full_fragment_input(source: &str) -> std::borrow::Cow<'_, str> {
         return source.into();
     };
     let mut full = String::from(START);
-    for i in 0..divax_gfx::raster::SLOTS {
+    for i in 0..divax_engine::raster::SLOTS {
         full.push_str(&format!(" @location({i}) v{i}: vec4<f32>,"));
     }
     full.push(' ');
@@ -79,7 +79,7 @@ pub fn translate(source: &str, entry: &str, stage: naga::ShaderStage) -> Result<
 /// Rewrite naga's SM 5.1 sampler-heap boilerplate into direct SM 5.0 `register(sN)` samplers
 /// (and drop any `, space0` suffixes, which `vs_5_0`/`ps_5_0` reject).
 fn lower_sm50_samplers(hlsl: &str) -> String {
-    use divax_gfx::wgsl::SAMPLER_BINDINGS;
+    use divax_engine::wgsl::SAMPLER_BINDINGS;
     let mut out = String::with_capacity(hlsl.len());
     for line in hlsl.lines() {
         let trimmed = line.trim();
@@ -115,7 +115,7 @@ fn lower_sm50_samplers(hlsl: &str) -> String {
 /// so samplers (`binding 40 + u`) are mapped to `s{u}`, while raw buffers (`t0`–`t22`) and
 /// textures (`t24`–`t39`) keep their WGSL binding numbers directly in `t0`–`t39`.
 pub fn translate_sm50(source: &str, entry: &str, stage: naga::ShaderStage) -> Result<(String, String), String> {
-    use divax_gfx::wgsl::{MAX_UNITS, SAMPLER_BINDINGS, TEXTURE_BINDINGS};
+    use divax_engine::wgsl::{MAX_UNITS, SAMPLER_BINDINGS, TEXTURE_BINDINGS};
     let mut options = hlsl::Options {
         shader_model: hlsl::ShaderModel::V5_0,
         fake_missing_bindings: true,
@@ -187,7 +187,7 @@ mod tests {
 
     #[test]
     fn the_show_pass_translates() {
-        let source = divax_gfx::wgsl::SHOW;
+        let source = divax_engine::wgsl::SHOW;
         let (v, vname) = translate(source, "vshow", naga::ShaderStage::Vertex).unwrap();
         let (f, fname) = translate(source, "fshow", naga::ShaderStage::Fragment).unwrap();
         assert!(v.contains(&vname) && f.contains(&fname));
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn sm50_translates_show_and_direct_samplers() {
-        let source = divax_gfx::wgsl::SHOW;
+        let source = divax_engine::wgsl::SHOW;
         let (v, vname) = translate_sm50(source, "vshow", naga::ShaderStage::Vertex).unwrap();
         let (f, fname) = translate_sm50(source, "fshow", naga::ShaderStage::Fragment).unwrap();
         assert!(v.contains(&vname) && f.contains(&fname));

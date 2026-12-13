@@ -34,6 +34,21 @@ pub trait Outside {
     fn load(&self, address: u32) -> Option<u32>;
     /// A texel of the sampler whose words start at SA `register`, and its natural type.
     fn sample(&self, register: u16, coord: [f32; 3]) -> Option<([f32; 4], Type)>;
+    /// The derivative (`Dsx`/`Dsy`) of `operand`'s lane at instruction `pc` in `machine`:
+    /// the value the same operand holds for the neighbouring pixel, minus `machine`'s own.
+    /// Only a per-pixel caller (the software rasteriser) can answer this; elsewhere a
+    /// derivative is unsupported rather than guessed.
+    fn derivative(
+        &self,
+        _machine: &Machine,
+        _operand: &Operand,
+        _shift: i32,
+        _lane: usize,
+        _x: bool,
+        _pc: usize,
+    ) -> Result<f32, Fault> {
+        Err(Fault::Unsupported("derivative"))
+    }
 }
 
 #[derive(Clone)]
@@ -280,7 +295,7 @@ impl Machine {
         }
     }
 
-    fn float(&self, op: &Operand, i: usize, shift: i32) -> Result<f32, Fault> {
+    pub(crate) fn float(&self, op: &Operand, i: usize, shift: i32) -> Result<f32, Fault> {
         let v = match self.fetch(op, i, shift)? {
             Ok((bits, ty)) => unpack(bits, ty),
             Err(v) => v,
@@ -415,7 +430,15 @@ pub(crate) fn operands(inst: &Inst) -> impl Iterator<Item = (usize, &Operand)> {
 }
 
 /// One ALU instruction's results for the components of its mask.
-fn alu_result(m: &Machine, inst: &Inst, op: Alu, i: u8, steps: &Steps) -> Result<[f32; 4], Fault> {
+fn alu_result(
+    m: &Machine,
+    inst: &Inst,
+    op: Alu,
+    i: u8,
+    steps: &Steps,
+    outside: &dyn Outside,
+    pc: usize,
+) -> Result<[f32; 4], Fault> {
     let mut src: [Option<(&Operand, i32)>; 3] = [None; 3];
     for (o, (slot, s)) in src.iter_mut().zip(operands(inst)) {
         *o = Some((s, step(inst, s, slot, i, steps)));
@@ -428,6 +451,14 @@ fn alu_result(m: &Machine, inst: &Inst, op: Alu, i: u8, steps: &Steps) -> Result
     };
     let mut out = [0f32; 4];
     match op {
+        Alu::Dsx | Alu::Dsy => {
+            // The derivative of the first source: the neighbouring pixel's value of the same
+            // operand at this instruction, minus ours (the caller's quad semantics).
+            let (s, shift) = src[0].ok_or(Fault::Unsupported("missing source"))?;
+            for lane in lanes(inst.src_mask) {
+                out[lane] = outside.derivative(m, s, shift, lane, op == Alu::Dsx, pc)?;
+            }
+        }
         Alu::Dot | Alu::Ssq => {
             let mut sum = 0.0;
             for lane in lanes(inst.src_mask) {
@@ -476,10 +507,33 @@ impl Code {
 }
 
 pub fn run(code: &Code, m: &mut Machine, outside: &dyn Outside) -> Result<(), Fault> {
+    run_inner(code, m, outside, None)
+}
+
+/// Run until the instruction at `stop_pc` (which is not executed), leaving `m` in the state
+/// the neighbouring pixel's run has at that point — for derivative evaluation.
+pub fn run_until(
+    code: &Code,
+    m: &mut Machine,
+    outside: &dyn Outside,
+    stop_pc: usize,
+) -> Result<(), Fault> {
+    run_inner(code, m, outside, Some(stop_pc))
+}
+
+fn run_inner(
+    code: &Code,
+    m: &mut Machine,
+    outside: &dyn Outside,
+    stop_pc: Option<usize>,
+) -> Result<(), Fault> {
     let mut steps = default_steps();
     let mut pc = 0usize;
     let mut budget = STEP_LIMIT;
     while let Some(inst) = code.0.get(pc) {
+        if stop_pc == Some(pc) {
+            return Ok(());
+        }
         budget = budget.checked_sub(1).ok_or(Fault::Steps)?;
         pc += 1;
         let go = match inst.pred {
@@ -505,7 +559,7 @@ pub fn run(code: &Code, m: &mut Machine, outside: &dyn Outside) -> Result<(), Fa
             }
             Op::Smlsi { .. } | Op::Smbo { .. } => set_steps(&inst.op, &mut steps),
             Op::Phase | Op::Nop | Op::Spec => {}
-            _ => execute(inst, m, outside, &steps)?,
+            _ => execute(inst, m, outside, &steps, pc - 1)?,
         }
     }
     Ok(())
@@ -516,6 +570,7 @@ fn execute(
     m: &mut Machine,
     outside: &dyn Outside,
     steps: &Steps,
+    pc: usize,
 ) -> Result<(), Fault> {
     if let Op::Dual { first, second } = &inst.op {
         let mut results = [[0f32; 4]; 2];
@@ -523,7 +578,7 @@ fn execute(
             let Op::Alu { op, .. } = half.op else {
                 return Err(Fault::Unsupported("dual-issue operation"));
             };
-            *r = alu_result(m, half, op, 0, steps)?;
+            *r = alu_result(m, half, op, 0, steps, outside, pc)?;
         }
         for (r, half) in results.iter().zip([first, second]) {
             if let Some(d) = &half.dest {
@@ -540,7 +595,7 @@ fn execute(
         let dest = inst.dest.as_ref();
         match &inst.op {
             Op::Alu { op, .. } => {
-                let r = alu_result(m, inst, *op, i, steps)?;
+                let r = alu_result(m, inst, *op, i, steps, outside, pc)?;
                 if let Some(d) = dest {
                     for lane in lanes(mask) {
                         m.store(d, lane, shift(d, 3), r[lane])?;
@@ -548,7 +603,7 @@ fn execute(
                 }
             }
             Op::DotRotate { .. } => {
-                let r = alu_result(m, inst, Alu::Dot, i, steps)?;
+                let r = alu_result(m, inst, Alu::Dot, i, steps, outside, pc)?;
                 if let Some(d) = dest {
                     for lane in lanes(mask) {
                         m.store(d, lane, 0, r[lane])?;

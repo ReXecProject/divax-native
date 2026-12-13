@@ -21,7 +21,7 @@ native program ──► divax-cli (main_with_game / install / window)
                           │
         divax-boot ── divax-rt (guest memory, CPU exec loop, ops)
            │   └──── divax-native (HLE: kernel, files, audio, sync, input)
-           └──── divax-gfx ── divax-vulkan (Linux/Android)
+           └──── divax-engine ── divax-vulkan (Linux/Android)
                               divax-metal (macOS)
                               divax-d3d12 (Windows, Xbox One)
 ```
@@ -57,7 +57,7 @@ native program ──► divax-cli (main_with_game / install / window)
    plus a futex-backed per-waiter condvar used only when a thread truly
    blocks), resolved from thread-local caches — the hot lock/unlock/signal
    path takes no global lock and dispatches nothing.
-8. **Graphics** (`divax-gfx` + one backend crate): USSE/GXP → WGSL (shared)
+8. **Graphics** (`divax-engine` + one backend crate): USSE/GXP → WGSL (shared)
    → SPIR-V/Metal/DXIL (per backend). The backend trait surface is small
    (`Renderer::prepare/warm/render` in `divax-gpu`); pipeline and texture
    compile/decode run on worker threads in every backend, draws needing a
@@ -76,7 +76,7 @@ native program ──► divax-cli (main_with_game / install / window)
 | Orchestration (`divax-translate`) | pipeline + workspace writing | `GameId` (3 Vita titles), `divax_boot::module_layout`, `divax_native::replaced_for` |
 | Runtime exec/memory (`divax-rt`) | guest memory, call loop, CPU state | Vita FPSCR initial state |
 | HLE (`divax-native`, `divax-boot`) | thread/file/audio service shapes | every `sce*` entry point, GXM, app0 mounts |
-| Shaders (`divax-gfx`) | backend trait, caches, async compile | USSE semantics, GXP formats |
+| Shaders (`divax-engine`) | backend trait, caches, async compile | USSE semantics, GXP formats |
 | Backends (`divax-vulkan/metal/d3d12`) | Vulkan/Metal/D3D12 presentation | — |
 | Build/install (`divax-core`, `divax-cli`) | toolchain detection (CPU levels, PGO), staging, settings | game specs (title IDs, save dirs) in `divax-core::game` |
 
@@ -95,7 +95,7 @@ native program ──► divax-cli (main_with_game / install / window)
    game tree, own the thread pool). `divax-boot`'s placement/boot flow is the
    template; keep the guest-thread placement (`platform::guest_thread`).
 5. **Graphics**: if the GPU ISA differs, add a translator next to
-   `divax-gfx::wgsl` producing the same backend-facing shader products; the
+   `divax-engine::wgsl` producing the same backend-facing shader products; the
    Vulkan/Metal/D3D12 backends, async compile queues, and pipeline caches are
    reused unchanged.
 6. **Identity**: add the target's games to `divax_core::game::GameId` (or a

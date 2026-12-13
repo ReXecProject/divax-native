@@ -3,7 +3,7 @@
 //! - One command allocator per frame, up to three frames in flight; each frame has an [`Arena`]
 //!   (upload-heap buffer chunks, a slice of the shader-visible descriptor heap, a fence value)
 //!   reused once the GPU is done.
-//! - Draws read every buffer as a raw SRV (see [`divax_gfx::wgsl`] and [`crate::hlsl`]), so there
+//! - Draws read every buffer as a raw SRV (see [`divax_engine::wgsl`] and [`crate::hlsl`]), so there
 //!   is no input layout. One root signature serves every draw and the window's show pass: a table
 //!   of SRVs `t0`–`t39`, the sampler heap (`s0`, space 1), and the sampler-index buffer (`t0`,
 //!   space 2) as a root SRV.
@@ -17,14 +17,14 @@
 
 use crate::context::{self, Context};
 use crate::layer::WindowLayer;
-use divax_gfx::gxp::{Category, Kind, Program};
-use divax_gfx::raster::{Store, secondary_attributes, surface_life};
-use divax_gfx::screen::{scale_coord, scale_dim};
-use divax_gfx::shader_cache::{ShaderCache, Variant};
-use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
-use divax_gfx::texture;
-use divax_gfx::usse::exec::Code;
-use divax_gfx::wgsl::{
+use divax_engine::gxp::{Category, Kind, Program};
+use divax_engine::raster::{Store, secondary_attributes, surface_life};
+use divax_engine::screen::{scale_coord, scale_dim};
+use divax_engine::shader_cache::{ShaderCache, Variant};
+use divax_engine::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
+use divax_engine::texture;
+use divax_engine::usse::exec::Code;
+use divax_engine::wgsl::{
     self, FRAGMENT_BINDINGS, Function, MAX_UNITS, SAMPLER_BINDINGS, STREAM_BINDINGS,
     TEXTURE_BINDINGS, fragment_info, vertex_info,
 };
@@ -970,7 +970,7 @@ impl Renderer {
             samplers: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
-            max_texture_bytes: divax_gfx::texture_budget_bytes(),
+            max_texture_bytes: divax_engine::texture_budget_bytes(),
             copies: HashMap::new(),
             stale: HashMap::new(),
             depths: HashMap::new(),
@@ -3237,7 +3237,7 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         let cx = self.cx.clone();
         self.waiter.wait(&cx, self.signalled, 5000);
-        divax_gfx::shader_cache::flush_writes();
+        divax_engine::shader_cache::flush_writes();
         for a in &mut self.arenas {
             a.held.clear();
         }
@@ -3256,7 +3256,7 @@ fn compile_dxbc(
         naga::ShaderStage::Vertex => "vs_5_1",
         _ => "ps_5_1",
     };
-    let key = divax_gfx::hash64(format!("{profile}\n{name}\n{hlsl}").as_bytes());
+    let key = divax_engine::hash64(format!("{profile}\n{name}\n{hlsl}").as_bytes());
     if let Some(dir) = std::env::var_os("DIVAX_DUMP_HLSL") {
         let dir = std::path::PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -3290,7 +3290,7 @@ fn compile_dxbc(
     let code = crate::compile::compile(&hlsl, &name, profile)?;
     if let Some(file) = file {
         let code = code.clone();
-        divax_gfx::shader_cache::write_later(move || {
+        divax_engine::shader_cache::write_later(move || {
             if let Some(dir) = file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }

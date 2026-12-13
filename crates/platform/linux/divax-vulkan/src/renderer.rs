@@ -2,7 +2,7 @@
 //!
 //! - One command buffer per frame, up to three frames in flight; each frame has an [`Arena`]
 //!   (host-visible buffer chunks, descriptor pools, a fence) reused once the GPU is done.
-//! - Draws read every buffer as storage (see [`divax_gfx::wgsl`]), so there is no vertex
+//! - Draws read every buffer as storage (see [`divax_engine::wgsl`]), so there is no vertex
 //!   input state, and render with dynamic rendering: no render passes or framebuffers.
 //! - Images stay in the `GENERAL` layout; a full memory barrier separates passes, copies and
 //!   clears. Simple, and correct on every driver.
@@ -13,8 +13,8 @@ use crate::context::{self, Context};
 use crate::layer::{WindowLayer, color_range, monotonic_ns};
 use crate::shader;
 use ash::vk;
-use divax_gfx::gxp::{Category, Kind, Program};
-use divax_gfx::raster::{Store, secondary_attributes, surface_life};
+use divax_engine::gxp::{Category, Kind, Program};
+use divax_engine::raster::{Store, secondary_attributes, surface_life};
 /// `dim` texels at render scale `scale`.
 fn scaled(dim: u32, scale: f32) -> u32 {
     ((dim as f32 * scale).round() as u32).max(1)
@@ -24,11 +24,11 @@ fn scaled(dim: u32, scale: f32) -> u32 {
 fn scaled_at(coord: u32, scale: f32) -> u32 {
     (coord as f32 * scale) as u32
 }
-use divax_gfx::shader_cache::{ShaderCache, Variant};
-use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
-use divax_gfx::texture;
-use divax_gfx::usse::exec::Code;
-use divax_gfx::wgsl::{
+use divax_engine::shader_cache::{ShaderCache, Variant};
+use divax_engine::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
+use divax_engine::texture;
+use divax_engine::usse::exec::Code;
+use divax_engine::wgsl::{
     self, FRAGMENT_BINDINGS, Function, MAX_UNITS, SAMPLER_BINDINGS, STREAM_BINDINGS,
     TEXTURE_BINDINGS, fragment_info, vertex_info,
 };
@@ -1675,7 +1675,7 @@ fn layout_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFl
 /// One plane of a DMA-BUF as a sampled image of `format`, laid out by `modifier`.
 fn import_plane(
     cx: &Context,
-    plane: &divax_gfx::video_frames::Plane,
+    plane: &divax_engine::video_frames::Plane,
     modifier: u64,
     format: vk::Format,
     width: u32,
@@ -1945,7 +1945,7 @@ fn use_layout(
 impl Renderer {
     pub fn new() -> Result<Self, String> {
         // Textures keep their mip chains here: fragment shaders let the GPU pick the level.
-        divax_gfx::wgsl::set_mipmaps(mipmaps());
+        divax_engine::wgsl::set_mipmaps(mipmaps());
         let cx = context::get()?;
         // GPU time per frame, where the queue writes timestamps.
         // SAFETY: queries about the device in use.
@@ -2147,7 +2147,7 @@ impl Renderer {
         }
         // Hardware-decoded video stays on the GPU when its surfaces can be imported here.
         if cx.dma_buf.is_some() && cx.dynamic {
-            divax_gfx::video_frames::attach();
+            divax_engine::video_frames::attach();
         }
         let front = if std::env::var("DIVAX_FRONT_FACE").is_ok_and(|v| v == "cw") {
             vk::FrontFace::CLOCKWISE
@@ -2197,7 +2197,7 @@ impl Renderer {
             samplers: HashMap::default(),
             textures: HashMap::default(),
             texture_bytes: 0,
-            max_texture_bytes: divax_gfx::texture_budget_bytes(),
+            max_texture_bytes: divax_engine::texture_budget_bytes(),
             copies: HashMap::default(),
             stale: HashMap::default(),
             depths: HashMap::default(),
@@ -2746,7 +2746,7 @@ impl Renderer {
     fn uploaded(&mut self, t: &Texture, data: &Data) -> Result<Tex, String> {
         let size = texture::top_level_size(t).map_err(|e| e.to_string())?;
         let hash = match data.direct() {
-            Some(g) => divax_gfx::video_frames::key_at(t.data)
+            Some(g) => divax_engine::video_frames::key_at(t.data)
                 .unwrap_or_else(|| (g.version)(t.data, size, data.frame)),
             None => {
                 data.find(t.data, size)
@@ -2762,7 +2762,7 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
-        if let Some(frame) = divax_gfx::video_frames::frame(hash) {
+        if let Some(frame) = divax_engine::video_frames::frame(hash) {
             return self.video_frame(t, &frame, (hash, *t), now, size);
         }
         let base = t.format >> 24;
@@ -2947,7 +2947,7 @@ impl Renderer {
     fn video_frame(
         &mut self,
         t: &Texture,
-        frame: &Arc<divax_gfx::video_frames::GpuFrame>,
+        frame: &Arc<divax_engine::video_frames::GpuFrame>,
         key: (u64, Texture),
         now: u64,
         size: u32,
@@ -2975,7 +2975,7 @@ impl Renderer {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[vulkan] video stays in the game's memory: {e}");
-                divax_gfx::video_frames::refuse();
+                divax_engine::video_frames::refuse();
                 return Err(e);
             }
         };
@@ -3001,7 +3001,7 @@ impl Renderer {
     /// Import the luma (R8) and chroma (RG8) planes of `s`, `width` × `height` of it.
     fn import_planes(
         &mut self,
-        s: &divax_gfx::video_frames::Surface,
+        s: &divax_engine::video_frames::Surface,
         width: u32,
         height: u32,
     ) -> Result<(Tex, Tex), String> {
@@ -4861,7 +4861,7 @@ impl Renderer {
             source,
             fragment: fp.hash,
             wgsl: if log_draws() {
-                divax_gfx::hash64(fragment.info.source.as_bytes())
+                divax_engine::hash64(fragment.info.source.as_bytes())
             } else {
                 0
             },
@@ -6623,14 +6623,14 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         let cx = self.cx;
         if cx.dma_buf.is_some() && cx.dynamic {
-            divax_gfx::video_frames::detach();
+            divax_engine::video_frames::detach();
         }
         // SAFETY: the GPU is idle before anything of the renderer goes.
         unsafe {
             let _ = cx.device.device_wait_idle();
         }
         self.save_pipeline_cache();
-        divax_gfx::shader_cache::flush_writes();
+        divax_engine::shader_cache::flush_writes();
         for a in &mut self.arenas {
             a.destroy(cx);
         }

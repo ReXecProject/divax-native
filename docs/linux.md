@@ -44,7 +44,7 @@ DivaX Native supports Steam Deck directly in both **SteamOS Game Mode** and **De
 
 ## Graphics, sound, video, and I/O
 
-- **Vulkan 1.3 (`crates/platform/linux/divax-vulkan`):** Translates USSE shaders to WGSL (`divax-gfx`)
+- **Vulkan 1.3 (`crates/platform/linux/divax-vulkan`):** Translates USSE shaders to WGSL (`divax-engine`)
   and compiles them to SPIR-V in-process with `naga`, caching pipelines in `shaders/vulkan-pipelines.bin`.
   Uses `VK_KHR_present_id`/`VK_KHR_present_wait` for display-locked FIFO pacing (`DIVAX_MAILBOX=1`
   switches to MAILBOX).

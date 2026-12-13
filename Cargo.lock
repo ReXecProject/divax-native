@@ -1245,7 +1245,7 @@ version = "0.3.0"
 dependencies = [
  "divax-codegen",
  "divax-core",
- "divax-gfx",
+ "divax-engine",
  "divax-loader",
  "divax-native",
  "divax-rt",
@@ -1268,7 +1268,7 @@ dependencies = [
  "divax-codegen",
  "divax-core",
  "divax-d3d12",
- "divax-gfx",
+ "divax-engine",
  "divax-gpu",
  "divax-input",
  "divax-loader",
@@ -1312,7 +1312,7 @@ dependencies = [
 name = "divax-d3d12"
 version = "0.3.0"
 dependencies = [
- "divax-gfx",
+ "divax-engine",
  "divax-xbone",
  "naga",
  "raw-window-handle",
@@ -1331,7 +1331,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "divax-gfx"
+name = "divax-engine"
 version = "0.3.0"
 dependencies = [
  "flate2",
@@ -1344,7 +1344,7 @@ name = "divax-gpu"
 version = "0.3.0"
 dependencies = [
  "divax-d3d12",
- "divax-gfx",
+ "divax-engine",
  "divax-metal",
  "divax-vulkan",
  "raw-window-handle",
@@ -1375,7 +1375,7 @@ name = "divax-metal"
 version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
- "divax-gfx",
+ "divax-engine",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -1391,7 +1391,7 @@ name = "divax-native"
 version = "0.3.0"
 dependencies = [
  "divax-audio",
- "divax-gfx",
+ "divax-engine",
  "divax-rt",
  "zune-core",
  "zune-jpeg",
@@ -1439,7 +1439,7 @@ dependencies = [
  "ash",
  "ash-window",
  "divax-core",
- "divax-gfx",
+ "divax-engine",
  "libc",
  "naga",
  "raw-window-handle",

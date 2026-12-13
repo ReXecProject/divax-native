@@ -11,7 +11,7 @@ pub fn spirv(source: &str, entry: &str, stage: naga::ShaderStage) -> Result<Vec<
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join(format!(
             "{entry}-{:016x}.wgsl",
-            divax_gfx::hash64(source.as_bytes())
+            divax_engine::hash64(source.as_bytes())
         ));
         let _ = std::fs::write(file, source);
     }
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn the_show_pass_compiles() {
-        let source = divax_gfx::wgsl::SHOW;
+        let source = divax_engine::wgsl::SHOW;
         spirv(source, "vshow", naga::ShaderStage::Vertex).unwrap();
         spirv(source, "fshow", naga::ShaderStage::Fragment).unwrap();
     }

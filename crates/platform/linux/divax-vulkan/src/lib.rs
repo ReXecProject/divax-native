@@ -1,8 +1,8 @@
-//! Draws captured GXM frames ([`divax_gfx::stream`]) on the GPU with Vulkan (Linux and
+//! Draws captured GXM frames ([`divax_engine::stream`]) on the GPU with Vulkan (Linux and
 //! Android), with automatic OpenGL ES 3.0 fallback on Android when Vulkan is unavailable (or
 //! `DIVAX_GLES=1` is set).
 //!
-//! Shaders are the game's own, translated to WGSL by [`divax_gfx::wgsl`] and compiled to SPIR-V
+//! Shaders are the game's own, translated to WGSL by [`divax_engine::wgsl`] and compiled to SPIR-V
 //! (Vulkan) or GLSL ES 3.00 (OpenGL ES 3.0) by naga.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -18,7 +18,7 @@ mod layer;
 mod renderer;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod shader;
-pub use divax_gfx::shader_cache;
+pub use divax_engine::shader_cache;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use layer::{on_presented, present_latency, stay_awake};
@@ -37,8 +37,8 @@ pub fn api_name() -> &'static str {
 #[cfg(target_os = "android")]
 mod dispatch {
     use crate::{context, gles, layer, renderer};
-    use divax_gfx::raster::Store;
-    use divax_gfx::stream::Frame;
+    use divax_engine::raster::Store;
+    use divax_engine::stream::Frame;
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
     use std::path::Path;
     use std::sync::{Arc, OnceLock};

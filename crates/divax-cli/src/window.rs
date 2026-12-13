@@ -627,7 +627,7 @@ impl Notes {
 /// With `DIVAX_WINDOW_DIR`, shown frames are also written there.
 fn dump(dir: &Path, frame: u64, (width, height, rgb): (u32, u32, &[u8])) {
     let file = dir.join(format!("window_{frame:06}.png"));
-    let written = divax_gfx::png::encode(width, height, rgb)
+    let written = divax_engine::png::encode(width, height, rgb)
         .and_then(|b| std::fs::create_dir_all(dir).and_then(|()| std::fs::write(file, b)));
     if let Err(e) = written {
         eprintln!("[window] {e}");
@@ -636,7 +636,7 @@ fn dump(dir: &Path, frame: u64, (width, height, rgb): (u32, u32, &[u8])) {
 
 /// Render the frames the game draws, for ever.
 fn render(frames: &Receiver<LiveFrame>, send: impl Fn(Shown), dir: Option<&Path>) {
-    let mut renderer = divax_gfx::raster::Renderer::default();
+    let mut renderer = divax_engine::raster::Renderer::default();
     let mut notes = Notes::default();
     divax_boot::capture::request_live_min(2);
     loop {
@@ -716,7 +716,7 @@ pub(crate) fn render_gpu(
     divax_boot::pin_to(usize::MAX);
     let mut renderer = divax_gpu::Renderer::new()?;
     // Cached secondary-program results name programs by address: none from an earlier renderer.
-    divax_gfx::raster::forget_secondary();
+    divax_engine::raster::forget_secondary();
     // The GPU reads the game's memory in place where the backend can (Metal; Vulkan with
     // `VK_EXT_external_memory_host`): no frame data is copied. `DIVAX_COPY_FRAMES=1` copies each
     // frame's data instead.
@@ -828,7 +828,7 @@ pub(crate) fn render_gpu(
             drop($renderer);
             divax_gpu::reset_context();
             $renderer = divax_gpu::Renderer::new()?;
-            divax_gfx::raster::forget_secondary();
+            divax_engine::raster::forget_secondary();
             $renderer.set_scale_q($ceiling);
             if let Some(dir) = crate::shader_cache_dir() {
                 $renderer.set_shader_cache(&dir);

@@ -1,21 +1,21 @@
 //! Direct3D 11 fallback renderer for Windows: used automatically when the system's GPU or driver
 //! does not support Direct3D 12 (or when `DIVAX_D3D=11` is set).
 //!
-//! Uses the exact same shared WGSL shaders (`divax_gfx::wgsl`) translated to HLSL Shader Model
+//! Uses the exact same shared WGSL shaders (`divax_engine::wgsl`) translated to HLSL Shader Model
 //! 5.0 (`crate::hlsl::translate_sm50`) and compiled with `d3dcompiler_47.dll` (`vs_5_0` /
 //! `ps_5_0`). All vertex streams, uniform blocks, and secondary attributes are bound as raw
 //! `ByteAddressBuffer` SRVs (`t0`–`t22`), textures at `t24`–`t39`, and samplers directly at
 //! `s0`–`s15` — no descriptor heaps, root signatures, or D3D12 runtime needed.
 
 use crate::renderer::{Completed, Outcome};
-use divax_gfx::gxp::{Category, Kind, Program};
-use divax_gfx::raster::{Store, secondary_attributes, surface_life};
-use divax_gfx::screen::{scale_coord, scale_dim};
-use divax_gfx::shader_cache::{ShaderCache, Variant};
-use divax_gfx::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
-use divax_gfx::texture;
-use divax_gfx::usse::exec::Code;
-use divax_gfx::wgsl::{
+use divax_engine::gxp::{Category, Kind, Program};
+use divax_engine::raster::{Store, secondary_attributes, surface_life};
+use divax_engine::screen::{scale_coord, scale_dim};
+use divax_engine::shader_cache::{ShaderCache, Variant};
+use divax_engine::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
+use divax_engine::texture;
+use divax_engine::usse::exec::Code;
+use divax_engine::wgsl::{
     self, FRAGMENT_BINDINGS, Function, MAX_UNITS, STREAM_BINDINGS, TEXTURE_BINDINGS, fragment_info,
     vertex_info,
 };
@@ -715,7 +715,7 @@ impl Renderer11 {
             stale: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
-            max_texture_bytes: divax_gfx::texture_budget_bytes(),
+            max_texture_bytes: divax_engine::texture_budget_bytes(),
             parsed: HashMap::new(),
             vshaders: HashMap::new(),
             pshaders: HashMap::new(),
@@ -853,7 +853,7 @@ impl Renderer11 {
             naga::ShaderStage::Vertex => "vs_5_0",
             _ => "ps_5_0",
         };
-        let key = divax_gfx::hash64(format!("{profile}\n{name}\n{hlsl}").as_bytes());
+        let key = divax_engine::hash64(format!("{profile}\n{name}\n{hlsl}").as_bytes());
         let file = self.dxbc_dir.as_ref().map(|d| d.join(format!("{key:016x}.dxbc")));
         if let Some(code) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
             return Ok(code);
@@ -861,7 +861,7 @@ impl Renderer11 {
         let code = crate::compile::compile(&hlsl, &name, profile)?;
         if let Some(file) = file {
             let code = code.clone();
-            divax_gfx::shader_cache::write_later(move || {
+            divax_engine::shader_cache::write_later(move || {
                 if let Some(dir) = file.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -2082,6 +2082,6 @@ impl Renderer11 {
 
 impl Drop for Renderer11 {
     fn drop(&mut self) {
-        divax_gfx::shader_cache::flush_writes();
+        divax_engine::shader_cache::flush_writes();
     }
 }

@@ -1325,7 +1325,7 @@ fn list_imports(args: &[String]) -> ExitCode {
 /// The files of a frame dump (`DIVAX_DUMP_DIR`).
 struct Dump(PathBuf);
 
-impl divax_gfx::raster::Store for Dump {
+impl divax_engine::raster::Store for Dump {
     fn program(&self, hash: u64) -> Option<Arc<Vec<u8>>> {
         let file = self.0.join(format!("programs/{hash:016x}.gxp"));
         std::fs::read(file).ok().map(Arc::new)
@@ -1347,7 +1347,7 @@ fn render(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let frame: divax_gfx::stream::Frame = match std::fs::read(&path)
+    let frame: divax_engine::stream::Frame = match std::fs::read(&path)
         .map_err(|e| e.to_string())
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
     {
@@ -1358,7 +1358,7 @@ fn render(args: &[String]) -> ExitCode {
         }
     };
     let started = std::time::Instant::now();
-    let mut renderer = divax_gfx::raster::Renderer::default();
+    let mut renderer = divax_engine::raster::Renderer::default();
     let outcome = renderer.render(&frame, &Dump(dir.clone()));
     println!(
         "frame {} · {} scenes · {}/{} draws · {} vertices · {} fragments · {:.1} s",
@@ -1386,7 +1386,7 @@ fn render(args: &[String]) -> ExitCode {
             ""
         };
         let file = out.join(format!("frame_{}_{address:08x}.png", frame.index));
-        match divax_gfx::png::encode(w, h, &rgb).and_then(|b| std::fs::write(&file, b)) {
+        match divax_engine::png::encode(w, h, &rgb).and_then(|b| std::fs::write(&file, b)) {
             Ok(()) => println!("  {}{shown} {w}x{h}", file.display()),
             Err(e) => eprintln!("{e}"),
         }
@@ -1397,7 +1397,7 @@ fn render(args: &[String]) -> ExitCode {
 /// `gxp`: disassemble a shader program (`--file x.gxp`), or decode every `.gxp` under `--root` and
 /// check the registers they use against what their headers declare.
 fn gxp(args: &[String]) -> ExitCode {
-    use divax_gfx::{gxp::Program, usse};
+    use divax_engine::{gxp::Program, usse};
     let Some(options) = Options::parse(args) else {
         return ExitCode::from(2);
     };

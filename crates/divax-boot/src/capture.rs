@@ -1,12 +1,12 @@
-//! Capturing GXM work as a draw stream (`divax_gfx::stream`): what each draw needs, gathered from
+//! Capturing GXM work as a draw stream (`divax_engine::stream`): what each draw needs, gathered from
 //! the GXM calls, one frame per display-queue entry. `DIVAX_DUMP_FRAMES=120,300` writes those
 //! frames to `DIVAX_DUMP_DIR` (default `divax-dump`) as JSON, with every GXP program they use
 //! (`programs/<hash>.gxp` and its parsed form) — test data for the shader and drawing work.
 //! A live renderer ([`enable_live`]) is given frames with their data in memory instead, when it
 //! asks for one ([`request_live`]).
 
-use divax_gfx::gxp::Program;
-use divax_gfx::stream::{
+use divax_engine::gxp::Program;
+use divax_engine::stream::{
     Attribute, Blend, Blob, ColorSurface, DepthSurface, Draw, FragmentProgram, Frame, Scene, State,
     StreamLayout, Texture, VertexProgram,
 };
@@ -152,7 +152,7 @@ pub struct LiveFrame {
     programs: FastMap<u64, Arc<Vec<u8>>>,
 }
 
-impl divax_gfx::raster::Store for LiveFrame {
+impl divax_engine::raster::Store for LiveFrame {
     fn program(&self, hash: u64) -> Option<Arc<Vec<u8>>> {
         self.programs.get(&hash).cloned()
     }
@@ -317,7 +317,7 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
         let changing = e.changes >= 2 && frame.saturating_sub(e.changed) < CALM;
         if changing || sample != e.sample || frame >= e.next_full {
             e.next_full = frame + FULL_EVERY;
-            let hash = divax_gfx::fast_hash(bytes);
+            let hash = divax_engine::fast_hash(bytes);
             if hash != e.hash {
                 e.hash = hash;
                 e.version = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -422,11 +422,11 @@ pub(crate) fn registered(mem: &GuestMemory, header: u32) {
 fn gxp_hash(mem: &GuestMemory, header: u32) -> u64 {
     let size = mem
         .read_bytes(header, 16)
-        .and_then(|h| divax_gfx::gxp::declared_size(&h).ok())
+        .and_then(|h| divax_engine::gxp::declared_size(&h).ok())
         .unwrap_or(0)
         .min(1 << 20);
     let bytes = mem.read_bytes(header, size).unwrap_or_default();
-    let hash = divax_gfx::hash64(&bytes);
+    let hash = divax_engine::hash64(&bytes);
     // With `DIVAX_DUMP_DIR` every program the game patches is kept, drawn with or not.
     static DUMP_PROGRAMS: OnceLock<bool> = OnceLock::new();
     if *DUMP_PROGRAMS.get_or_init(|| std::env::var_os("DIVAX_DUMP_DIR").is_some())
@@ -599,12 +599,12 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
     let drawn = |address: u32| {
         surfaces
             .get(&address)
-            .is_some_and(|f| now.saturating_sub(*f) <= divax_gfx::raster::surface_life())
+            .is_some_and(|f| now.saturating_sub(*f) <= divax_engine::raster::surface_life())
     };
     let mut textures = BTreeSet::new();
     for (unit, texture) in &draw.textures {
         if samplers.contains(unit) {
-            match divax_gfx::texture::top_level_size(texture) {
+            match divax_engine::texture::top_level_size(texture) {
                 Ok(size) if dumping || !drawn(texture.data) => {
                     textures.insert((texture.data, size));
                 }
@@ -665,7 +665,7 @@ fn range_blob(
     #[cfg(unix)]
     if is_tex
         && !dumping
-        && let Some(hash) = divax_gfx::video_frames::key_at(address)
+        && let Some(hash) = divax_engine::video_frames::key_at(address)
     {
         if crate::video::trace_video() {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -699,7 +699,7 @@ fn range_blob(
         return None;
     };
     let hash = if dumping {
-        divax_gfx::hash64(slice)
+        divax_engine::hash64(slice)
     } else {
         fast_hash64(slice)
     };
@@ -738,7 +738,7 @@ fn samplers(c: &mut Capture, hash: u64) -> Arc<Vec<u32>> {
         .map(|p| {
             p.parameters
                 .iter()
-                .filter(|p| p.category == divax_gfx::gxp::Category::Sampler)
+                .filter(|p| p.category == divax_engine::gxp::Category::Sampler)
                 .map(|p| p.resource_index)
                 .collect()
         })
@@ -751,7 +751,7 @@ fn samplers(c: &mut Capture, hash: u64) -> Arc<Vec<u32>> {
 /// Content hash for live capture deduplication (dumps use `hash64`): four independent lanes,
 /// so hashing runs at memory speed instead of one dependent multiply per word.
 fn fast_hash64(bytes: &[u8]) -> u64 {
-    divax_gfx::fast_hash(bytes)
+    divax_engine::fast_hash(bytes)
 }
 
 /// Cache textures and large static buffers across live frames without copying unless their exact
@@ -891,12 +891,12 @@ pub(crate) fn draw(mem: &GuestMemory, call: DrawCall) {
 /// scenes are dropped and every texture they fed is rebound to the sharp main
 /// scene, so the picture stays sharp on every backend (the composite blits
 /// simply mix the sharp texture with itself). `DIVAX_KEEP_DOF=1` restores it.
-fn strip_dof(frame: &mut divax_gfx::stream::Frame) {
+fn strip_dof(frame: &mut divax_engine::stream::Frame) {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| std::env::var_os("DIVAX_KEEP_DOF").is_some_and(|v| v != "0")) {
         return;
     }
-    let area = |s: &divax_gfx::stream::Scene| u64::from(s.color.width) * u64::from(s.color.height);
+    let area = |s: &divax_engine::stream::Scene| u64::from(s.color.width) * u64::from(s.color.height);
     for m in 0..frame.scenes.len() {
         let main_data = frame.scenes[m].color.data;
         if main_data == 0 {
@@ -1132,9 +1132,9 @@ mod tests {
         w: u32,
         h: u32,
         draws: &[&[u32]],
-    ) -> divax_gfx::stream::Scene {
-        use divax_gfx::stream::{ColorSurface, Draw, State, Texture};
-        divax_gfx::stream::Scene {
+    ) -> divax_engine::stream::Scene {
+        use divax_engine::stream::{ColorSurface, Draw, State, Texture};
+        divax_engine::stream::Scene {
             color: ColorSurface {
                 format: 0,
                 surface_type: 0,
@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn strip_dof_removes_blur_chain_and_rebinds_to_sharp() {
-        let mut frame = divax_gfx::stream::Frame {
+        let mut frame = divax_engine::stream::Frame {
             index: 0,
             displayed: 500,
             scenes: vec![
@@ -1201,7 +1201,7 @@ mod tests {
             assert_eq!(t.data, 100);
         }
         // No chain: untouched.
-        let mut plain = divax_gfx::stream::Frame {
+        let mut plain = divax_engine::stream::Frame {
             index: 0,
             displayed: 500,
             scenes: vec![

@@ -231,8 +231,8 @@ fn write_decoded_or_black(
         let fits = pixel & PIXEL_YUV420_PACKED_RASTER != 0
             && frame.is_some_and(|f| f.width == pitch && f.height == rows);
         let published = fits
-            && divax_gfx::video_frames::accepted()
-            && divax_gfx::video_frames::publish(plane, gpu.surface.clone(), Box::new(gpu.keep.clone()))
+            && divax_engine::video_frames::accepted()
+            && divax_engine::video_frames::publish(plane, gpu.surface.clone(), Box::new(gpu.keep.clone()))
                 .is_some();
         if published {
             if trace_video() {
@@ -243,14 +243,14 @@ fn write_decoded_or_black(
             }
         } else {
             // Nothing to copy from: black, until the pictures come out as pixels again.
-            divax_gfx::video_frames::forget(plane);
+            divax_engine::video_frames::forget(plane);
             let luma = (pitch * rows) as usize;
             let mut b = vec![0x80u8; luma * 3 / 2];
             b[..luma].fill(0x10);
             wbytes(mem, plane, &b);
         }
     } else if plane != 0 {
-        divax_gfx::video_frames::forget(plane);
+        divax_engine::video_frames::forget(plane);
     }
     #[cfg(target_os = "linux")]
     let plane = if frame.is_some_and(|f| f.gpu.is_some()) { 0 } else { plane };

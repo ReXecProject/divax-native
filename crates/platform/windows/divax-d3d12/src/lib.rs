@@ -39,8 +39,8 @@ pub use renderer::{Completed, Outcome, last_waits};
 #[cfg(all(windows, target_vendor = "uwp"))]
 mod dispatch {
     use crate::{layer, renderer};
-    use divax_gfx::raster::Store;
-    use divax_gfx::stream::Frame;
+    use divax_engine::raster::Store;
+    use divax_engine::stream::Frame;
     use raw_window_handle::HasWindowHandle;
     use std::path::Path;
 
@@ -187,8 +187,8 @@ mod dispatch {
 #[cfg(all(windows, not(target_vendor = "uwp")))]
 mod dispatch {
     use crate::{context, d3d11, layer, renderer};
-    use divax_gfx::raster::Store;
-    use divax_gfx::stream::Frame;
+    use divax_engine::raster::Store;
+    use divax_engine::stream::Frame;
     use raw_window_handle::HasWindowHandle;
     use std::path::Path;
     use std::sync::OnceLock;

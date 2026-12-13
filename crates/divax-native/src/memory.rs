@@ -36,7 +36,7 @@ fn range_size() -> u32 {
             std::env::var("DIVAX_POOL_MB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok()),
-            divax_gfx::system_memory_bytes(),
+            divax_engine::system_memory_bytes(),
         )
     })
 }

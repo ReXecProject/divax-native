@@ -40,7 +40,7 @@ your decrypted game folder (app0/ + exec/eboot.elf)
 | `divax-rt` | Execution runtime: 4 GiB guest memory (`mmap`/`VirtualAlloc`/`VirtualAllocFromApp`), thread CPU state, exact ALU/VFP/NEON semantics, atomic `LDREX`/`STREX`, write watches |
 | `divax-native` | Shared PS Vita OS/library HLE plus optional isolated per-game native fast paths (`game-divax`) |
 | `divax-boot` | Process bootstrap, module loader, host thread/file/display/input/video platform table, frame pacer, slow-storage prefetcher |
-| `divax-gfx` | GXP shader parser, PowerVR USSE → MSL/WGSL translators, software rasterizer, Vita texture decoders, wide-screen compositor, shader cache |
+| `divax-engine` | GXP shader parser, PowerVR USSE → MSL/WGSL translators, software rasterizer, Vita texture decoders, wide-screen compositor, shader cache |
 | `divax-gpu` | Common renderer frontend selecting Metal, Vulkan, OpenGL ES 3.0, Direct3D 12, Direct3D 11, or software |
 | `crates/platform/macos/divax-metal` | Apple Metal renderer (`naga`-free direct MSL translation) |
 | `crates/platform/linux/divax-vulkan` | Vulkan 1.3/1.1 + OpenGL ES 3.0 renderer (WGSL → SPIR-V / GLSL via `naga`) for Linux, Steam Deck, and Android |

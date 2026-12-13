@@ -11,7 +11,7 @@ members = [
     "crates/divax-translate",
     "crates/divax-debug",
     "crates/divax-boot",
-    "crates/divax-gfx",
+    "crates/divax-engine",
     "crates/divax-gpu",
     "crates/platform/macos/divax-metal",
     "crates/platform/linux/divax-vulkan",
@@ -53,7 +53,7 @@ divax-vulkan = { path = "crates/platform/linux/divax-vulkan" }
 divax-d3d12 = { path = "crates/platform/windows/divax-d3d12" }
 divax-xbone = { path = "crates/platform/xbox/divax-xbone" }
 divax-gpu = { path = "crates/divax-gpu" }
-divax-gfx = { path = "crates/divax-gfx" }
+divax-engine = { path = "crates/divax-engine" }
 divax-input = { path = "crates/divax-input" }
 flate2 = "1"
 sha2 = "0.10"
