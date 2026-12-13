@@ -35,6 +35,11 @@ levels=${LEVELS:-"x86-64-v4 x86-64-v3 x86-64-v2"}
 lto=${LTO:-fat}
 ffmpeg_version=${FFMPEG_VERSION:-7.1.1}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 4)}
+
+command -v cargo >/dev/null 2>&1 || { echo "cargo not found: install Rust from https://rustup.rs" >&2; exit 1; }
+rust_ver=$(rustc --version | awk '{print $2}' | cut -d. -f1-2 | cut -d- -f1)
+awk -v v="$rust_ver" 'BEGIN { split(v, a, "."); if (a[1] < 1 || (a[1] == 1 && a[2] < 88)) { print "Rust " v " is too old (1.88+ needed): rustup update stable" > "/dev/stderr"; exit 1 } }'
 
 say() { printf '\033[1m→ %s\033[0m\n' "$*"; }
 
@@ -49,7 +54,7 @@ for level in $levels; do
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
   CARGO_PROFILE_RELEASE_STRIP=symbols \
   RUSTFLAGS="-C target-cpu=$level -C link-arg=-Wl,-rpath,\$ORIGIN/../../lib" \
-    cargo build --release -p divax-ui -p divax-cli -p divax-debug
+    cargo build --release -j "$jobs" -p divax-ui -p divax-cli -p divax-debug
   mkdir -p "$appdir/usr/bin/$level"
   cp "$root/target/linux-$level/release/divax" "$appdir/usr/bin/$level/divax-native"
   cp "$root/target/linux-$level/release/divaxctl" "$appdir/usr/bin/$level/divaxctl"

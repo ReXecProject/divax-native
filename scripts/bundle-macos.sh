@@ -3,7 +3,11 @@
 # Nothing from the game is included: the app installs it from the user's own PKG.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release --offline -p divax-ui -p divax-cli
+jobs=${JOBS:-$(sysctl -n hw.physicalcpu 2>/dev/null || echo 4)}
+command -v cargo >/dev/null 2>&1 || { echo "cargo not found: install Rust from https://rustup.rs" >&2; exit 1; }
+rust_ver=$(rustc --version | awk '{print $2}' | cut -d. -f1-2 | cut -d- -f1)
+awk -v v="$rust_ver" 'BEGIN { split(v, a, "."); if (a[1] < 1 || (a[1] == 1 && a[2] < 88)) { print "Rust " v " is too old (1.88+ needed): rustup update stable" > "/dev/stderr"; exit 1 } }'
+cargo build --release --offline -j "$jobs" -p divax-ui -p divax-cli
 app="target/DivaX Native.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"

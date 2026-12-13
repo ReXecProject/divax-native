@@ -10,6 +10,7 @@ mod android_icon;
 mod android_install;
 #[cfg(feature = "xbone-package")]
 mod xbone_install;
+mod windows_install;
 mod gamepad;
 mod gpu;
 pub mod install;
@@ -99,6 +100,9 @@ pub(crate) fn command(
         Some("install") if args.iter().any(|a| a == "--xbone") => {
             xbone_install::command(&args[1..])
         }
+        Some("install") if args.iter().any(|a| a == "--windows") => {
+            windows_install::command(&args[1..])
+        }
         Some("install") => install::command(&args[1..]),
         Some("setup") => setup::command(&args[1..]),
         Some("census") => census(&args[1..]),
@@ -136,6 +140,9 @@ fn help() {
          \x20   install --rebuild                Recompile and rebuild the installed game\n\
          \x20   install --android [--jobs <n>]  Build the installed game as a signed arm64 APK\n\
          \x20                                    (the NDK is downloaded and set up as needed)\n\
+         \x20   install --windows [--jobs <n>]  Build the installed game as a Windows .exe bundle\n\
+         \x20                                    (cross-built with cargo-xwin off Windows;\n\
+         \x20                                     runs on Windows or under Proton/Wine)\n\
          \x20   install --xbone [--no-data]      Build a signed Xbox One UWP .msix package (btver2,\n\
          \x20                                    pure Direct3D 12, 1080p @ 60 FPS)\n\
          \x20   precache --file <eboot.elf> --app <app0> --modules <dir>\n\

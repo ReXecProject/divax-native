@@ -3,7 +3,13 @@
 DivaX Native runs natively on **Xbox One (Dev Mode)** as a 64-bit UWP `CoreApplication` targeting AMD Jaguar (`btver2`) at **1080p / 60 FPS**, rendering through **pure Direct3D 12** (zero Direct3D 11 fallback).
 
 > [!IMPORTANT]
-> **Windows PC required:** Building the Xbox One UWP (`.msix`) package requires a **Windows PC** with Microsoft Visual C++ Build Tools, the Windows 10/11 SDK (`makeappx.exe` and `signtool.exe`), Rust nightly, and `rust-src` (`-Z build-std=std,panic_unwind`). You can build the Windows desktop launcher/game on Windows and package for Xbox One from that same PC.
+> **Builds anywhere:** on Windows the package is built natively (MSVC + Windows SDK
+> `makeappx.exe`/`signtool.exe`). On Linux/macOS it **cross-builds** instead: `cargo-xwin`
+> compiles the UWP binary against a downloaded MSVC/Windows SDK (clang/lld required),
+> `makemsix` ([microsoft/msix-packaging](https://github.com/microsoft/msix-packaging)) packs
+> the `.msix`, `osslsigncode` signs it, and `openssl` mints the same self-signed dev
+> certificate — all set up automatically into `Toolchain/` on first use. Either way the
+> result is a signed `.msix` plus its `.cer`.
 
 ## Architecture (`crates/platform/xbox/divax-xbone`)
 
@@ -16,7 +22,7 @@ DivaX Native runs natively on **Xbox One (Dev Mode)** as a 64-bit UWP `CoreAppli
 | Write tracking (`divax-rt/src/watch.rs`) | `VirtualProtectFromApp` + `VirtualQuery` guards for unchanged texture pages |
 | Audio (`divax-audio/src/windows.rs`) | UWP `ActivateAudioInterfaceAsync` + WASAPI event-driven output |
 | Controllers (`divax-xbone/src/bindings.rs`, `divax-input/src/windows.rs`) | Dedicated **Xbox-only** WinRT `Windows.Gaming.Input.Gamepad` (`RoInitialize(RO_INIT_MULTITHREADED)` + `GamepadAdded`), dedicated Xbox One button mapping (`B` = Circle, `LT` = Star, `RT` = Double Star) and Xbox One Impulse Trigger haptics |
-| Packaging (`divax-cli/src/xbone_install.rs`) | Generates `AppxManifest.xml` (`manifest.rs`), scales `assets/icon.png` into UWP store/tile assets (`icons.rs`), packs `.msix` with `makeappx.exe` and self-signs with `signtool.exe`, bundling VC++ UWP runtime DLLs and decrypted `app0/` + `exec/` + `shaders/` inside `AppX` |
+| Packaging (`divax-cli/src/xbone_install.rs`) | Generates `AppxManifest.xml` (`manifest.rs`), scales `assets/icon.png` into UWP store/tile assets (`icons.rs`), packs `.msix` (`makeappx.exe` on Windows, `makemsix` elsewhere) and self-signs it (`signtool.exe` / `osslsigncode`, cert via PowerShell / `openssl`), bundling VC++ UWP runtime DLLs and decrypted `app0/` + `exec/` + `shaders/` inside `AppX` |
 
 ## Dedicated Xbox One controls
 
@@ -28,17 +34,17 @@ Unlike desktop/mobile platforms (which support PlayStation, Switch, Steam Deck, 
 
 ## Building the `.msix` package
 
-First install the game on the Windows PC, then build the Xbox One UWP package from the launcher or CLI:
+First install the game on this computer, then build the Xbox One UWP package from the launcher or CLI (on Linux/macOS it cross-builds; see the note at the top):
 
 ### From the launcher
 
-1. Open **DivaX Native** on Windows and install the game under **Install**.
-2. In the **Xbox One (UWP)** section of the **Install** page, choose **Build MSIX**.
+1. Open **DivaX Native** and install the game under **Install**.
+2. In the **Xbox One (UWP)** section of the **Install** page, choose **Build signed MSIX (Xbox One UWP)**.
 3. The launcher produces `<build folder>/<TitleId>/xbone/DivaX-<TitleId>-XboxOne-UWP.msix` along with its signing certificate (`.cer`).
 
 ### From the CLI
 
-```powershell
+```sh
 divaxctl install --game divax --assets <decrypted-folder>
 divaxctl install --xbone --game divax
 ```

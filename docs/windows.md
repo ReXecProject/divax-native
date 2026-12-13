@@ -1,8 +1,17 @@
 # Windows
 
 DivaX Native runs natively on **Windows 10 and 11 (x86-64)** as a single portable executable,
-`DivaX-Native-<version>-Windows.exe` (packaged by `scripts/bundle-windows.ps1`). Windows is also
-the **required build host** for packaging the [Xbox One UWP (`xbone`)](xbox-one.md) `.msix` bundle.
+`DivaX-Native-<version>-Windows.exe` (packaged by `scripts/bundle-windows.ps1` — one shot from a
+plain PowerShell: it finds Visual Studio itself, imports the vcvars environment, checks the Rust
+version, and sizes parallelism from the physical cores and RAM).
+
+A Windows **game** build can also be produced anywhere else: the launcher's **Install → Windows**
+(**Build Windows .exe bundle**) or `divaxctl install --windows` cross-compiles the installed game
+with [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin) (the MSVC CRT and Windows SDK are
+downloaded into the DivaX toolchain cache on first use; clang/lld are required) and stages one
+folder — `divax.exe` beside `Game/<TitleId>/` — that runs on Windows as-is or under Proton/Wine
+(`DIVAX_DATA_DIR=<bundle folder> wine divax.exe`). Windows remains one way to build it, not the
+only way: see [Xbox One](xbox-one.md) for the UWP package, which cross-builds the same way.
 
 ## Desktop Windows subsystems
 
@@ -16,12 +25,13 @@ the **required build host** for packaging the [Xbox One UWP (`xbone`)](xbox-one.
 | Controllers | `divax-input/src/windows.rs` | **XInput** (`xinput1_4.dll`) for Xbox / XInput-mode controllers with rumble, paired with WinRT **`Windows.Gaming.Input.RawGameController`** for DualSense, DualShock 4, Nintendo Switch Pro / Joy-Con, Steam Deck HID, and generic USB/Bluetooth HID gamepads. |
 | Launcher & setup | `divax-ui`, `divax-cli/src/setup.rs` | Installs Rust (`x86_64-pc-windows-msvc`, SHA-256 verified `rustup-init.exe`) and locates/installs Visual Studio Build Tools via `vswhere`. |
 
-## Xbox One UWP builds on Windows
+## Xbox One UWP builds
 
-A **Windows PC** is required to compile and package the Xbox One UWP (`.msix`) target because
-Microsoft's MSVC toolchain, WinRT UWP libraries, and Windows 10/11 SDK packaging tools
-(`makeappx.exe` and `signtool.exe`) only run on Windows. See [Xbox One](xbox-one.md) for setup and
-deployment instructions.
+The Xbox One UWP (`.msix`) target compiles on Windows **or cross-builds anywhere** with
+cargo-xwin; on Linux/macOS the package is packed with `makemsix`
+([microsoft/msix-packaging](https://github.com/microsoft/msix-packaging)) and signed with
+`osslsigncode`, both set up automatically into the toolchain folder on first use. See
+[Xbox One](xbox-one.md) for details and deployment instructions.
 
 ## Diagnostics
 

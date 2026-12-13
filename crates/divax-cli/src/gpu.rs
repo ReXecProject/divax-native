@@ -177,6 +177,32 @@ pub fn compare(args: &[String]) -> ExitCode {
     gpu.set_scale(scale);
     let mut software = raster::Renderer::default();
     let reference = software.render(&frame, &dump);
+    // Pipelines compile asynchronously: a draw whose program is not ready is skipped this
+    // pass and lands in a later one (in the live game the next frames cover for it; here
+    // there is no next frame). Warm up by rendering until a pass draws everything it can
+    // and compiles nothing new, then forget the surfaces and render once for real — so
+    // blending draws (the multiply light pools among them) execute exactly once.
+    let total = frame.draw_count();
+    let mut warmed = divax_gpu::Outcome::default();
+    // `compiled == 0` alone does not mean the workers are done (jobs in flight report
+    // nothing), so stop only when passes stop making progress for a while.
+    let mut last_draws = 0usize;
+    let mut last_progress = std::time::Instant::now();
+    for _ in 0..600 {
+        warmed = gpu.render(&frame, &dump);
+        gpu.finish();
+        if warmed.draws > last_draws || warmed.compiled > 0 {
+            last_draws = warmed.draws;
+            last_progress = std::time::Instant::now();
+        }
+        if warmed.draws >= total
+            || (warmed.compiled == 0 && last_progress.elapsed() > std::time::Duration::from_millis(500))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    gpu.forget_surfaces();
     let started = std::time::Instant::now();
     let first = gpu.render(&frame, &dump);
     gpu.finish();

@@ -268,6 +268,15 @@ fn main() -> Result<(), slint::PlatformError> {
             start_install(&ui, &launcher, build);
         }
     });
+    ui.on_build_windows({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let build = Build::Windows;
+            start_install(&ui, &launcher, build);
+        }
+    });
     ui.on_cancel_install({
         let launcher = launcher.clone();
         move || {
@@ -753,6 +762,7 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
     ui.set_installed(installed.is_some());
     ui.set_android_apk_path(SharedString::new());
     ui.set_xbone_msix_path(SharedString::new());
+    ui.set_windows_bundle_path(SharedString::new());
     if let Some(i) = installed {
         ui.set_game_title(spec.short_title.into());
         ui.set_game_details(
@@ -782,6 +792,10 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
             .join(format!("DivaX-{}-XboxOne-UWP.msix", i.title_id));
         if msix.is_file() {
             ui.set_xbone_msix_path(home_relative(&msix).into());
+        }
+        let bundle = layout.workspace.join("windows");
+        if bundle.is_dir() {
+            ui.set_windows_bundle_path(home_relative(&bundle).into());
         }
     }
     ui.set_save_path(home_relative(&game::save_dir_for(&launcher.paths, selected)).into());
@@ -1035,12 +1049,15 @@ enum Build {
     Android,
     /// Build a signed Xbox One UWP `.msix` package (game files and DXBC always inside).
     Xbone,
+    /// Build the installed game as a Windows `.exe` bundle folder.
+    Windows,
 }
 
 fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     let rebuild = build != Build::Install;
     let android = build == Build::Android;
     let xbone = build == Build::Xbone;
+    let windows = build == Build::Windows;
     let Some(ctl) = divaxctl() else {
         toast(ui, "divaxctl was not found.".into());
         return;
@@ -1053,6 +1070,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
         command.arg("--android");
     } else if xbone {
         command.arg("--xbone");
+    } else if windows {
+        command.arg("--windows");
     } else if rebuild {
         command.arg("--rebuild");
     } else {
@@ -1108,6 +1127,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
             "Building for Android…"
         } else if xbone {
             "Building Xbox One UWP MSIX…"
+        } else if windows {
+            "Building for Windows…"
         } else {
             "Starting…"
         }
@@ -1142,6 +1163,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
         let mut error = None;
         let mut apk_path: Option<String> = None;
         let mut msix_path: Option<String> = None;
+        let mut windows_path: Option<String> = None;
         let mut done = false;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(f) = log.lock().unwrap().as_mut() {
@@ -1190,6 +1212,12 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                 post(&weak, move |ui| {
                     ui.set_xbone_msix_path(shown.into());
                 });
+            } else if let Some(path) = line.strip_prefix("@windows ") {
+                let shown = home_relative(Path::new(path.trim()));
+                windows_path = Some(shown.clone());
+                post(&weak, move |ui| {
+                    ui.set_windows_bundle_path(shown.into());
+                });
             } else if line == "@done" {
                 done = true;
             } else if let Some(e) = line.strip_prefix("@error ") {
@@ -1230,6 +1258,11 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                             Some(p) => format!("Signed Xbox One MSIX ready: {p}"),
                             None => "Signed Xbox One MSIX ready.".to_string(),
                         }
+                    } else if windows {
+                        match &windows_path {
+                            Some(p) => format!("Windows bundle ready: {p}"),
+                            None => "Windows bundle ready.".to_string(),
+                        }
                     } else {
                         "Installation complete.".to_string()
                     };
@@ -1241,11 +1274,13 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                             "APK built. Click Open next to APK to view it.".to_string()
                         } else if xbone {
                             "Signed Xbox One UWP MSIX built. Click Open next to MSIX to deploy to Xbox Dev Mode.".to_string()
+                        } else if windows {
+                            "Windows bundle built. Click Open next to Folder to run it (or under Proton/Wine).".to_string()
                         } else {
                             "Installation complete. Press Play to start.".to_string()
                         },
                     );
-                    if !android && !xbone {
+                    if !android && !xbone && !windows {
                         ui.set_page(0);
                     }
                 }

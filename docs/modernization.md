@@ -81,9 +81,13 @@ Already native everywhere; the remaining work is depth, not existence:
 | Sound | WASAPI | WASAPI (UWP) | ALSA/PipeWire | Core Audio | AAudio |
 | Video | Media Foundation | Media Foundation | FFmpeg hwaccel (VA-API/NVDEC) | VideoToolbox | AMediaCodec |
 
-- ☐ Windows: WASAPI exclusive/low-latency session option; D3D12 barcode-free path stays.
-- ☐ Xbox One: Jaguar-friendly job sizing (physical-core detection already exists), D3D12
-  work submission tuned for the 8-core/2-thread Jaguar, no non-Xbox APIs in the binary.
+- ✅ Windows builds anywhere: `divaxctl install --windows` (launcher **Install → Windows**)
+  cross-builds the game with cargo-xwin off Windows and stages a Proton-runnable bundle
+  folder; `bundle-windows.ps1` is modular (toolchain discovery, vcvars import, dynamic jobs).
+  ☐ WASAPI exclusive/low-latency session option remains.
+- 🔨 Xbox One builds anywhere: `install --xbone` cross-builds via cargo-xwin on
+  Linux/macOS and packs/signs with makemsix + osslsigncode (openssl-minted dev cert);
+  on-console verification pending. Jaguar job sizing already uses physical cores.
 - ☐ Metal (Apple Silicon): unified-memory zero-copy uploads (already the path where
   supported) + ProMotion 120 Hz via preferred frame-rate range; no Intel-era fallbacks.
 - ☐ Android: see Phase 1 (fast-track audio, frame-boundary signalling).
@@ -225,12 +229,23 @@ Per roadmap item, for all three games:
   programs (`3fd136690e5c2c30` and siblings), drawn depth-ALWAYS over the
   scene; their fragment output is bright (forcing additive blows the same
   wedges white), and the blend word/layout/decode all check out against the
-  public `SceGxmBlendInfo` header. Remaining suspects, in order: the cone
-  mesh's vertex-colour varying reaching the fragment (attribute packing),
-  the cone gradient texture bound to unit 0, or NMAD operand semantics in
-  the shared USSE decoder. Next step: one played run with
-  `DIVAX_DUMP_FRAMES` covering song indices (≥60000 in a fresh boot), then
-  `divaxctl compare` (software USSE interpreter vs GPU) on that frame.
+  public `SceGxmBlendInfo` header.
+  **Update (13 Dec, this machine):** a captured run (`DIVAX_DUMP_FRAMES` every 15th
+  frame, 3000–15000) was bisected with `divaxctl compare` (now warms pipelines before
+  the measured render — it used to compare two cold passes and report GPU 0 draws).
+  The isolated wedge draws (`3fd136690e5c2c30`, ×2 per frame) match the software
+  interpreter exactly (max diff 2/255) in every sampled frame, and the cone vertex
+  colours in the dumps are white — so NMAD translation, attribute packing and texture
+  binding all check out for these draws. Remaining divergence in the main scene is
+  elsewhere (floor draws the software interpreter cannot execute at all:
+  "fragment: not executed: operation"). The wedges' on-screen darkness follows the
+  rotating cone direction in the vertex uniforms and the lighting phase, which drift
+  with the wall/audio clock: the same lyric renders red-lit with wide dark wedges at
+  full speed and unlit in a dump-slowed run. Next step: capture a run where the cones
+  face the camera (project the cone quad from the dumped uniforms to find those
+  frames), then compare that frame; if it still matches, the difference is in what
+  the guest uploads under time pressure (uniform/texture upload timing), which needs
+  a live trace, not a dump.
 
 **Resume here, in order**
 1. `export PATH="$HOME/.cargo/bin:$PATH"` (Rust lives in `~/.cargo/bin`), then
