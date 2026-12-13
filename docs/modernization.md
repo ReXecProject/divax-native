@@ -32,18 +32,29 @@ Status key: ✅ already native / done · 🔨 in progress · ☐ planned.
   already have spacing support above 60 (`align_movie_frame` / `movie_frames`), so a PV keeps
   its speed at any target rate. The unlimited pacing cap rises from 240 to 480 (the refresh
   rate reported to the game follows the measured rate, so it stays truthful).
-  Known artefact until Phase 3: frame-stepped DivaX menu animation runs at the target rate.
-- ☐ Display-locked pacing for rates the display cannot divide exactly (today: exact
-  subdivision only, otherwise the game's own clock).
+  DivaX's frame-stepped menu animation is no longer ticked at the target rate
+  since the Phase 3 clock separation below (menus tick at the guest's native
+  60 frames a second again; songs and movies keep the target rate).
+- ✅ Display-locked pacing for rates the display cannot divide exactly
+  (`divax_boot::devices`): when the frame is slower than the refresh and no
+  whole number of refreshes fits (60 on 90/144 Hz), frame starts snap to the
+  refresh nearest their ideal time (2- then 3-refresh frames averaging the
+  exact rate); exact-fit and subdivision paths are unchanged, and frames
+  faster than the refresh without an exact subdivision still pace on the
+  game's own clock.
 
 ### Memory and budgets
 
 - ✅ Texture cache budget (was a 256 MiB constant in every backend) scales with the device:
   one sixth of RAM clamped to [256 MiB, 1.5 GiB], shared by Vulkan/Metal/D3D12/D3D11 through
   `divax_gfx::texture_budget_bytes()`; `DIVAX_TEXTURE_MB` overrides it.
-- ☐ Guest pools: the Vita's fixed memory pools become host-sized budgets where the guest
-  only *asks* for a size (no guest-visible behaviour change), so high-resolution texture
-  packs and song packs fit without external patches.
+- ✅ Guest pools: the memblock range the engine's pools come from is a
+  host-scaled budget now (`divax_native::memory::range_size`: RAM/8 clamped to
+  [752 MiB, ~1.28 GiB], `DIVAX_POOL_MB` overrides) — the address space is sparse,
+  so on big machines the range grows to just below the main stack, which moved
+  up under the bundled modules' base. The floor is the original size, so small
+  machines see no change; no guest-visible behaviour changes anywhere (the guest
+  still asks for the same sizes, the range just stops refusing the big ones).
 
 ### Android packaging
 
@@ -54,9 +65,11 @@ Status key: ✅ already native / done · 🔨 in progress · ☐ planned.
   `assets/game/` at build time and extracted on first run into `files/Game/<TitleId>/`
   (staging folder + rename, so an interrupted extract leaves nothing half-done). No more
   separate `adb push` of ~8 GB per title; a pushed folder is still honoured when present.
-- ☐ Android low-latency paths: AAudio fast track where the device offers it, Vulkan
-  `VK_EXT_frame_boundary` / present-mode selection per device, hardware video decode kept
-  (`AMediaCodec`, already in use).
+- 🔨 Android low-latency paths: the AAudio fast track is attempted first now
+  (exclusive/MMAP stream where the device offers it, shared low-latency as the
+  fallback — compiled and APK-verified, device test pending on the A50); Vulkan
+  `VK_EXT_frame_boundary` / present-mode selection per device still planned;
+  hardware video decode kept (`AMediaCodec`, already in use).
 
 ## Phase 2 — platform-native depth
 
@@ -74,20 +87,39 @@ Already native everywhere; the remaining work is depth, not existence:
 - ☐ Metal (Apple Silicon): unified-memory zero-copy uploads (already the path where
   supported) + ProMotion 120 Hz via preferred frame-rate range; no Intel-era fallbacks.
 - ☐ Android: see Phase 1 (fast-track audio, frame-boundary signalling).
-- ☐ Linux: VA-API zero-copy video (DMA-BUF export) already in place; keep the software
-  pair only as fallback.
+- ✅ Linux: VA-API zero-copy video (DMA-BUF export `divax_boot::video::linux` →
+  `divax_gfx::video_frames` → Vulkan `VK_EXT_image_drm_format_modifier` import) is
+  in place and verified on the Steam Deck (RADV: "[video] pictures stay on the GPU");
+  the copies into guest memory remain only as the fallback when a surface cannot
+  be imported or no renderer samples the pictures.
 
 ## Phase 3 — engine renewal (shared by f / F 2nd / X)
 
-- ☐ **Clocks separated**: rhythm judgement and the song clock run off the audio clock
-  (sample-accurate), independent of the vblank tick; camera, skeleton/animation and
-  hair/skirt physics advance on their own delta time and are interpolated to the display
-  rate. Frame-stepped menu animation becomes delta-timed (the Phase 1 artefact goes away).
-- ☐ **Visual upgrades, full-GPU, no CPU passes**: texture LOD bias / highest-LOD forcing
-  through the native layer where the guest would pick low (data permitting), scene buffers
-  at native resolution (already the default), shadow-map resolution raised in the backend,
-  bloom softened in the fragment pass, MSAA/FXAA-class anti-aliasing in the backend present
-  path instead of Vita-era edge smoothing — all inside the existing GPU passes.
+- 🔨 **Clocks separated** (`divax_boot::devices::effective_fps`): the guest's
+  system clock is already real time (`process_micros`, independent of the vblank
+  tick), and the song/PV clock only ticks while a song plays, so songs and movies
+  follow the target rate on the music's time. Everything else (menus, previews,
+  results) ticks at the guest's native 60 guest frames a second — DivaX steps that
+  animation per guest frame, so this removes the Phase 1 artefact (menu animation
+  at the target's speed) while the host shows each guest frame for as many
+  refreshes as the display gives it. F/F2nd keep the target rate everywhere:
+  their song gate never ticks, and their UI animation is delta-timed already.
+  Remaining: sample-accurate rhythm judgement off the audio position, and
+  guest-internal camera/animation/physics delta-timing — those live in the
+  guest's own per-frame update, which the native layer cannot retime without
+  patching guest code; host-side frame interpolation of captured frames is
+  repeat-only (no guest poses exist host-side to interpolate between).
+- 🔨 **Visual upgrades, full-GPU, no CPU passes**: texture LOD bias done in the shared
+  WGSL generation (`DIVAX_LOD_BIAS` → `textureSampleBias`, default 0 = the guest's own
+  choice; negative picks higher-detail levels; verified on Vulkan, compile-checked on
+  D3D12, Metal follows the same naga path), scene buffers at native
+  resolution (already the default), and present-pass FXAA (`DIVAX_FXAA=1`: a compact
+  FXAA 3.11 in the shared show shader, full-GPU inside the present draw; verified on
+  Vulkan at no measurable frame cost — Metal's separate hand-written present shader
+  does not have it yet). Still planned: shadow-map resolution raised in the backend
+  and bloom softened in the fragment pass — both need the pass that draws them
+  identified from the captured stream, which needs more evidence than exists today;
+  MSAA remains the alternative to FXAA if a title wants real multisampling.
 - ☐ **Budgets opened**: draw-distance / LOD selection and texture budgets follow device
   memory (Phase 1), so high-resolution texture packs, extra modules and song packs run
   in-engine with no external patching.
@@ -134,6 +166,71 @@ State at this commit (session of 12 Dec 2026, base `c13fedd` + these changes):
   rebuilt with Phase 1 (smoke-clean); Diva f's PC binary is the Phase-0 build.
 - F 2nd and Diva f single-APKs have not been built yet; their `.build/…/android/` APKs on
   disk predate Phase 1.
+
+**Deck note (12–13 Dec 2026, `cd81d42` pulled and verified on the Steam Deck):**
+builds clean; unit tests green (`divax-analyze`, `divax-boot`, `divax-gfx`,
+`divax-rt` incl. NEON forms, `divax-cli`, `divax-native`); DivaX rebuilt with
+Phase 0+1 and smoke-tested (frames ticking, no `stopped:`, VA-API video).
+Since then on this machine: Phase 3 clock separation and display-lock pacing
+landed (below), guest pools scaled, `DIVAX_LOD_BIAS` added, and the DivaX
+single-APK built end-to-end (NDK auto-fetched; 139 game files embedded —
+`.build/PCSB01007/android/divax.game.pcsb01007.apk`, structure verified).
+Still only on the other machine: F 2nd / Diva f decrypted folders and the
+phone — resume steps 1–3 below (their rebuilds, APK builds, and the A50
+install + extraction test) need it.
+
+**Counterparts per game** (the runtime is shared, so most items land for all
+three titles at once; what differs is where each title is *verified*):
+
+| Game | Linux binary | Android APK | A50 phone |
+|---|---|---|---|
+| Diva X (`PCSB01007`) | ✅ current (`cd81d42` + 13 Dec changes), smoke-clean on the Deck | ✅ built here, structure verified (139 files embedded); install pending | old build + pushed folder; single-APK extraction untested |
+| F 2nd (`PCSB00554`) | Phase-0 build (analyser fixes only); the Phase 1 rebuild was interrupted at ~75% of stage 2 | predates Phase 1 (pushed-folder build) | old build runs; needs the new APK + extraction test |
+| Diva f (`PCSB00419`) | Phase-0 build; boots/renders verified on Linux | Phase-0 APK (pushed folder) | Phase-0 build verified; needs Phase 1 rebuild + single-APK + extraction test |
+
+Per roadmap item, for all three games:
+
+- **Phase 0 analyser fixes** — ✅ all three (Diva f boot verified on Linux and
+  the A50; DivaX/F 2nd smoke-clean on PC, launched on the A50).
+- **Phase 1 FPS unlock, texture budget, guest pools, display-lock pacing,
+  single-APK packaging** — shared code in `divax-boot`/`divax-gfx`/
+  `divax-native`/`divax-cli`, so each lands for every title with its rebuild.
+  Verified end-to-end for DivaX on the Deck (Linux run + APK build); F 2nd and
+  Diva f counterparts are their pending rebuilds + smokes + APKs on the machine
+  that holds their decrypted folders (`~/Belgeler/PCSB*/decrypted` there).
+- **Phase 3 clock separation** — DivaX menus are frame-stepped, so they tick
+  at the native 60 guest frames/s while songs/movies follow the target rate.
+  F/F2nd counterparts differ by design: their UI animation is delta-timed and
+  their engines never tick the song clock, so the target rate already applied
+  everywhere for them and still does. The remaining pieces (audio-locked song
+  position, guest-internal delta-timed camera/physics) are guest-internal for
+  all three titles; the native layer cannot retime them (see Phase 3 above).
+- **Phase 3 LOD bias** — shared WGSL generation, so all titles/backends get it
+  with their next rebuild; verified on DivaX/Vulkan here, visual check for
+  F 2nd/Diva f pending their rebuilds. AAudio fast-track likewise shared;
+  device confirmation pending on the A50 for whichever title is installed.
+- **Phase 2 platform depth** — Windows/Xbox/Metal paths are shared backends;
+  counterparts are per-title smoke tests on those machines when available.
+- **Known leftover (DivaX, this Deck)**: one heavy drawn frame at song
+  starts was root-caused by section timing (since reverted): not shader
+  compile — `uploaded()` copied every new texture's bytes up front
+  (~18 ms, copies the workers then waited on anyway) and first-sight
+  textures were fully hashed under the capture lock. Both fixed (bytes read
+  only on the paths that consume them, in all three backends; first-sight
+  hash deferred to the staggered full check): the song-start frame went
+  from ~44 ms drawn to ~19 ms, hash/bytes now 0.0.
+- **Open (DivaX, Ai Dee stage)**: dark translucent spotlight wedges multiply
+  over the scene/characters in the red-light phase. Bisected by skipping
+  fragment programs: they are the three multiply-blend (`DST_COLOR`) light-pool
+  programs (`3fd136690e5c2c30` and siblings), drawn depth-ALWAYS over the
+  scene; their fragment output is bright (forcing additive blows the same
+  wedges white), and the blend word/layout/decode all check out against the
+  public `SceGxmBlendInfo` header. Remaining suspects, in order: the cone
+  mesh's vertex-colour varying reaching the fragment (attribute packing),
+  the cone gradient texture bound to unit 0, or NMAD operand semantics in
+  the shared USSE decoder. Next step: one played run with
+  `DIVAX_DUMP_FRAMES` covering song indices (≥60000 in a fresh boot), then
+  `divaxctl compare` (software USSE interpreter vs GPU) on that frame.
 
 **Resume here, in order**
 1. `export PATH="$HOME/.cargo/bin:$PATH"` (Rust lives in `~/.cargo/bin`), then

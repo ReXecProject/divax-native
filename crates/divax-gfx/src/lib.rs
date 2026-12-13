@@ -43,8 +43,10 @@ pub fn texture_budget_bytes() -> usize {
     }
 }
 
-/// This machine's RAM in bytes, where the OS volunteers it.
-fn system_memory_bytes() -> Option<u64> {
+/// This machine's RAM in bytes, where the OS volunteers it. Shared by the
+/// device-scaled budgets (texture cache here, guest memory pools in
+/// `divax_native::memory`).
+pub fn system_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;

@@ -22,6 +22,7 @@ type ErrorCallback = unsafe extern "C" fn(Stream, *mut c_void, i32);
 
 const OK: i32 = 0;
 const FORMAT_PCM_I16: i32 = 1;
+const SHARING_MODE_EXCLUSIVE: i32 = 0;
 const SHARING_MODE_SHARED: i32 = 1;
 const PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
 const USAGE_GAME: i32 = 14;
@@ -149,20 +150,37 @@ unsafe extern "C" fn on_error(_s: Stream, user: *mut c_void, _code: i32) {
     shared.lost.store(true, Ordering::Release);
 }
 
+/// Open a stream: the fast track first — an exclusive stream runs on the
+/// device's MMAP path (no mixer stage, the lowest latency AAudio offers)
+/// where the device takes one; where it does not, the shared low-latency
+/// stream as before. A refused exclusive attempt is quiet (it is the normal
+/// answer on most devices), the shared attempt reports as it always did.
 fn open(a: &AAudio, shared: &Arc<Shared>) -> Option<Open> {
+    match open_mode(a, shared, SHARING_MODE_EXCLUSIVE, true) {
+        Some(s) => {
+            eprintln!("[audio] AAudio exclusive stream (fast track)");
+            Some(s)
+        }
+        None => open_mode(a, shared, SHARING_MODE_SHARED, false),
+    }
+}
+
+fn open_mode(a: &AAudio, shared: &Arc<Shared>, sharing: i32, quiet: bool) -> Option<Open> {
     let mut b: Builder = std::ptr::null_mut();
     // SAFETY: a builder made here and deleted below; the callbacks get a pointer to `shared`,
     // which outlives the stream (the watcher closes the stream before letting it go).
     unsafe {
         let status = (a.create_builder)(&mut b);
         if status != OK || b.is_null() {
-            eprintln!("[audio] AAudio: {}", error(a, status));
+            if !quiet {
+                eprintln!("[audio] AAudio: {}", error(a, status));
+            }
             return None;
         }
         (a.set_format)(b, FORMAT_PCM_I16);
         (a.set_channels)(b, shared.channels as c_int);
         (a.set_rate)(b, shared.rate as c_int);
-        (a.set_sharing)(b, SHARING_MODE_SHARED);
+        (a.set_sharing)(b, sharing);
         (a.set_performance)(b, PERFORMANCE_MODE_LOW_LATENCY);
         if let Some(set_usage) = a.set_usage {
             set_usage(b, USAGE_GAME);
@@ -174,7 +192,9 @@ fn open(a: &AAudio, shared: &Arc<Shared>) -> Option<Open> {
         let status = (a.open)(b, &mut s);
         (a.delete_builder)(b);
         if status != OK || s.is_null() {
-            eprintln!("[audio] no sound device: {}", error(a, status));
+            if !quiet {
+                eprintln!("[audio] no sound device: {}", error(a, status));
+            }
             return None;
         }
         let burst = (a.burst)(s).max(64) as usize;
@@ -191,7 +211,9 @@ fn open(a: &AAudio, shared: &Arc<Shared>) -> Option<Open> {
         }
         let status = (a.start)(s);
         if status != OK {
-            eprintln!("[audio] AAudio start: {}", error(a, status));
+            if !quiet {
+                eprintln!("[audio] AAudio start: {}", error(a, status));
+            }
             (a.close)(s);
             return None;
         }

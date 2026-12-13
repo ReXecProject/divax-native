@@ -1283,7 +1283,6 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
-        let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
         let base = t.format >> 24;
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
@@ -1324,14 +1323,15 @@ impl Renderer {
                 Some(at) if at.elapsed() < std::time::Duration::from_secs(30) => {
                     return Err(COMPILING.into());
                 }
-                Some(_) => {
-                    self.pending_textures.remove(&(hash, *t));
-                    if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
-                        return Err(COMPILING.into());
+                // The texture's bytes are read only on the paths that consume
+                // them: copying every new texture up front cost ~18 ms in one
+                // frame at song starts (measured on Vulkan), most of it for
+                // draws that then waited on the workers anyway.
+                Some(_) | None => {
+                    if matches!(pending, Some(_)) {
+                        self.pending_textures.remove(&(hash, *t));
                     }
-                    Self::decode_now(t, &bytes, hw_bc)?
-                }
-                None => {
+                    let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
                     if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
                         return Err(COMPILING.into());
                     }
@@ -3087,8 +3087,8 @@ impl Renderer {
         if let Some(p) = self.show.get(&format.0) {
             return Ok(p.clone());
         }
-        let vertex = self.compile(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex)?;
-        let fragment = self.compile(wgsl::SHOW, "fshow", naga::ShaderStage::Fragment)?;
+        let vertex = self.compile(&wgsl::show_shader(), "vshow", naga::ShaderStage::Vertex)?;
+        let fragment = self.compile(&wgsl::show_shader(), "fshow", naga::ShaderStage::Fragment)?;
         let p = self.build(
             (&vertex, &fragment),
             format,

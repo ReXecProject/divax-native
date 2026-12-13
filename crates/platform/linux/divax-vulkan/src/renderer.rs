@@ -2765,7 +2765,6 @@ impl Renderer {
         if let Some(frame) = divax_gfx::video_frames::frame(hash) {
             return self.video_frame(t, &frame, (hash, *t), now, size);
         }
-        let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
         let base = t.format >> 24;
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
@@ -2804,6 +2803,12 @@ impl Renderer {
             && self.cx.dynamic
             && !(mipmaps() && t.mip_count > 1)
         {
+            // The texture's bytes are read only here, on the paths that consume
+            // them (the decode workers and the synchronous fallback read guest
+            // memory themselves): copying every new texture up front cost
+            // ~18 ms in one frame at song starts, most of it for draws that
+            // then waited on the workers anyway.
+            let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
             return self.upload_yuv(t, &bytes, (hash, *t), now, size);
         }
         // Decoding (unswizzle, RGBA expansion) is the slowest CPU work a new
@@ -5915,11 +5920,11 @@ impl Renderer {
         let device = &self.cx.device;
         let vertex = shader::module(
             device,
-            &shader::spirv(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex)?,
+            &shader::spirv(&wgsl::show_shader(), "vshow", naga::ShaderStage::Vertex)?,
         )?;
         let fragment = shader::module(
             device,
-            &shader::spirv(wgsl::SHOW, "fover", naga::ShaderStage::Fragment)?,
+            &shader::spirv(&wgsl::show_shader(), "fover", naga::ShaderStage::Fragment)?,
         )?;
         let p = self.build(
             (vertex, c"vshow"),
@@ -6105,11 +6110,11 @@ impl Renderer {
         let device = &self.cx.device;
         let vertex = shader::module(
             device,
-            &shader::spirv(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex)?,
+            &shader::spirv(&wgsl::show_shader(), "vshow", naga::ShaderStage::Vertex)?,
         )?;
         let fragment = shader::module(
             device,
-            &shader::spirv(wgsl::SHOW, "fover", naga::ShaderStage::Fragment)?,
+            &shader::spirv(&wgsl::show_shader(), "fover", naga::ShaderStage::Fragment)?,
         )?;
         // ADD (1): ONE (1), ONE_MINUS_SRC_ALPHA (5); all four channels written.
         let blend = Blend {
@@ -6214,11 +6219,11 @@ impl Renderer {
         let device = &self.cx.device;
         let vertex = shader::module(
             device,
-            &shader::spirv(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex)?,
+            &shader::spirv(&wgsl::show_shader(), "vshow", naga::ShaderStage::Vertex)?,
         )?;
         let fragment = shader::module(
             device,
-            &shader::spirv(wgsl::SHOW, entry, naga::ShaderStage::Fragment)?,
+            &shader::spirv(&wgsl::show_shader(), entry, naga::ShaderStage::Fragment)?,
         )?;
         let p = self.build(
             (vertex, c"vshow"),

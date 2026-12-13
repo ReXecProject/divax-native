@@ -123,10 +123,29 @@ pub fn set_mipmaps(on: bool) {
     MIPMAPS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Texture LOD bias for guest samples (`DIVAX_LOD_BIAS`, default 0 = the
+/// guest's own choice): negative values pick higher-detail mip levels than
+/// the footprints ask for. Emitted in the shader (`textureSampleBias`), the
+/// one mechanism every backend has — D3D12 has no sampler bias at all.
+fn lod_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        std::env::var("DIVAX_LOD_BIAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(0.0, |b| b.clamp(-16.0, 16.0))
+    })
+}
+
 /// A fragment shader's read of texture `unit` at `at`.
 fn sample(unit: u32, at: &str) -> String {
     if MIPMAPS.load(std::sync::atomic::Ordering::Relaxed) {
-        format!("textureSample(x{unit}, m{unit}, {at})")
+        let bias = lod_bias();
+        if bias != 0.0 {
+            format!("textureSampleBias(x{unit}, m{unit}, {at}, {})", literal(bias))
+        } else {
+            format!("textureSample(x{unit}, m{unit}, {at})")
+        }
     } else {
         format!("textureSampleLevel(x{unit}, m{unit}, {at}, 0.0)")
     }
@@ -1404,6 +1423,71 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
   return textureSampleLevel(shown, lin, i.t, 0.0);
 }
 ";
+
+/// The show shader with FXAA in the present pass instead of nearest-edge
+/// aliasing from the guest's buffers (`DIVAX_FXAA=1`, off by default): a
+/// compact FXAA 3.11 — luma edge detection over the cross neighbourhood,
+/// then two taps along the edge. Full-GPU, inside the existing present draw;
+/// the overlay entry (`fover`) is unchanged.
+const SHOW_FXAA: &str = "
+@group(0) @binding(0) var shown: texture_2d<f32>;
+@group(0) @binding(1) var lin: sampler;
+struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
+@vertex fn vshow(@builtin(vertex_index) i: u32) -> O {
+  let t = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: O;
+  o.p = vec4<f32>(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0);
+  o.t = t;
+  return o;
+}
+fn fxaa_lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
+fn fxaa_at(t: vec2<f32>) -> vec3<f32> { return textureSampleLevel(shown, lin, t, 0.0).rgb; }
+@fragment fn fshow(i: O) -> @location(0) vec4<f32> {
+  let texel = 1.0 / vec2<f32>(textureDimensions(shown));
+  let c = fxaa_at(i.t);
+  let lc = fxaa_lum(c);
+  let ln = fxaa_lum(fxaa_at(i.t + vec2<f32>(0.0, -texel.y)));
+  let ls = fxaa_lum(fxaa_at(i.t + vec2<f32>(0.0, texel.y)));
+  let le = fxaa_lum(fxaa_at(i.t + vec2<f32>(texel.x, 0.0)));
+  let lw = fxaa_lum(fxaa_at(i.t + vec2<f32>(-texel.x, 0.0)));
+  let lmin = min(lc, min(min(ln, ls), min(le, lw)));
+  let lmax = max(lc, max(max(ln, ls), max(le, lw)));
+  let range = lmax - lmin;
+  // FXAA_REDUCE_MIN / FXAA_REDUCE_MUL: below this contrast there is no edge
+  // worth blurring (also keeps text and HUD crisp).
+  if (range < max(lmax * 0.25, 1.0 / 128.0)) {
+    return vec4<f32>(c, 1.0);
+  }
+  var dir = vec2<f32>(-((ln + ls) - 2.0 * lc), (le + lw) - 2.0 * lc);
+  let dir_reduce = max((ln + ls + le + lw) * 0.03125, 1.0 / 128.0);
+  let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+  dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
+  let a = (fxaa_at(i.t + dir * (1.0 / 3.0 - 0.5)) + fxaa_at(i.t + dir * (2.0 / 3.0 - 0.5))) * 0.5;
+  let b = a * 0.5 + (fxaa_at(i.t + dir * -0.5) + fxaa_at(i.t + dir * 0.5)) * 0.25;
+  let bmin = min(a, vec3<f32>(lmin));
+  let bmax = max(a, vec3<f32>(lmax));
+  let lum_b = fxaa_lum(b);
+  if (lum_b < bmin.r || lum_b > bmax.r) {
+    return vec4<f32>(a, 1.0);
+  }
+  return vec4<f32>(b, 1.0);
+}
+@fragment fn fover(i: O) -> @location(0) vec4<f32> {
+  return textureSampleLevel(shown, lin, i.t, 0.0);
+}
+";
+
+/// The show shader for this run: [`SHOW`], or the FXAA variant when
+/// `DIVAX_FXAA=1` asks for present-pass anti-aliasing.
+pub fn show_shader() -> std::borrow::Cow<'static, str> {
+    static FXAA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *FXAA.get_or_init(|| std::env::var_os("DIVAX_FXAA").is_some_and(|v| v != "0"));
+    if on {
+        std::borrow::Cow::Borrowed(SHOW_FXAA)
+    } else {
+        std::borrow::Cow::Borrowed(SHOW)
+    }
+}
 
 /// NV12/I420 planes to RGBA8 on the GPU (`fyuv601`/`fyuv709`: two-plane NV12; the `_3p`
 /// entries: three-plane I420), so a video frame is never converted on the CPU.

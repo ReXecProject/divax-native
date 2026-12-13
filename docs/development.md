@@ -80,6 +80,8 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `DIVAX_D3D12_DEBUG=1`, `DIVAX_D3D11_DEBUG=1` | Enable Direct3D validation layers |
 | `DIVAX_VULKAN=1`, `DIVAX_GLES=1`, `DIVAX_MAILBOX=1`, `DIVAX_ZERO_COPY=1` | Vulkan/GLES renderer & swapchain selection |
 | `DIVAX_VULKAN_VALIDATION=1`, `DIVAX_LOG_PASSES=1`, `DIVAX_WARM_THREADS=<n>` | Vulkan diagnostics and shader-cache warming threads |
+| `DIVAX_LOD_BIAS=<n>` | Texture LOD bias in generated shaders (negative = higher-detail mips; default 0) |
+| `DIVAX_FXAA=1` | FXAA anti-aliasing in the present pass (off by default) |
 | `DIVAX_GENERAL_LAYOUT=1`, `DIVAX_SKIP_DEPTH=0`, `DIVAX_BLIT_COPIES=0`, `DIVAX_FULL_BARRIERS=1` | Vulkan A/B switches: general image layouts, depth in every pass, `vkCmdCopyImage` copies, full pipeline barriers |
 | `DIVAX_FEEDBACK_LOOP=1`, `DIVAX_BC_SWIZZLED=0`, `DIVAX_TEXTURE_STATS=1` | Sample the surface a pass draws to in the pass itself, expand swizzled BC textures to RGBA8, texture upload histogram |
 | `DIVAX_HW_VIDEO=0` | Keep H.264 decoding on the CPU even when the system FFmpeg and driver offer a GPU decoder |

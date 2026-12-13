@@ -1683,10 +1683,10 @@ impl RendererGles {
 
     fn show_programs(&mut self) -> Result<&ShowPrograms, String> {
         if self.show.is_none() {
-            let vstage = shader::translate(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex, false)?;
+            let vstage = shader::translate(&wgsl::show_shader(), "vshow", naga::ShaderStage::Vertex, false)?;
             let vs = self.compile_gl_shader(ffi::GL_VERTEX_SHADER, &vstage.source)?;
             let build = |entry: &str| -> Result<GLuint, String> {
-                let fstage = shader::translate(wgsl::SHOW, entry, naga::ShaderStage::Fragment, false)?;
+                let fstage = shader::translate(&wgsl::show_shader(), entry, naga::ShaderStage::Fragment, false)?;
                 let fs = self.compile_gl_shader(ffi::GL_FRAGMENT_SHADER, &fstage.source)?;
                 let prog = self.link_gl_program(vs, fs, &vstage, &fstage);
                 // SAFETY: `fs` is attached and no longer needed on its own.

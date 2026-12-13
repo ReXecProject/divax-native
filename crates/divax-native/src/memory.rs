@@ -14,9 +14,43 @@ use divax_rt::{Cpu, GuestMemory, exec::GuestFn};
 use crate::guest::w32;
 use crate::heap::Heap;
 
-/// The guest range memory blocks (and guest thread stacks) come from.
+/// The guest range memory blocks (and guest thread stacks) come from. Its size
+/// is a host-scaled budget ([`range_size`]): the range is sparse address space
+/// (pages stay unbacked until the guest touches them), so on a big machine it
+/// grows to just below the main thread's stack under the bundled modules'
+/// base, letting the engine's pools take what high-resolution packs ask for.
+/// On small machines it stays the size it always was.
 pub const START: u32 = 0x9000_0000;
-pub const SIZE: u32 = 0x2F00_0000;
+/// The range never grows past here: below the main stack at `0xE000_0000`.
+const SIZE_CEIL: u32 = 0x4FF0_0000;
+/// And never shrinks below the original range.
+const SIZE_FLOOR: u32 = 0x2F00_0000;
+
+/// The memblock range's size for this machine: an eighth of RAM clamped to
+/// [`SIZE_FLOOR`, [`SIZE_CEIL`]], or `DIVAX_POOL_MB` outright (still clamped
+/// to the ceiling the address layout allows).
+fn range_size() -> u32 {
+    static SIZE: OnceLock<u32> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        clamp_pool_range(
+            std::env::var("DIVAX_POOL_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok()),
+            divax_gfx::system_memory_bytes(),
+        )
+    })
+}
+
+fn clamp_pool_range(override_mb: Option<u64>, ram_bytes: Option<u64>) -> u32 {
+    let want = match override_mb {
+        Some(mb) => (mb.clamp(64, 8192) << 20) as u64,
+        None => match ram_bytes {
+            Some(total) => total / 8,
+            None => u64::from(SIZE_FLOOR),
+        },
+    };
+    want.clamp(u64::from(SIZE_FLOOR), u64::from(SIZE_CEIL)) as u32
+}
 
 const ERROR_INVALID_ARGUMENT: u32 = 0x8002_0005;
 const ERROR_ILLEGAL_ADDR: u32 = 0x8002_0006;
@@ -74,7 +108,7 @@ fn blocks() -> MutexGuard<'static, Blocks> {
     BLOCKS
         .get_or_init(|| {
             Mutex::new(Blocks {
-                space: Heap::new(START, SIZE),
+                space: Heap::new(START, range_size()),
                 blocks: HashMap::new(),
                 next_uid: 0x0001_0001,
                 used: Vec::new(),
@@ -215,7 +249,7 @@ mod tests {
     #[test]
     fn blocks_are_aligned_zeroed_found_and_freed() {
         // The whole block range is backed (lazily, by the host's zeroed pages).
-        let mut mem = GuestMemory::new((START + SIZE) as usize).unwrap();
+        let mut mem = GuestMemory::new((START + range_size()) as usize).unwrap();
         // A name and an options block asking for 64 KiB alignment.
         let (name, opt) = (0x100, 0x200);
         mem.write_bytes(name, b"pool\0").unwrap();
@@ -250,7 +284,7 @@ mod tests {
     #[test]
     fn used_ranges_merge() {
         let mut b = Blocks {
-            space: Heap::new(START, SIZE),
+            space: Heap::new(START, range_size()),
             blocks: HashMap::new(),
             next_uid: 1,
             used: Vec::new(),
@@ -262,5 +296,36 @@ mod tests {
             vec![(0x1800, 0x2000), (0x3000, 0x3800)]
         );
         assert_eq!(b.used, vec![(0x1000, 0x4000)]);
+    }
+
+    #[test]
+    fn pool_range_scales_with_ram_between_floor_and_ceiling() {
+        // Unknown RAM: the original range, unchanged.
+        assert_eq!(clamp_pool_range(None, None), SIZE_FLOOR);
+        // Small machine: the floor. Big machine: the layout ceiling.
+        assert_eq!(clamp_pool_range(None, Some(4 << 30)), SIZE_FLOOR);
+        assert_eq!(clamp_pool_range(None, Some(64 << 30)), SIZE_CEIL);
+        assert_eq!(
+            clamp_pool_range(None, Some(16 << 30)),
+            SIZE_CEIL,
+            "16 GiB / 8 still reaches the ceiling"
+        );
+        // The override wins over RAM but never past the ceiling.
+        assert_eq!(clamp_pool_range(Some(4096), Some(4 << 30)), SIZE_CEIL);
+        assert_eq!(clamp_pool_range(Some(800), None), 800 << 20);
+    }
+
+    #[test]
+    fn a_block_bigger_than_the_old_range_fits_when_the_budget_allows() {
+        if range_size() <= 0x3200_0000 {
+            return; // small machine: the old range is the budget
+        }
+        let mut mem = GuestMemory::new((START + range_size()) as usize).unwrap();
+        let name = 0x100;
+        mem.write_bytes(name, b"big\0").unwrap();
+        let uid = alloc(&mut mem, name, 0, 0x3200_0000, 0);
+        let base = base(uid).expect("800 MiB block");
+        assert_eq!(r32(&mem, base + 0x1ffc), 0);
+        assert_eq!(free(&mem, uid), 0);
     }
 }

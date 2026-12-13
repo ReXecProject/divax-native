@@ -902,7 +902,6 @@ impl Renderer {
             found.used = now;
             return Ok(found.texture.clone());
         }
-        let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
         let base = t.format >> 24;
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
@@ -946,14 +945,15 @@ impl Renderer {
                 Some(at) if at.elapsed() < std::time::Duration::from_secs(30) => {
                     return Err(COMPILING.into());
                 }
-                Some(_) => {
-                    self.pending_textures.remove(&(hash, *t));
-                    if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
-                        return Err(COMPILING.into());
+                // The texture's bytes are read only on the paths that consume
+                // them: copying every new texture up front cost ~18 ms in one
+                // frame at song starts (measured on Vulkan), most of it for
+                // draws that then waited on the workers anyway.
+                Some(_) | None => {
+                    if matches!(pending, Some(_)) {
+                        self.pending_textures.remove(&(hash, *t));
                     }
-                    Self::decode_now(t, &bytes, hw_bc)?
-                }
-                None => {
+                    let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
                     if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
                         return Err(COMPILING.into());
                     }

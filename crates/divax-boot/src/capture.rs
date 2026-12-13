@@ -329,11 +329,17 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
         return e.version;
     }
     let version = NEXT.fetch_add(1, Ordering::Relaxed);
+    // No full hash on first sight: a scene change brings dozens of new
+    // textures at once, and hashing each one here (under the lock, on the
+    // caller's thread) cost ~18 ms in one frame at song starts. The sample
+    // above already separates nearly any two pictures, and the full hash
+    // follows within `FULL_EVERY` frames by the jitter below — a content
+    // change before then still shows up as a sample change and hashes then.
     t.insert(
         (address, size),
         Entry {
             version,
-            hash: divax_gfx::fast_hash(bytes),
+            hash: 0,
             sample: sample_hash(bytes),
             frame,
             next_full: frame + 1 + jitter,

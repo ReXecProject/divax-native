@@ -41,8 +41,10 @@ pub mod video;
 
 /// The whole 32-bit guest address space.
 const GUEST_SPACE: usize = 1 << 32;
-/// The main thread's stack: 1 MiB ending below 0xC000_0000, far from the module's segments.
-pub const STACK_TOP: u32 = 0xC000_0000;
+/// The main thread's stack: 1 MiB ending at the bundled modules' base
+/// (`MODULE_BASE`), far above the memblock range and the module's segments —
+/// the space below it is the guest pools' budget (`divax_native::memory`).
+pub const STACK_TOP: u32 = 0xE000_0000;
 pub const STACK_SIZE: u32 = 1 << 20;
 
 /// How a boot went.
