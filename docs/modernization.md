@@ -113,6 +113,21 @@ Already native everywhere; the remaining work is depth, not existence:
   guest's own per-frame update, which the native layer cannot retime without
   patching guest code; host-side frame interpolation of captured frames is
   repeat-only (no guest poses exist host-side to interpolate between).
+  **Clock map (audited 13 Dec):** three guests-visible clocks run independently —
+  (1) `sceKernelGetProcessTime/Wide` → host monotonic `process_micros` (drives
+  fios2's scheduler at ~250 Hz reads, the movie gate, and any guest script that
+  keys off wall time, stage lighting included); (2) the audio stream's sample
+  position (the song's real position, device-paced); (3) the guest frame/vblank
+  tick (paced by `wait_vblank`, display-locked where the rate fits). The PV clock
+  sits between (2) and (3): it reads the *reported* refresh rate
+  (`sceDisplayGetRefreshRate` → `refresh_rate_hz`) to step dance/stage by song time.
+  Under load (frame dumps, shader compiles) (1) and (2) keep running while (3)
+  stalls, so guest scripts that mix them drift apart — the Ai Dee wedge phase is
+  the visible symptom (it never triggers in dump-slowed runs). The renewal step
+  is one master clock: during songs, derive (1) from (2) with the offset captured
+  at song start, leaving fios2 timeouts (which only need monotonicity) untouched
+  in menus. Needs a live trace to confirm which clock the lighting script reads
+  before landing.
 - 🔨 **Visual upgrades, full-GPU, no CPU passes**: texture LOD bias done in the shared
   WGSL generation (`DIVAX_LOD_BIAS` → `textureSampleBias`, default 0 = the guest's own
   choice; negative picks higher-detail levels; verified on Vulkan, compile-checked on
