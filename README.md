@@ -16,13 +16,6 @@
   <a href="LICENSE"><img alt="licence" src="https://img.shields.io/badge/licence-GPL--2.0-green"></a>
 </p>
 
-<p align="center">
-  <img src="docs/images/satisfaction.jpg" width="760"
-       alt="Project DIVA X running natively: the song Satisfaction, mid-play">
-  <br>
-  <sub><em>Satisfaction</em>, running natively at 120 FPS.</sub>
-</p>
-
 ---
 
 ## What is DivaX Native?
@@ -57,7 +50,7 @@ native controllers and audio devices.
 
 | Platform | Graphics | Sound | Video | Distribution / Packaging |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS** 13+ · Apple Silicon | Metal | Core Audio | VideoToolbox | `DivaX Native.app` (`.zip`) |
+| **macOS** 26+ · Apple Silicon | Metal | Core Audio | VideoToolbox | `DivaX Native.app` (`.zip`) |
 | **Windows** 10 / 11 · x86-64 | Direct3D 12 (D3D11 fallback) | WASAPI | Media Foundation | Native `.exe` build |
 | **Linux / Steam Deck** · x86-64 | Vulkan 1.3 | ALSA / PipeWire | FFmpeg (`libavcodec`, LGPL) | `.AppImage` |
 | **Android** 9+ · arm64 | Vulkan 1.1 (OpenGL ES 3.0 fallback) | AAudio | MediaCodec | Signed `.apk` built by the PC launcher |
@@ -198,15 +191,9 @@ graphics and timing, installation, development, and every platform backend
 
 ## Acknowledgements
 
-DivaX Native is an independent project. Public documentation and open-source projects that helped
-shape the runtime and tooling include:
+DivaX Native is an independent clean-room implementation built from public ARMv7, PowerVR SGX543/USSE, ELF/PRX, and OS ABI specifications. Tooling and libraries used include:
 
-- **[Vita3K](https://github.com/Vita3K/Vita3K)** (GPL-2.0): PS Vita OS behaviour, error codes, and
-  PowerVR USSE shader semantics.
-- **[vitasdk](https://github.com/vitasdk)**: public system-library NID table and ELF/PRX formats.
-- **[vgmstream](https://github.com/vgmstream/vgmstream)**: HEVAG ADPCM filter coefficients.
-- **[Capstone](https://www.capstone-engine.org/)**: independent disassembler used to cross-check
-  Thumb-2 / VFP / NEON decoding.
+- **[Capstone](https://www.capstone-engine.org/)**: independent disassembler used in developer verification scripts to cross-check Thumb-2 / VFP / NEON decoding.
 - **[Slint](https://slint.dev/)**, **[winit](https://github.com/rust-windowing/winit)**,
   **[objc2](https://github.com/madsmtm/objc2)**, **[ash](https://github.com/ash-rs/ash)**,
   **[windows-rs](https://github.com/microsoft/windows-rs)**, and

@@ -26,7 +26,7 @@ import sys
 try:
     import capstone
 except ImportError:  # pragma: no cover - environment detail
-    sys.exit("capstone gerekli: pip install capstone")
+    sys.exit("capstone is required: pip install capstone")
 
 
 def group_key(low: int, high: int) -> str:

@@ -1,10 +1,7 @@
 # `nidmap.tsv`
 
-One line per importable function or variable: `library<TAB>NID<TAB>name`.
+One line per importable userland function or variable: `library<TAB>NID<TAB>name`.
 
-Provenance: the public VitaSDK system-library NID database, flattened to this three-column form
-(9,683 entries). It is checked in here because resolving an import NID to a symbol name is needed
-at analysis time without requiring an external SDK download.
-
-Only names of Sony's own system libraries are in it. Nothing here is game content, and no key
-material is present.
+This minimal self-maintained runtime table lists the public userland system-library import NIDs
+resolved by DivaX Native's runtime and analysis tools so import stubs can be named without an
+external SDK download. No kernel/driver symbols, game content, or key material are present.

@@ -21,14 +21,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod bundle;
-/// Opening folders and web pages, and the file dialog: the system's own, per platform.
-#[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
-#[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    path = "desktop/windows.rs"
-)]
-mod desktop;
+use divax_platform::{desktop, process};
 
 slint::include_modules!();
 
@@ -124,6 +117,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_settings_path(home_relative(&launcher.paths.config).into());
     ui.set_backups_path(home_relative(&launcher.paths.backups).into());
     ui.set_logs_path(home_relative(&launcher.paths.logs).into());
+    ui.set_mods_path(home_relative(&launcher.paths.mods).into());
+    refresh_mods(&ui, &launcher);
     ui.set_stages(stage_model(None, None));
     let any_installed = GAMES
         .iter()
@@ -183,6 +178,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 refresh_library(&ui, &launcher);
             } else if page == 1 {
                 refresh_files(&ui, &launcher);
+            } else if page == 4 {
+                refresh_mods(&ui, &launcher);
             }
         }
     });
@@ -283,20 +280,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut shared = launcher.shared.lock().unwrap();
             shared.cancelled = true;
             if let Some(child) = &shared.install {
-                // The installer and the cargo it started share a process group (Unix); on
-                // Windows `taskkill /T` stops the whole tree.
-                #[cfg(unix)]
-                let _ = Command::new("kill")
-                    .args(["-TERM", &format!("-{}", child.id())])
-                    .status();
-                #[cfg(windows)]
-                let _ = {
-                    use std::os::windows::process::CommandExt;
-                    Command::new("taskkill")
-                        .args(["/T", "/F", "/PID", &child.id().to_string()])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .status()
-                };
+                process::stop_tree(child);
             }
         }
     });
@@ -359,6 +343,63 @@ fn main() -> Result<(), slint::PlatformError> {
         let launcher = launcher.clone();
         move || {
             let _ = desktop::open(&launcher.paths.logs);
+        }
+    });
+    ui.on_refresh_mods({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || refresh_mods(&weak.unwrap(), &launcher)
+    });
+    ui.on_open_mods_folder({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let _ = std::fs::create_dir_all(&launcher.paths.mods);
+            if let Err(e) = desktop::open(&launcher.paths.mods) {
+                toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
+            }
+        }
+    });
+    ui.on_import_mod({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || import_mod(&weak.unwrap(), &launcher)
+    });
+    ui.on_toggle_mod({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move |id, enabled| {
+            let id = id.to_string();
+            update_setting(&launcher, |s| {
+                s.mods.disabled.retain(|x| x != &id);
+                if !enabled {
+                    s.mods.disabled.push(id);
+                }
+            });
+            refresh_mods(&weak.unwrap(), &launcher);
+        }
+    });
+    ui.on_move_mod({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move |id, delta| {
+            let id = id.to_string();
+            let current = {
+                let s = launcher.settings.lock().unwrap();
+                divax_sdk::ModManager::discover_entries(
+                    &launcher.paths.mods,
+                    &s.mods.disabled,
+                    &s.mods.order,
+                )
+            };
+            let mut ids: Vec<String> = current.into_iter().map(|m| m.id).collect();
+            if let Some(pos) = ids.iter().position(|x| x == &id) {
+                let next = (pos as isize + delta as isize)
+                    .clamp(0, ids.len().saturating_sub(1) as isize) as usize;
+                ids.swap(pos, next);
+                update_setting(&launcher, |s| s.mods.order = ids);
+            }
+            refresh_mods(&weak.unwrap(), &launcher);
         }
     });
     ui.on_backup({
@@ -457,6 +498,80 @@ fn main() -> Result<(), slint::PlatformError> {
 // ── Settings ─────────────────────────────────────────────────────────────────────────────────────
 
 // ── Controls ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Sync the launcher's Mods page with `DivaX/Mods/`.
+fn refresh_mods(ui: &MainWindow, launcher: &Launcher) {
+    let _ = std::fs::create_dir_all(&launcher.paths.mods);
+    let (disabled, order) = {
+        let s = launcher.settings.lock().unwrap();
+        (s.mods.disabled.clone(), s.mods.order.clone())
+    };
+    let entries = divax_sdk::ModManager::discover_entries(&launcher.paths.mods, &disabled, &order);
+    let mut song_total = 0i32;
+    let items: Vec<ModItem> = entries
+        .into_iter()
+        .map(|entry| {
+            if entry.enabled {
+                song_total += entry.song_count as i32;
+            }
+            let formats = entry
+                .audio_formats
+                .iter()
+                .map(|f| f.label())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ModItem {
+                id: entry.id.into(),
+                name: entry.name.into(),
+                author: entry.author.into(),
+                version: entry.version.into(),
+                description: entry.description.into(),
+                kind: entry.kind.label().into(),
+                formats: formats.into(),
+                songs: entry.song_count as i32,
+                enabled: entry.enabled,
+                has_plugin: entry.has_library,
+                has_vfs: entry.has_vfs,
+            }
+        })
+        .collect();
+    ui.set_custom_song_count(song_total);
+    ui.set_mods(ModelRc::new(VecModel::from(items)));
+}
+
+fn import_mod(ui: &MainWindow, launcher: &Launcher) {
+    let Some(src) = desktop::choose_folder("Choose a mod or custom song folder (mod.toml or song.toml)") else {
+        return;
+    };
+    if let Err(err) = divax_sdk::ModManifest::from_dir(&src) {
+        toast(ui, format!("Not a valid mod/song folder: {err}"));
+        return;
+    }
+    let Some(name) = src.file_name() else {
+        return;
+    };
+    let dest = launcher.paths.mods.join(name);
+    if let Err(err) = copy_dir_recursive(&src, &dest) {
+        toast(ui, format!("Could not import mod: {err}"));
+        return;
+    }
+    refresh_mods(ui, launcher);
+    toast(ui, format!("Imported {}", name.to_string_lossy()));
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
 
 /// The family whose button names to show: the connected controller's, else the layout setting's.
 fn pad_family(launcher: &Launcher) -> PadFamily {
@@ -1029,10 +1144,6 @@ fn stage_rows(
     ModelRc::new(VecModel::from(rows))
 }
 
-/// `CREATE_NO_WINDOW`: child processes of the launcher open no console window.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 fn log_file(paths: &Paths, kind: &str) -> Option<std::fs::File> {
     let _ = std::fs::create_dir_all(&paths.logs);
     std::fs::File::create(paths.logs.join(format!("{kind}-{}.log", game::now()))).ok()
@@ -1086,16 +1197,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
     command.env("PATH", toolchain::search_path(None));
     // Its own process group, so cancelling stops cargo too (Unix); on Windows, no console window.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    process::new_process_group(&mut command);
+    process::hide_console(&mut command);
     let mut child = match command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1325,11 +1428,7 @@ fn play(ui: &MainWindow, launcher: &Arc<Launcher>) {
         .arg("--window")
         .current_dir(&layout.root);
     // The game is a console program (it can be run from a terminal): from here, no console.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    process::hide_console(&mut command);
     let log = log_file(&launcher.paths, "game");
     if let Some(f) = log {
         if let Ok(copy) = f.try_clone() {

@@ -1,0 +1,11 @@
+[package]
+name = "divax-audio-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Android AAudio dynamic backend for DivaX Native."
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"

@@ -19,6 +19,7 @@ pub struct Settings {
     pub input: InputSettings,
     pub saves: SaveSettings,
     pub library: LibrarySettings,
+    pub mods: ModsSettings,
 }
 
 /// Graphics options.
@@ -241,6 +242,16 @@ impl Settings {
     }
 
 
+}
+
+/// Mod enable/disable state and priority ordering.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ModsSettings {
+    /// IDs of mods explicitly disabled by the player in the launcher.
+    pub disabled: Vec<String>,
+    /// Ordered list of mod IDs controlling priority (earlier entries win).
+    pub order: Vec<String>,
 }
 
 #[cfg(test)]

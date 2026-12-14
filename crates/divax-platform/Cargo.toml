@@ -1,0 +1,17 @@
+[package]
+name = "divax-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified OS platform services facade (clock, threads, storage, display, desktop, process, bundle)."
+
+[target.'cfg(target_os = "macos")'.dependencies]
+divax-platform-macos.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+divax-platform-linux.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+divax-platform-windows.workspace = true

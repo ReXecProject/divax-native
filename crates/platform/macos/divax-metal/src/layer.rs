@@ -2,7 +2,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSColor, NSView};
 use objc2_core_foundation::CGSize;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
@@ -73,17 +73,37 @@ impl WindowLayer {
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(true);
+        layer.setOpaque(true);
         // Double-buffering caps queued presentable frames to 1 ahead instead of 2 (-16.7 ms at 60 Hz).
         layer.setMaximumDrawableCount(2);
         // SAFETY: the caller gives a live NSView on the main thread.
         let view: &NSView = unsafe { view.cast().as_ref() };
-        view.setWantsLayer(true);
+        if let Some(window) = view.window() {
+            window.setBackgroundColor(Some(&NSColor::blackColor()));
+            let scale = window.backingScaleFactor();
+            if scale > 0.0 {
+                layer.setContentsScale(scale);
+            }
+        }
+        // Layer-hosting order: assign the layer before enabling wantsLayer so AppKit leaves
+        // the CAMetalLayer's geometry and contentsScale under our control.
         view.setLayer(Some(&layer));
+        view.setWantsLayer(true);
         Some(Self(layer))
+    }
+
+    /// Update the layer's Retina backing scale factor.
+    pub fn set_scale_factor(&self, scale: f64) {
+        if scale > 0.0 {
+            self.0.setContentsScale(scale);
+        }
     }
 
     /// The window's size in pixels.
     pub fn resize(&self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
         self.0
             .setDrawableSize(CGSize::new(f64::from(width), f64::from(height)));
     }

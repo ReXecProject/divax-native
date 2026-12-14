@@ -1424,11 +1424,10 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
 }
 ";
 
-/// The show shader with FXAA in the present pass instead of nearest-edge
-/// aliasing from the guest's buffers (`DIVAX_FXAA=1`, off by default): a
-/// compact FXAA 3.11 — luma edge detection over the cross neighbourhood,
-/// then two taps along the edge. Full-GPU, inside the existing present draw;
-/// the overlay entry (`fover`) is unchanged.
+/// The show shader with optional edge anti-aliasing in the present pass (`DIVAX_FXAA=1`, off by
+/// default): luma contrast detection over the cross neighbourhood followed by two directional taps
+/// (clean-room implementation of public-domain fast approximate edge anti-aliasing); the overlay
+/// entry (`fover`) is unchanged.
 const SHOW_FXAA: &str = "
 @group(0) @binding(0) var shown: texture_2d<f32>;
 @group(0) @binding(1) var lin: sampler;

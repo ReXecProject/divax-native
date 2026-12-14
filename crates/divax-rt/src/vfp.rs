@@ -21,7 +21,7 @@ use crate::{Cpu, GuestMemory};
 /// FPSCR bits this module reads.
 pub const FPSCR_FZ: u32 = 1 << 24;
 pub const FPSCR_DN: u32 = 1 << 25;
-/// Thread start value on the PS Vita (Vita3K's `SCE_KERNEL_THREAD_INITIAL_FPSCR`).
+/// Thread start value on the PS Vita (`SCE_KERNEL_THREAD_INITIAL_FPSCR`: DN | FZ).
 pub const FPSCR_VITA_INITIAL: u32 = FPSCR_DN | FPSCR_FZ;
 
 /// One IEEE binary format, described by its bit layout.

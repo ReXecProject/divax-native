@@ -1425,13 +1425,7 @@ pub struct Renderer {
     over: HashMap<vk::Format, vk::Pipeline>,
 }
 
-/// A picture drawn over the whole window, above the game: premultiplied RGBA, any size (it is
-/// stretched to the window). A new `Arc` is a new picture.
-pub struct Overlay {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
+pub use divax_engine::Overlay;
 
 /// The side of the squares `visible_rects` looks at.
 const OVERLAY_TILE: u32 = 32;

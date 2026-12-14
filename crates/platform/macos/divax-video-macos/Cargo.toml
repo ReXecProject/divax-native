@@ -1,0 +1,11 @@
+[package]
+name = "divax-video-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "macOS H.264 decoding for DivaX Native: VideoToolbox (one access unit in, pictures in decode order out)."
+
+[dependencies]
+divax-video.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "divax-video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared H.264 picture types for DivaX Native: DecodedFrame and Annex-B splitting. The decoders live in the per-platform crates under crates/platform/."
+
+[target.'cfg(target_os = "linux")'.dependencies]
+divax-engine.workspace = true

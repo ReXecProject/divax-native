@@ -137,6 +137,45 @@ pub fn search_path(first: Option<&Path>) -> String {
     parts.join(":")
 }
 
+/// `curl`: every Mac has it at `/usr/bin/curl`; elsewhere, wherever the PATH has it.
+fn curl() -> std::process::Command {
+    if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/bin/curl")
+    } else {
+        let mut command = std::process::Command::new("curl");
+        command.env("PATH", search_path(None));
+        command
+    }
+}
+
+/// `curl` to a file.
+pub fn download(url: &str, to: &Path) -> Result<(), String> {
+    let status = curl()
+        .args(["-fsSL", "--retry", "3", "-o"])
+        .arg(to)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("Could not start curl: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not download {url} (is the computer online?)."))
+    }
+}
+
+/// `curl`'s stdout as text.
+pub fn download_text(url: &str) -> Result<String, String> {
+    let out = curl()
+        .args(["-fsSL", "--retry", "3", url])
+        .output()
+        .map_err(|e| format!("Could not start curl: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!("Could not download {url} (is the computer online?)."))
+    }
+}
+
 /// The Rust toolchain to build with: the one in `DivaX/Toolchain` first, then one already on the
 /// Mac, if it is at least [`MIN_RUST`].
 pub fn find(paths: &Paths) -> Option<Toolchain> {
@@ -446,46 +485,9 @@ fn is_steam_deck() -> bool {
         .is_ok_and(|p| p.contains("Jupiter") || p.contains("Galileo"))
 }
 
-/// One logical CPU per physical core (the first SMT sibling of each), in order,
-/// detected from the kernel topology (`/sys`, Linux/Android). An SMT sibling
-/// shares its core's execution units, so placement and worker counts computed
-/// from logical CPUs oversubscribe exactly when the machine is busiest.
-/// Falls back to every other logical CPU when no topology is readable.
+/// One logical CPU per physical core (the first SMT sibling of each), in order.
 pub fn physical_cores() -> &'static [usize] {
-    static CORES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
-    CORES.get_or_init(|| {
-        let mut seen: std::collections::BTreeMap<(String, String), usize> =
-            std::collections::BTreeMap::new();
-        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
-            for entry in entries.flatten() {
-                let Some(cpu) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_prefix("cpu"))
-                    .and_then(|n| n.parse::<usize>().ok())
-                else {
-                    continue;
-                };
-                let topo = entry.path().join("topology");
-                let core = std::fs::read_to_string(topo.join("core_id")).unwrap_or_default();
-                let pkg =
-                    std::fs::read_to_string(topo.join("physical_package_id")).unwrap_or_default();
-                seen.entry((pkg.trim().to_string(), core.trim().to_string()))
-                    .and_modify(|cur| *cur = (*cur).min(cpu))
-                    .or_insert(cpu);
-            }
-        }
-        let mut cores: Vec<usize> = seen.into_values().collect();
-        cores.sort_unstable();
-        if cores.is_empty() {
-            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-            cores = (0..n).step_by(2).collect();
-            if cores.is_empty() {
-                cores.push(0);
-            }
-        }
-        cores
-    })
+    divax_platform::physical_cores()
 }
 
 /// Whether the CPU and OS support the x86-64-v4 AVX-512 subset (F/BW/CD/DQ/VL), including
@@ -593,73 +595,7 @@ pub fn target_cpu_label(cpu: &str) -> &str {
 
 /// This computer's memory in bytes, when known.
 pub fn memory_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(kib * 1024);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn sysctlbyname(
-                name: *const std::ffi::c_char,
-                oldp: *mut std::ffi::c_void,
-                oldlenp: *mut usize,
-                newp: *const std::ffi::c_void,
-                newlen: usize,
-            ) -> i32;
-        }
-        let mut bytes = 0u64;
-        let mut len = std::mem::size_of::<u64>();
-        // SAFETY: `sysctlbyname("hw.memsize")` writes at most `len` bytes into `bytes`.
-        let ok = unsafe {
-            sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&raw mut bytes).cast(),
-                &mut len,
-                std::ptr::null(),
-                0,
-            )
-        } == 0;
-        return ok.then_some(bytes);
-    }
-    #[cfg(all(windows, not(target_vendor = "uwp")))]
-    {
-        #[repr(C)]
-        struct MemoryStatusEx {
-            dw_length: u32,
-            dw_memory_load: u32,
-            ull_total_phys: u64,
-            ull_avail_phys: u64,
-            ull_total_page_file: u64,
-            ull_avail_page_file: u64,
-            ull_total_virtual: u64,
-            ull_avail_virtual: u64,
-            ull_avail_extended_virtual: u64,
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-        }
-        let mut m = MemoryStatusEx {
-            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-            dw_memory_load: 0,
-            ull_total_phys: 0,
-            ull_avail_phys: 0,
-            ull_total_page_file: 0,
-            ull_avail_page_file: 0,
-            ull_total_virtual: 0,
-            ull_avail_virtual: 0,
-            ull_avail_extended_virtual: 0,
-        };
-        // SAFETY: zeroed/initialized struct with `dw_length` set to its exact byte size.
-        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-        return ok.then_some(m.ull_total_phys);
-    }
-    #[allow(unreachable_code)]
-    None
+    divax_platform::total_memory()
 }
 
 /// The link-time optimisation of the game build: `DIVAX_LTO` (`off`, `thin`, `fat`), else
@@ -716,6 +652,12 @@ impl BuildSettings {
         // translation unit further instead of leaving a core idle on one large crate.
         s.env
             .push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "16".into()));
+        if cfg!(target_os = "macos") {
+            // Apple Silicon only, macOS 26+: the game binary carries a 26.0 minimum
+            // and new system APIs need no availability fallbacks.
+            s.env
+                .push(("MACOSX_DEPLOYMENT_TARGET".into(), "26.0".into()));
+        }
         if cfg!(windows) {
             // The C runtime linked in: the game runs without the Visual C++ Redistributable,
             // which a fresh Windows does not have.

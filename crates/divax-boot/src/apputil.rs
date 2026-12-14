@@ -1,6 +1,6 @@
 //! Save-data storage on the host for the native save-data layer (`divax_native::savedata`):
 //! files under `savedata0:`, and each slot's parameters in `savedata0:sce_sys/slot<N>.bin` (the
-//! 844-byte `SceAppUtilSaveDataSlotParam`), following Vita3K's `modules/SceAppUtil`.
+//! 844-byte `SceAppUtilSaveDataSlotParam`), per the SceAppUtil ABI.
 
 use crate::io::resolve;
 use std::path::PathBuf;

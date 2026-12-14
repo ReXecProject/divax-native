@@ -27,6 +27,7 @@ struct AudioPort {
     len: usize,
     rate: u32,
     channels: usize,
+    volume: [f32; 2],
     output: Option<Arc<divax_audio::Output>>,
     until: Option<Instant>,
 }
@@ -69,6 +70,7 @@ pub(crate) unsafe fn audio_out_open_port(c: &mut Cpu, _: &mut GuestMemory) {
             len,
             rate: freq,
             channels,
+            volume: [1.0, 1.0],
             output,
             until: None,
         },
@@ -87,12 +89,16 @@ pub(crate) unsafe fn audio_out_set_volume(c: &mut Cpu, m: &mut GuestMemory) {
     if vol_ptr != 0 {
         let l = (r32(m, vol_ptr) as i32 as f32 / 32768.0).clamp(0.0, 2.0);
         let r = (r32(m, vol_ptr + 4) as i32 as f32 / 32768.0).clamp(0.0, 2.0);
-        if let Some(p) = audio_out().ports.get(&port)
-            && let Some(out) = &p.output
-        {
-            let left = if flag & 1 != 0 { l } else { 1.0 };
-            let right = if flag & 2 != 0 { r } else { left };
-            out.set_volume([left, right]);
+        if let Some(p) = audio_out().ports.get_mut(&port) {
+            if flag & 1 != 0 {
+                p.volume[0] = l;
+            }
+            if flag & 2 != 0 {
+                p.volume[1] = r;
+            }
+            if let Some(out) = &p.output {
+                out.set_volume(p.volume);
+            }
         }
     }
     c.r[0] = 0;
@@ -133,6 +139,7 @@ pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
             } else {
                 pcm.resize(sample_count, 0);
             }
+            crate::sound::mix_mod_audio(&mut pcm, channels);
             out.push(&pcm);
             let target = (out.cycle() + rate as usize / 200)
                 .max(rate as usize / 80)
@@ -192,12 +199,17 @@ struct NgsVoice {
     paused: bool,
     generation: u32,
     params_guest: u32,
+    locked_is_player: bool,
     params: PlayerParams,
     callback: Option<(u32, u32)>,
     finished_cb: Option<(u32, u32)>,
     current: usize,
     position: u32,
     played: i32,
+    samples_since_key_on: u64,
+    bytes_since_key_on: u64,
+    samples_total: u64,
+    bytes_total: u64,
     history: [[i32; 4]; 2],
     partial: Vec<u8>,
     frames: Vec<[f32; 2]>,
@@ -216,12 +228,17 @@ impl NgsVoice {
             paused: false,
             generation: 0,
             params_guest: 0,
+            locked_is_player: false,
             params: PlayerParams::default(),
             callback: None,
             finished_cb: None,
             current: 0,
             position: 0,
             played: 0,
+            samples_since_key_on: 0,
+            bytes_since_key_on: 0,
+            samples_total: 0,
+            bytes_total: 0,
             history: [[0; 4]; 2],
             partial: Vec::new(),
             frames: Vec::new(),
@@ -237,6 +254,8 @@ impl NgsVoice {
         self.current = self.params.start_buffer.min(3);
         self.position = self.params.start_byte;
         self.played = 0;
+        self.samples_since_key_on = 0;
+        self.bytes_since_key_on = 0;
         self.history = [[0; 4]; 2];
         self.partial.clear();
         self.frames.clear();
@@ -331,6 +350,8 @@ impl NgsVoice {
                 None => self.decode(&vec![0; take as usize]),
             }
             self.position += take;
+            self.bytes_since_key_on += u64::from(take);
+            self.bytes_total += u64::from(take);
         }
         None
     }
@@ -338,6 +359,7 @@ impl NgsVoice {
     fn mix(&mut self, out: &mut [[f32; 2]], step: f64, matrix: [f32; 4]) {
         // Matrix layout: [m00 (L->L), m01 (L->R), m10 (R->L), m11 (R->R)].
         let [m00, m01, m10, m11] = matrix;
+        let mut mixed_frames = 0u64;
         for o in out.iter_mut() {
             let i = self.at as usize;
             let (Some(a), Some(b)) = (self.frames.get(i), self.frames.get(i + 1)) else {
@@ -349,7 +371,10 @@ impl NgsVoice {
             o[0] += l * m00 + r * m10;
             o[1] += l * m01 + r * m11;
             self.at += step;
+            mixed_frames += 1;
         }
+        self.samples_since_key_on += mixed_frames;
+        self.samples_total += mixed_frames;
         let used = (self.at as usize).min(self.frames.len());
         self.frames.drain(..used);
         self.at -= used as f64;
@@ -652,17 +677,21 @@ pub(crate) unsafe fn voice_set_finished_callback(c: &mut Cpu, _: &mut GuestMemor
 
 pub(crate) unsafe fn voice_lock_params(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsVoiceLockParams(voice, module, id, outBufInfo { ptr, size })
-    let (voice, out) = (c.r[0], c.r[3]);
+    let (voice, module, out) = (c.r[0], c.r[1], c.r[3]);
     let buf = {
-        let s = ngs();
+        let mut s = ngs();
         let existing = s.voices.get(&voice).map_or(0, |v| v.params_guest);
         if existing != 0 {
+            if let Some(v) = s.voices.get_mut(&voice) {
+                v.locked_is_player = module == 0;
+            }
             existing
         } else {
             drop(s);
             let alloc = crate::memory::alloc_space(256).unwrap_or(0);
             if let Some(v) = ngs().voices.get_mut(&voice) {
                 v.params_guest = alloc;
+                v.locked_is_player = module == 0;
             }
             alloc
         }
@@ -676,12 +705,16 @@ pub(crate) unsafe fn voice_lock_params(c: &mut Cpu, m: &mut GuestMemory) {
 
 pub(crate) unsafe fn voice_unlock_params(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsVoiceUnlockParams(voice, module)
-    let voice = c.r[0];
-    let guest_ptr = ngs().voices.get(&voice).map_or(0, |v| v.params_guest);
-    if guest_ptr != 0 {
+    let (voice, module) = (c.r[0], c.r[1]);
+    let (guest_ptr, apply_player) = ngs()
+        .voices
+        .get(&voice)
+        .map_or((0, false), |v| (v.params_guest, v.locked_is_player && module == 0));
+    if guest_ptr != 0 && apply_player {
         let parsed = parse_player_params(m, guest_ptr);
         if let Some(v) = ngs().voices.get_mut(&voice) {
             v.params = parsed;
+            v.locked_is_player = false;
         }
     }
     c.r[0] = 0;
@@ -760,8 +793,17 @@ pub(crate) unsafe fn voice_get_state_data(c: &mut Cpu, m: &mut GuestMemory) {
         if mem_size >= 8 {
             w32(m, mem_ptr + 4, v.current as u32);
         }
-        for off in (8..mem_size.min(0x18)).step_by(4) {
-            w32(m, mem_ptr + off, 0);
+        if mem_size >= 12 {
+            w32(m, mem_ptr + 8, v.samples_since_key_on as u32);
+        }
+        if mem_size >= 16 {
+            w32(m, mem_ptr + 12, v.bytes_since_key_on as u32);
+        }
+        if mem_size >= 20 {
+            w32(m, mem_ptr + 16, v.samples_total as u32);
+        }
+        if mem_size >= 24 {
+            w32(m, mem_ptr + 20, v.bytes_total as u32);
         }
     }
     c.r[0] = 0;

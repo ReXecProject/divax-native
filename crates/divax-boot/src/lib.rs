@@ -23,17 +23,13 @@ pub mod gxm;
 pub mod heap;
 pub mod interp;
 pub mod io;
+pub use io::{VfsOverride, set_vfs_hooks};
 pub mod runtime;
 pub use divax_native::jpeg;
 pub mod kernel;
 pub mod modules;
 mod prefetch;
-/// What the frame pacer needs from the operating system: `platform/macos.rs`,
-/// `platform/linux.rs` and `platform/windows.rs`.
-#[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
-#[cfg_attr(any(target_os = "linux", target_os = "android"), path = "platform/linux.rs")]
-#[cfg_attr(windows, path = "platform/windows.rs")]
-mod platform;
+use divax_platform as platform;
 pub use divax_native::rtc;
 pub use divax_native::ult;
 pub use platform::pin_to;
@@ -80,8 +76,8 @@ impl Config {
     }
 }
 
-/// The bundled modules that run as guest code (LLE), as Vita3K runs them by default, in the
-/// order they start. The others (libult, ...) are implemented on the host.
+/// The bundled modules that run as guest code (LLE) in the order they start. The others
+/// (`libult`, ...) are implemented on the host.
 pub const LLE_MODULES: &[&str] = &["libc", "libfios2"];
 /// Where bundled modules are placed: every Vita module links at 0x8100_0000, so all but the game
 /// move, above the main thread's stack.
@@ -420,7 +416,7 @@ pub fn boot_with(
     }
 
     // Variables: a loaded module's exported variable, the program's libc parameters for
-    // `__sce_libcparam`, a guard word for `__stack_chk_guard`, else a stub word (as Vita3K).
+    // `__sce_libcparam`, a guard word for `__stack_chk_guard`, else a zero-initialized stub word.
     let process_param = module
         .exports
         .iter()

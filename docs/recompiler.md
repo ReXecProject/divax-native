@@ -11,7 +11,7 @@ The executable code is ARMv7 **Thumb-2** with **VFPv3** and **NEON**; ARM-mode i
 
 ## Pipeline stages
 
-1. **Loading (`divax-loader`):** Parses ELF segments, `sceModuleInfo`, exports, and import stubs, mapping public library NIDs using `crates/divax-loader/data/nidmap.tsv` (flattened VitaSDK public symbol names).
+1. **Loading (`divax-loader`):** Parses ELF segments, `sceModuleInfo`, exports, and import stubs, mapping public userland library NIDs using `crates/divax-loader/data/nidmap.tsv`.
 2. **Function discovery (`divax-analyze`):**
    - Scans exported entries, direct `bl` targets, and standard Thumb/ARM function prologues.
    - Walks control flow per function (`tbb`/`tbh` jump tables bounded by preceding `cmp`, conditional branches, and indirect calls returning cleanly).

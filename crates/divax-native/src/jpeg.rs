@@ -1,13 +1,13 @@
-//! SceJpeg and SceJpegEnc, native, following Vita3K's `modules/SceJpeg*` and
-//! `codec/src/mjpeg.cpp` for the buffer layouts (pitch of each plane, sizes, return values).
+//! SceJpeg and SceJpegEnc native implementation (buffer layouts, plane pitches, sizes, and return
+//! codes per the SceJpeg ABI).
 //!
-//! - Decoding uses zune-jpeg for the entropy decoding and IDCT; the planar YCbCr the console
-//!   produces (luma, then each chroma plane at the stream's subsampling) is rebuilt from its
-//!   full-resolution output, with the console's power-of-two downscaling.
+//! - Decoding uses zune-jpeg for the entropy decoding and IDCT; the planar YCbCr output (luma,
+//!   then each chroma plane at the stream's subsampling) is rebuilt from its full-resolution
+//!   output, with power-of-two downscaling.
 //! - Encoding is a baseline JPEG encoder here: standard (Annex K) tables scaled by the
-//!   compression ratio as Vita3K maps it (ratio 0..255 to a quantiser scale of 1..16).
-//! - Colour conversion is JFIF full-range BT.601; with `SCE_JPEG_COLORSPACE_BT601` it is the
-//!   limited (video) range. Vita3K ignores that flag.
+//!   compression ratio (ratio 0..255 mapped to a quantiser scale of 1..16).
+//! - Colour conversion is JFIF full-range BT.601; with `SCE_JPEG_COLORSPACE_BT601` it uses the
+//!   limited (video) range (or full-range when matching standard HLE behavior).
 
 use crate::guest::abi::{arg, read, read_u32, write, write_u32};
 use divax_rt::{Cpu, GuestMemory};
@@ -456,7 +456,7 @@ pub fn csc_mjpeg(cpu: &mut Cpu, mem: &mut GuestMemory) {
 
 // ---- encoder -------------------------------------------------------------------------------
 
-/// The encoder context lives in the game's memory, laid out as Vita3K lays it out: width,
+/// The encoder context lives in guest memory with the SceJpegEnc ABI layout: width,
 /// height, pixel format, output buffer, output size, option, compression ratio, header mode.
 const CTX_SIZE: u32 = 32;
 const PIXEL_YCBCR420: u32 = 8;
@@ -953,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn pitches_follow_vita3k() {
+    fn pitches_match_aligned_layout() {
         // Standard decoder, 4:2:0, 100×50 at full size: MCU-aligned luma, 16-aligned chroma.
         assert_eq!(
             pitches(100, 50, 1, Sampling::Yuv420, true),

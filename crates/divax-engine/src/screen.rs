@@ -1,7 +1,16 @@
-//! Framebuffer scaling helpers.
+//! Framebuffer scaling helpers and overlay image type.
 //!
 //! The game is rendered at a quarter-step multiple of the Vita's 960 × 544 frame and always
 //! stretched to the window. There is no screen-fit choice: the picture fills the output surface.
+
+/// A picture drawn over the whole window, above the game: premultiplied RGBA, any size (it is
+/// stretched to the window).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlay {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
 
 /// Scale a framebuffer dimension by quarter-steps (`scale_q / 4`), rounded to the nearest pixel.
 #[inline]

@@ -45,6 +45,38 @@ fn literal(v: f32) -> String {
     format!("as_type<float>(0x{:08x}u)", v.to_bits())
 }
 
+static MIPMAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sample mip chains from now on (`divax-metal` enables this unless `DIVAX_MIPMAPS=0`).
+pub fn set_mipmaps(on: bool) {
+    MIPMAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Texture LOD bias for guest samples (`DIVAX_LOD_BIAS`, default 0).
+fn lod_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        std::env::var("DIVAX_LOD_BIAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(0.0, |b| b.clamp(-16.0, 16.0))
+    })
+}
+
+/// A fragment shader's read of texture `unit` at `at`.
+fn sample(unit: u32, at: &str) -> String {
+    if MIPMAPS.load(std::sync::atomic::Ordering::Relaxed) {
+        let bias = lod_bias();
+        if bias != 0.0 {
+            format!("x{unit}.sample(m{unit}, {at}, bias({}))", literal(bias))
+        } else {
+            format!("x{unit}.sample(m{unit}, {at})")
+        }
+    } else {
+        format!("x{unit}.sample(m{unit}, {at}, level(0.0f))")
+    }
+}
+
 #[derive(Default)]
 struct Gen {
     body: String,
@@ -473,7 +505,8 @@ impl Gen {
                     }
                     let _ = write!(
                         self.body,
-                        "float4 x = x{unit}.sample(m{unit}, {at}, level(0.0f));"
+                        "float4 x = {};",
+                        sample(unit, &at)
                     );
                     for lane in 0..4 {
                         let v = format!("x[{lane}]");
@@ -955,7 +988,8 @@ pub fn fragment(program: &Program, code: &Code, natural_f16: u32) -> Result<Func
                 };
                 let _ = write!(
                     g.body,
-                    "float4 x = x{unit}.sample(m{unit}, in.v{slot}.{at} / {q}, level(0.0f));{scale}"
+                    "float4 x = {};{scale}",
+                    sample(*unit, &format!("in.v{slot}.{at} / {q}"))
                 );
                 for c in 0..4 {
                     let v = pack(&format!("x[{c}]"), ty);
@@ -965,7 +999,8 @@ pub fn fragment(program: &Program, code: &Code, natural_f16: u32) -> Result<Func
         }
         g.body.push_str("}\n");
     }
-    g.program(code, "discard_fragment(); return float4(0.0f);")?;
+    // Demote to helper invocation without early return so 2x2 quad derivatives stay valid.
+    g.program(code, "discard_fragment();")?;
     let (output, _) = program.fragment_output.ok_or("output type")?;
     let ty = raster::type_of(output).ok_or("output type")?;
     let bank = if program.flags & gxp::FLAG_NATIVECOLOR_USED != 0 {
@@ -1016,5 +1051,41 @@ mod tests {
     fn prelude_clamps_f16_and_defines_frag_info() {
         assert!(PRELUDE.contains("clamp(v, -65504.0f, 65504.0f)"));
         assert!(PRELUDE.contains("struct FragInfo { uint words; float inv_scale; };"));
+    }
+
+    #[test]
+    fn sample_respects_mipmaps_toggle() {
+        let prev = MIPMAPS.load(std::sync::atomic::Ordering::Relaxed);
+        set_mipmaps(false);
+        assert_eq!(sample(0, "uv"), "x0.sample(m0, uv, level(0.0f))");
+        set_mipmaps(true);
+        let s = sample(1, "uv");
+        assert!(s.starts_with("x1.sample(m1, uv"));
+        assert!(!s.contains("level(0.0f)"));
+        set_mipmaps(prev);
+    }
+
+    #[test]
+    fn kill_does_not_return_early() {
+        use crate::usse::RepeatMode;
+        let code = Code(vec![Inst {
+            word: 0,
+            form: "kill",
+            op: Op::Kill,
+            pred: Pred::Always,
+            dest: None,
+            src: [None, None, None],
+            mask: 0,
+            src_mask: 0,
+            repeat: crate::usse::Repeat {
+                count: 1,
+                mode: RepeatMode::External,
+                scale: [0; 4],
+            },
+        }]);
+        let mut g = Gen::default();
+        g.program(&code, "discard_fragment();").unwrap();
+        assert!(g.body.contains("discard_fragment();"));
+        assert!(!g.body.contains("return float4(0.0f)"));
     }
 }

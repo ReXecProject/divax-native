@@ -1,0 +1,24 @@
+[package]
+name = "divax-android-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Android game entry for DivaX Native: the NativeActivity host that loads the recompiled game library."
+
+[target.'cfg(target_os = "android")'.dependencies]
+divax-cli = { workspace = true, features = ["game-divax"] }
+divax-core.workspace = true
+divax-boot.workspace = true
+divax-gpu.workspace = true
+divax-input.workspace = true
+divax-rt.workspace = true
+android-activity = { version = "0.6", features = ["native-activity"] }
+raw-window-handle = "0.6"
+libc = "0.2"
+ab_glyph = "0.2"
+
+[dev-dependencies]
+ab_glyph = "0.2"
+png = "0.18"

@@ -11,15 +11,39 @@ members = [
     "crates/divax-translate",
     "crates/divax-debug",
     "crates/divax-boot",
+    "crates/divax-platform",
+    "crates/divax-sdk",
     "crates/divax-engine",
     "crates/divax-gpu",
     "crates/platform/macos/divax-metal",
     "crates/platform/linux/divax-vulkan",
     "crates/platform/windows/divax-d3d12",
+    "crates/platform/windows/divax-windows-package",
     "crates/platform/xbox/divax-xbone",
+    "crates/platform/xbox/divax-xbone-package",
+    "crates/platform/xbox/divax-xbone-game",
+    "crates/platform/android/divax-android-package",
+    "crates/platform/android/divax-android-game",
+    "crates/platform/android/divax-video-android",
+    "crates/platform/macos/divax-platform-macos",
+    "crates/platform/macos/divax-video-macos",
+    "crates/platform/linux/divax-platform-linux",
+    "crates/platform/linux/divax-video-linux",
+    "crates/platform/windows/divax-platform-windows",
+    "crates/platform/windows/divax-video-windows",
+    "crates/divax-video",
     "crates/divax-audio",
+    "crates/platform/macos/divax-audio-macos",
+    "crates/platform/linux/divax-audio-linux",
+    "crates/platform/windows/divax-audio-windows",
+    "crates/platform/android/divax-audio-android",
     "crates/divax-native",
     "crates/divax-input",
+    "crates/divax-input-core",
+    "crates/platform/macos/divax-input-macos",
+    "crates/platform/linux/divax-input-linux",
+    "crates/platform/windows/divax-input-windows",
+    "crates/platform/android/divax-input-android",
     "crates/rexec-vpk",
 ]
 
@@ -48,13 +72,36 @@ divax-debug = { path = "crates/divax-debug" }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4.8", default-features = false }
 divax-audio = { path = "crates/divax-audio" }
+divax-audio-macos = { path = "crates/platform/macos/divax-audio-macos" }
+divax-audio-linux = { path = "crates/platform/linux/divax-audio-linux" }
+divax-audio-windows = { path = "crates/platform/windows/divax-audio-windows" }
+divax-audio-android = { path = "crates/platform/android/divax-audio-android" }
 divax-metal = { path = "crates/platform/macos/divax-metal" }
 divax-vulkan = { path = "crates/platform/linux/divax-vulkan" }
 divax-d3d12 = { path = "crates/platform/windows/divax-d3d12" }
 divax-xbone = { path = "crates/platform/xbox/divax-xbone" }
+divax-windows-package = { path = "crates/platform/windows/divax-windows-package" }
+divax-xbone-package = { path = "crates/platform/xbox/divax-xbone-package" }
+divax-android-package = { path = "crates/platform/android/divax-android-package" }
+divax-video = { path = "crates/divax-video" }
+divax-video-macos = { path = "crates/platform/macos/divax-video-macos" }
+divax-video-linux = { path = "crates/platform/linux/divax-video-linux" }
+divax-video-windows = { path = "crates/platform/windows/divax-video-windows" }
+divax-video-android = { path = "crates/platform/android/divax-video-android" }
+divax-platform = { path = "crates/divax-platform" }
+divax-sdk = { path = "crates/divax-sdk" }
+divax-platform-macos = { path = "crates/platform/macos/divax-platform-macos" }
+divax-platform-linux = { path = "crates/platform/linux/divax-platform-linux" }
+divax-platform-windows = { path = "crates/platform/windows/divax-platform-windows" }
+divax-cli = { path = "crates/divax-cli", default-features = false }
 divax-gpu = { path = "crates/divax-gpu" }
 divax-engine = { path = "crates/divax-engine" }
 divax-input = { path = "crates/divax-input" }
+divax-input-core = { path = "crates/divax-input-core" }
+divax-input-macos = { path = "crates/platform/macos/divax-input-macos" }
+divax-input-linux = { path = "crates/platform/linux/divax-input-linux" }
+divax-input-windows = { path = "crates/platform/windows/divax-input-windows" }
+divax-input-android = { path = "crates/platform/android/divax-input-android" }
 flate2 = "1"
 sha2 = "0.10"
 

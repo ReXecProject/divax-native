@@ -2075,6 +2075,8 @@ impl Renderer11 {
         self.surfaces.clear();
     }
 
+    pub fn set_overlay(&mut self, _overlay: Option<std::sync::Arc<divax_engine::Overlay>>) {}
+
     pub fn max_units() -> u32 {
         MAX_UNITS
     }

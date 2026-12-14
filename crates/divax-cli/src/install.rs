@@ -1,8 +1,7 @@
 //! `install`: a folder the user already decrypted, turned into a native program in one command.
 //!
-//! DivaX does not decrypt anything. The folder must already hold plain files (for example the
-//! output of Vita3K's "Decrypt All SELF"): `sce_sys/`, `exec/eboot.elf`, optional `modules/*.elf`
-//! and the game assets.
+//! DivaX does not decrypt anything. The user-supplied folder must already hold decrypted game
+//! files (`sce_sys/`, `exec/eboot.elf`, optional `modules/*.elf`, and assets).
 //!
 //! 0. check: the folder's `param.sfo`, its `eboot.elf`, enough disk space
 //! 1. recompile: the code translated to a Rust workspace
@@ -186,6 +185,7 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&layout.manifest);
     game::copy_tree(&app0_src, &layout.app0).map_err(|e| e.to_string())?;
+    patch_cross_save_menu_strings(&layout.app0);
     std::fs::create_dir_all(&layout.exec).map_err(|e| e.to_string())?;
     std::fs::copy(elf_dir.join("eboot.elf"), layout.eboot())
         .map_err(|e| format!("{}: {e}", layout.eboot().display()))?;
@@ -239,6 +239,7 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
 fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
     let started = Instant::now();
     stage(2);
+    patch_cross_save_menu_strings(&layout.app0);
     let previous: Installed = std::fs::read_to_string(&layout.manifest)
         .ok()
         .and_then(|t| toml::from_str(&t).ok())
@@ -260,6 +261,24 @@ fn rebuild(request: &Request, layout: &Layout) -> Result<(), String> {
     build(&cargo, layout, request.jobs, request.pgo)?;
     finish(layout, previous, started)?;
     shader_cache(layout)
+}
+
+/// Apply fixed-length Cross-Save -> Custom Songs string-table patches in `app0/rom/lang/*/str_array.bin`
+/// during install/rebuild so menu entries match Custom Songs at compile time without changing offsets.
+fn patch_cross_save_menu_strings(app0: &Path) {
+    let lang_dir = app0.join("rom").join("lang");
+    let Ok(entries) = std::fs::read_dir(&lang_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path().join("str_array.bin");
+        let Ok(mut data) = std::fs::read(&p) else {
+            continue;
+        };
+        if divax_boot::io::patch_cross_save_labels(&mut data) > 0 {
+            let _ = std::fs::write(&p, &data);
+        }
+    }
 }
 
 /// Stage 4: fill the shader cache with the installed program (`precache`). A failure here does not undo
@@ -321,41 +340,14 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
-/// The game's `Info.plist`. The games category is what lets macOS turn Game Mode on (full
-/// screen only): the CPU and GPU go to the game first, and Bluetooth controllers and AirPods get
-/// a faster polling rate.
-#[cfg(target_os = "macos")]
-const GAME_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>DivaX</string>
-  <key>CFBundleDisplayName</key><string>DivaX</string>
-  <key>CFBundleIdentifier</key><string>org.divax.game</string>
-  <key>CFBundleExecutable</key><string>divax</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>VERSION</string>
-  <key>CFBundleVersion</key><string>VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category-games</string>
-  <key>LSSupportsGameMode</key><true/>
-  <key>GCSupportsGameMode</key><true/>
-  <key>GCSupportsControllerUserInteraction</key><true/>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSSupportsAutomaticGraphicsSwitching</key><false/>
-</dict></plist>
-"#;
-
 /// Put the built program into `bin/divax` (Linux, Windows).
 #[cfg(not(target_os = "macos"))]
 fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
     let program = layout.program();
     std::fs::create_dir_all(&layout.bin).map_err(|e| e.to_string())?;
-    // A new file renamed over the old one: a running copy keeps its own.
     let staged = program.with_extension("new");
     std::fs::copy(built, &staged).map_err(|e| format!("{}: {e}", built.display()))?;
     std::fs::rename(&staged, &program).map_err(|e| e.to_string())?;
-    // The libraries DivaX carries, in `bin/lib`, where the program looks first.
     let libraries = Paths::resolve().components.join("lib");
     if libraries.is_dir() {
         let to = layout.bin.join("lib");
@@ -368,51 +360,12 @@ fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
 /// Put the built program into `bin/DivaX.app` and sign the app (ad hoc).
 #[cfg(target_os = "macos")]
 fn place_app(layout: &Layout, built: &Path) -> Result<(), String> {
-    let app = layout.app();
-    let macos = app.join("Contents/MacOS");
-    std::fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
-    let program = macos.join("divax");
-    // Copied beside it and renamed over: a new file, not new bytes in the old one. macOS keeps the
-    // code signature of a file it has run, and kills a program whose bytes changed under it.
-    let staged = program.with_extension("new");
-    std::fs::copy(built, &staged).map_err(|e| format!("{}: {e}", built.display()))?;
-    std::fs::rename(&staged, &program).map_err(|e| e.to_string())?;
-    std::fs::write(
-        app.join("Contents/Info.plist"),
-        GAME_PLIST.replace("VERSION", env!("CARGO_PKG_VERSION")),
+    divax_platform::bundle::place_macos_app(
+        &layout.app(),
+        &layout.bin,
+        built,
+        env!("CARGO_PKG_VERSION"),
     )
-    .map_err(|e| e.to_string())?;
-    if let Some(icon) = app_icon() {
-        let resources = app.join("Contents/Resources");
-        let _ = std::fs::create_dir_all(&resources);
-        let _ = std::fs::copy(icon, resources.join("AppIcon.icns"));
-    }
-    // The ad-hoc signature covers the Info.plist too; without one macOS may not read the app's
-    // category.
-    let _ = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&app)
-        .stderr(Stdio::null())
-        .status();
-    // Registered with Launch Services at once, so macOS knows its category before its first run.
-    let _ = Command::new(
-        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-    )
-    .arg("-f")
-    .arg(&app)
-    .stderr(Stdio::null())
-    .status();
-    // The bare program of an older install.
-    let _ = std::fs::remove_file(layout.bin.join("divax"));
-    Ok(())
-}
-
-/// The launcher's icon, when this runs from inside `DivaX Native.app`.
-#[cfg(target_os = "macos")]
-fn app_icon() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let icon = exe.parent()?.parent()?.join("Resources/AppIcon.icns");
-    icon.exists().then_some(icon)
 }
 
 /// 3. Put the program in place, write the manifest, remove the build tree.

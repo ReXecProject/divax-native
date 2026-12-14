@@ -26,7 +26,7 @@ import sys
 try:
     import capstone
 except ImportError:  # pragma: no cover - environment detail
-    sys.exit("capstone gerekli: pip install capstone")
+    sys.exit("capstone is required: pip install capstone")
 
 
 # Capstone mnemonic (without .w/.n and condition) -> IR forms that are a correct reading of it.

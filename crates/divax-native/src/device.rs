@@ -47,6 +47,12 @@ pub unsafe fn g_81367230(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
+/// `sceDisplayWaitVblankStart(void)`: waits a single vertical blank without reading `r0` garbage.
+pub fn wait_vblank_start(c: &mut Cpu, _: &mut GuestMemory) {
+    (platform().wait_vblank)(1);
+    c.r[0] = 0;
+}
+
 /// `Display::show(const Frame *)` (`0x81367238`): the frame is base `+0`, width `+4`, height
 /// `+8`, pitch `+0xc`, pixel format `+0x10`, shown at the next vertical blank.
 ///

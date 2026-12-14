@@ -5,9 +5,8 @@ use crate::shader_cache::{ShaderCache, Variant};
 use divax_engine::gxp::{Category, Kind, Program};
 use divax_engine::msl::{self, Function};
 use divax_engine::raster::{Store, secondary_attributes, surface_life};
-use divax_engine::screen::{scale_coord, scale_dim};
 use divax_engine::stream::{Blend, ColorSurface, Draw, Frame, Scene, Texture, VertexProgram};
-use divax_engine::texture;
+use divax_engine::{Overlay, texture};
 use divax_engine::usse::exec::Code;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -22,6 +21,13 @@ use std::sync::{Arc, Mutex};
 
 type Object<T> = Retained<ProtocolObject<T>>;
 type Tex = Object<dyn MTLTexture>;
+
+/// Whether unseen textures/shaders skip the first draw while compiling asynchronously.
+/// Disabled by default so persistent offscreen layers and transitions never drop a draw.
+fn async_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_ASYNC_SKIP").is_some_and(|v| v != "0"))
+}
 
 /// What rendering a frame did.
 #[derive(Default)]
@@ -88,8 +94,22 @@ fn upload_budget_bytes() -> u64 {
     })
 }
 
-/// A decoded texture: format, pixels, and bytes per row.
-type DecodedTex = (MTLPixelFormat, Vec<u8>, usize);
+/// A decoded texture: format, top-level pixels, bytes per row, and lower mip levels.
+type DecodedTex = (MTLPixelFormat, Vec<u8>, usize, Vec<(Texture, Vec<u8>, usize)>);
+
+/// Whether textures keep their mip chains (`DIVAX_MIPMAPS=0` reads only the top level).
+fn mipmaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_MIPMAPS").is_none_or(|v| v != "0"))
+}
+
+fn scaled(dim: u32, scale: f32) -> u32 {
+    ((f64::from(dim) * f64::from(scale)).round() as u32).max(1)
+}
+
+fn scaled_at(coord: u32, scale: f32) -> u32 {
+    (f64::from(coord) * f64::from(scale)).round() as u32
+}
 
 /// Which shader translation the workers owe, by cache key.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -384,7 +404,7 @@ pub struct Renderer {
     upload_bytes: u64,
     upload_count: u32,
     depth_states: HashMap<(u32, bool), Object<dyn MTLDepthStencilState>>,
-    samplers: HashMap<(bool, u32, u32), Object<dyn MTLSamplerState>>,
+    samplers: HashMap<(bool, bool, u32, u32, u32), Object<dyn MTLSamplerState>>,
     textures: HashMap<(u64, Texture), CachedTex>,
     texture_bytes: usize,
     max_texture_bytes: usize,
@@ -399,10 +419,19 @@ pub struct Renderer {
     stale: HashMap<(u32, u32, u32, u32), Option<Rect>>,
     depths: HashMap<(u32, u32), Tex>,
     surfaces: BTreeMap<u32, Target>,
+    /// Surfaces from the previous render scale, kept until re-drawn so resize/fullscreen
+    /// stretches their existing contents instead of flashing black.
+    rescaled: BTreeMap<u32, Target>,
     arenas: [Arena; IN_FLIGHT],
     frame: usize,
     scale_q: u32,
     show: Option<Object<dyn MTLRenderPipelineState>>,
+    blits: HashMap<MTLPixelFormat, Object<dyn MTLRenderPipelineState>>,
+    over: Option<Object<dyn MTLRenderPipelineState>>,
+    overlay: Option<Arc<Overlay>>,
+    overlay_tex: Option<(Arc<Overlay>, Tex)>,
+    /// YUV conversion pipelines by variant (601/709 × NV12/I420), built on first use.
+    yuv: [Option<Object<dyn MTLRenderPipelineState>>; 4],
 }
 
 fn note(outcome: &mut Outcome, text: String) {
@@ -589,6 +618,7 @@ fn black(
 
 impl Renderer {
     pub fn new() -> Result<Self, String> {
+        divax_engine::msl::set_mipmaps(mipmaps());
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let queue = device.newCommandQueue().ok_or("no Metal queue")?;
         Ok(Self {
@@ -629,10 +659,16 @@ impl Renderer {
             stale: HashMap::new(),
             depths: HashMap::new(),
             surfaces: BTreeMap::new(),
+            rescaled: BTreeMap::new(),
             arenas: Default::default(),
             frame: 0,
             scale_q: 4,
             show: None,
+            blits: HashMap::new(),
+            over: None,
+            overlay: None,
+            overlay_tex: None,
+            yuv: Default::default(),
         })
     }
 
@@ -678,10 +714,11 @@ impl Renderer {
         self.guest.is_some()
     }
 
-    /// Whether the GPU can read the game's memory in place ([`Renderer::set_guest`]): always,
-    /// with unified memory.
+    /// Whether the GPU can read the game's memory in place ([`Renderer::set_guest`]).
+    /// Off by default: copy mode snapshots dynamic vertex/uniform rings and avoids
+    /// direct-mode CPU/GPU races; set `DIVAX_ZERO_COPY=1` to opt back in.
     pub fn can_read_guest(&self) -> bool {
-        true
+        std::env::var_os("DIVAX_ZERO_COPY").is_some_and(|v| v != "0")
     }
 
     /// Call `f` with each frame's index once the GPU has finished it.
@@ -734,16 +771,43 @@ impl Renderer {
         self.set_scale_q(scale.clamp(1, 8) * 4);
     }
 
-    /// Set the internal render scale in quarter-steps (`4..=32`), reallocating render targets on change.
+    /// Render scale of a `width` × `height` surface: sub-native scene buffers (such as
+    /// 720 × 408 for a 960 × 544 display) render at native output resolution unless
+    /// `DIVAX_GAME_RESOLUTION=1`.
+    fn surface_scale(&self, width: u32, height: u32) -> f32 {
+        static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let base = self.scale_q as f32 / 4.0;
+        let game = *GAME.get_or_init(|| {
+            std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
+        });
+        let (sw, sh) = (960, 544);
+        if game || width >= sw || height >= sh || width * 2 < sw || height * 2 < sh {
+            return base;
+        }
+        let fill = (sw as f32 / width as f32).min(sh as f32 / height as f32);
+        if (width as f32 * fill / sw as f32 - height as f32 * fill / sh as f32).abs() > 0.02 {
+            return base;
+        }
+        base * fill
+    }
+
+    /// Set the internal render scale in quarter-steps (`4..=32`), preserving existing
+    /// surfaces in `rescaled` so they stretch smoothly on next use instead of turning black.
     pub fn set_scale_q(&mut self, scale_q: u32) {
         let scale_q = scale_q.clamp(4, 32);
         if self.scale_q != scale_q {
             self.scale_q = scale_q;
-            self.surfaces.clear();
+            let old = std::mem::take(&mut self.surfaces);
+            self.rescaled.extend(old);
             self.depths.clear();
             self.copies.clear();
             self.stale.clear();
         }
+    }
+
+    /// Draw `overlay` over the game in the window from the next frame on; `None` for nothing.
+    pub fn set_overlay(&mut self, overlay: Option<Arc<Overlay>>) {
+        self.overlay = overlay;
     }
 
     pub fn device_name(&self) -> String {
@@ -814,18 +878,24 @@ impl Renderer {
         format: MTLPixelFormat,
         width: u32,
         height: u32,
+        mip_levels: usize,
         usage: MTLTextureUsage,
         storage: MTLStorageMode,
     ) -> Result<Tex, String> {
+        let mip_levels = mip_levels.max(1);
         // SAFETY: plain sizes; Metal validates them.
         let d = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 format,
                 width.max(1) as usize,
                 height.max(1) as usize,
-                false,
+                mip_levels > 1,
             )
         };
+        if mip_levels > 1 {
+            // SAFETY: `mip_levels` is >= 2 and matches the decoded mip chain length.
+            unsafe { d.setMipmapLevelCount(mip_levels) };
+        }
         d.setUsage(usage);
         d.setStorageMode(storage);
         self.device
@@ -834,25 +904,38 @@ impl Renderer {
     }
 
     fn sampler(&mut self, t: &Texture) -> Result<Object<dyn MTLSamplerState>, String> {
-        let key = (t.mag_filter != 0, t.u_addr, t.v_addr);
+        let key = (
+            t.min_filter != 0,
+            t.mag_filter != 0,
+            t.mip_filter,
+            t.u_addr,
+            t.v_addr,
+        );
         if let Some(s) = self.samplers.get(&key) {
             return Ok(s.clone());
         }
         let d = MTLSamplerDescriptor::new();
-        let filter = if key.0 {
-            MTLSamplerMinMagFilter::Linear
-        } else {
-            MTLSamplerMinMagFilter::Nearest
+        let filter = |lin: bool| {
+            if lin {
+                MTLSamplerMinMagFilter::Linear
+            } else {
+                MTLSamplerMinMagFilter::Nearest
+            }
         };
-        d.setMinFilter(filter);
-        d.setMagFilter(filter);
+        d.setMinFilter(filter(key.0));
+        d.setMagFilter(filter(key.1));
+        d.setMipFilter(match key.2 {
+            1 => MTLSamplerMipFilter::Nearest,
+            2 => MTLSamplerMipFilter::Linear,
+            _ => MTLSamplerMipFilter::NotMipmapped,
+        });
         let wrap = |mode| match mode {
             0 => MTLSamplerAddressMode::Repeat,
             1 => MTLSamplerAddressMode::MirrorRepeat,
             _ => MTLSamplerAddressMode::ClampToEdge,
         };
-        d.setSAddressMode(wrap(key.1));
-        d.setTAddressMode(wrap(key.2));
+        d.setSAddressMode(wrap(key.3));
+        d.setTAddressMode(wrap(key.4));
         let s = self
             .device
             .newSamplerStateWithDescriptor(&d)
@@ -906,6 +989,19 @@ impl Renderer {
         let swiz = (t.format >> 12) & 7;
         let cube = t.is_cube();
         let faces = if cube { 6 } else { 1 };
+        // Photo and video textures (NV12/I420) sample as RGB through a GPU conversion
+        // pass, as on Vulkan: the planes go up untouched, so a movie frame (a new
+        // texture every frame) is never lost to the decode workers' race against the
+        // guest overwriting it — the CPU path flickered such pictures black.
+        if !cube
+            && matches!(base, texture::YUV420P2 | texture::YUV420P3)
+            && t.width.is_multiple_of(2)
+            && t.height.is_multiple_of(2)
+            && t.mip_count <= 1
+        {
+            let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
+            return self.upload_yuv(t, &bytes, hash, now);
+        }
         let hw_bc = if swiz == 0
             && t.width >= 4
             && t.height >= 4
@@ -921,47 +1017,92 @@ impl Renderer {
         } else {
             None
         };
-        // Decoding (unswizzle, RGBA expansion) is the slowest CPU work a new
-        // texture brings, and transitions bring many at once: workers decode,
-        // and this draw waits for the pixels instead of stalling the frame.
-        self.drain_textures();
-        if let Some(e) = self.tex_errors.get(&(hash, *t)) {
-            return Err(e.clone());
-        }
-        let pending = self.pending_textures.get(&(hash, *t)).copied();
-        if let Some((_, raw, _)) = self.decoded_textures.get(&(hash, *t)) {
-            if !self.upload_budget(raw.len() as u64) {
-                return Err(COMPILING.into());
+        let (format, raw, row, lower) = if !async_skip() {
+            let end = if mipmaps() && !cube {
+                match texture::mip_chain(t, if hw_bc.is_some() { 4 } else { 1 }) {
+                    Ok(chain) if chain.len() > 1 => match chain.last() {
+                        Some((last, offset)) => texture::top_level_size(last)
+                            .map(|s| offset + s)
+                            .unwrap_or(size),
+                        None => size,
+                    },
+                    _ => size,
+                }
+            } else {
+                size
+            };
+            let bytes = data
+                .bytes(t.data, end)
+                .or_else(|| data.bytes(t.data, size))
+                .ok_or("no texture data")?;
+            Self::decode_all(t, &bytes, hw_bc)?
+        } else {
+            // Decoding (unswizzle, RGBA expansion) is the slowest CPU work a new
+            // texture brings, and transitions bring many at once: workers decode,
+            // and this draw waits for the pixels instead of stalling the frame.
+            self.drain_textures();
+            if let Some(e) = self.tex_errors.get(&(hash, *t)) {
+                return Err(e.clone());
             }
-        }
-        let (format, raw, row) = match self.decoded_textures.remove(&(hash, *t)) {
-            Some(d) => d,
-            None => match pending {
-                // Queued decode jobs back up for seconds at a transition (many
-                // textures at once): skipping the draw until the workers finish
-                // beats decoding on the frame thread. Only a job stale for half
-                // a minute (a lost worker) is re-queued; synchronous decode is
-                // solely the no-workers fallback below.
-                Some(at) if at.elapsed() < std::time::Duration::from_secs(30) => {
+            let pending = self.pending_textures.get(&(hash, *t)).copied();
+            if let Some((_, raw, _, lower)) = self.decoded_textures.get(&(hash, *t)) {
+                let total: usize = raw.len() + lower.iter().map(|(_, p, _)| p.len()).sum::<usize>();
+                if !self.upload_budget(total as u64) {
                     return Err(COMPILING.into());
                 }
-                // The texture's bytes are read only on the paths that consume
-                // them: copying every new texture up front cost ~18 ms in one
-                // frame at song starts (measured on Vulkan), most of it for
-                // draws that then waited on the workers anyway.
-                Some(_) | None => {
-                    if matches!(pending, Some(_)) {
-                        self.pending_textures.remove(&(hash, *t));
-                    }
-                    let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
-                    if self.enqueue_texture(hash, *t, hw_bc, bytes.clone()) {
+            }
+            match self.decoded_textures.remove(&(hash, *t)) {
+                Some(d) => d,
+                None => match pending {
+                    // Queued decode jobs back up for seconds at a transition (many
+                    // textures at once): skipping the draw until the workers finish
+                    // beats decoding on the frame thread. Only a job stale for half
+                    // a minute (a lost worker) is re-queued; synchronous decode is
+                    // solely the no-workers fallback below.
+                    Some(at) if at.elapsed() < std::time::Duration::from_secs(30) => {
                         return Err(COMPILING.into());
                     }
-                    Self::decode_now(t, &bytes, hw_bc)?
-                }
-            },
+                    // The texture's bytes are read only on the paths that consume
+                    // them: copying every new texture up front cost ~18 ms in one
+                    // frame at song starts (measured on Vulkan), most of it for
+                    // draws that then waited on the workers anyway.
+                    Some(_) | None => {
+                        if matches!(pending, Some(_)) {
+                            self.pending_textures.remove(&(hash, *t));
+                        }
+                        let end = if mipmaps() && !cube {
+                            match texture::mip_chain(t, if hw_bc.is_some() { 4 } else { 1 }) {
+                                Ok(chain) if chain.len() > 1 => match chain.last() {
+                                    Some((last, offset)) => texture::top_level_size(last)
+                                        .map(|s| offset + s)
+                                        .unwrap_or(size),
+                                    None => size,
+                                },
+                                _ => size,
+                            }
+                        } else {
+                            size
+                        };
+                        let bytes = data
+                            .bytes(t.data, end)
+                            .or_else(|| data.bytes(t.data, size))
+                            .ok_or("no texture data")?;
+                        if self.enqueue_texture(hash, *t, hw_bc, bytes.to_vec()) {
+                            return Err(COMPILING.into());
+                        }
+                        Self::decode_all(t, &bytes, hw_bc)?
+                    }
+                },
+            }
         };
-        self.upload_spend(raw.len() as u64);
+        let lower_bytes: usize = lower.iter().map(|(_, p, _)| p.len()).sum();
+        let tex_bytes = raw.len() + lower_bytes;
+        self.upload_spend(tex_bytes as u64);
+        let mip_levels = if !cube && !lower.is_empty() {
+            1 + lower.len()
+        } else {
+            1
+        };
         let made = if cube {
             // SAFETY: a plain size; Metal validates it.
             let d = unsafe {
@@ -984,12 +1125,13 @@ impl Renderer {
                 format,
                 t.width,
                 t.height,
+                mip_levels,
                 MTLTextureUsage::ShaderRead,
                 MTLStorageMode::Shared,
             )?
         };
-        let tex_bytes = raw.len();
-        let face = tex_bytes / faces;
+        let top_bytes = raw.len();
+        let face = top_bytes / faces;
         for (slice_idx, pixels) in raw.chunks_exact(face.max(1)).enumerate() {
             // SAFETY: `pixels` holds the whole first level of the texture or of one face.
             unsafe {
@@ -1005,6 +1147,29 @@ impl Renderer {
                 );
             }
         }
+        for (idx, (lvl, pixels, lvl_row)) in lower.iter().enumerate() {
+            // SAFETY: `pixels` holds mip level `idx + 1` of the 2D texture.
+            unsafe {
+                made.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region(lvl.width, lvl.height),
+                    idx + 1,
+                    0,
+                    NonNull::new(pixels.as_ptr().cast_mut())
+                        .ok_or("empty mip level")?
+                        .cast(),
+                    *lvl_row,
+                    pixels.len(),
+                );
+            }
+        }
+        self.cache_texture(hash, t, &made, tex_bytes, now);
+        Ok(made)
+    }
+
+    /// Cache a finished texture under its key, evicting gradually (destroying a whole
+    /// over-budget working set in one insert stalls the frame on image/memory frees,
+    /// measured 50 ms+ at scene transitions; the cap is soft, later inserts trim).
+    fn cache_texture(&mut self, hash: u64, t: &Texture, made: &Tex, tex_bytes: usize, now: u64) {
         self.texture_bytes += tex_bytes;
         if self.texture_bytes > self.max_texture_bytes || self.textures.len() >= CACHED_TEXTURES {
             let mut order: Vec<((u64, Texture), u64, usize)> = self
@@ -1015,10 +1180,6 @@ impl Renderer {
             order.sort_by_key(|x| x.1);
             let target_bytes = self.max_texture_bytes * 3 / 4;
             let target_count = CACHED_TEXTURES * 3 / 4;
-            // Evict gradually: destroying a whole over-budget working set in
-            // one insert stalls the frame on image/memory frees (measured
-            // 50 ms+ at scene transitions). The cap is soft; later inserts
-            // keep trimming toward the target.
             let mut evicted = 0usize;
             for (k, _, b) in order {
                 if self.texture_bytes <= target_bytes && self.textures.len() < target_count {
@@ -1041,6 +1202,208 @@ impl Renderer {
                 bytes: tex_bytes,
             },
         );
+    }
+
+    /// NV12 (`YUV420P2`) or I420 (`YUV420P3`) to RGBA8 on the GPU, as on Vulkan: the
+    /// planes go up untouched and one full-screen pass converts, so a video frame
+    /// never takes a CPU pass over its pixels (and never waits on a decode worker).
+    fn upload_yuv(
+        &mut self,
+        t: &Texture,
+        bytes: &[u8],
+        hash: u64,
+        now: u64,
+    ) -> Result<Tex, String> {
+        let two = t.format >> 24 == texture::YUV420P2;
+        let (w, h) = (t.width, t.height);
+        let h_aligned = h.next_multiple_of(2);
+        let stride = if t.stride != 0 {
+            t.stride
+        } else {
+            w.next_multiple_of(8)
+        } as usize;
+        let luma_len = stride * h_aligned as usize;
+        let chroma_len = (if two { stride } else { stride / 2 }) * (h_aligned / 2) as usize;
+        let total = if two {
+            luma_len + chroma_len
+        } else {
+            luma_len + 2 * chroma_len
+        };
+        if bytes.len() < total {
+            return Err("YUV texture data truncated".into());
+        }
+        static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if SAID.set(()).is_ok() {
+            eprintln!(
+                "[yuv] {w}x{h} stride={stride} guest_stride={} total={total}: converted on the GPU (Metal)",
+                t.stride
+            );
+        }
+        let (cw, ch) = (w / 2, h_aligned / 2);
+        let upload = |tex: &Tex, at: usize, pw: u32, ph: u32, row: usize, len: usize| -> Result<(), String> {
+            // SAFETY: `bytes[at..at+len]` holds the plane rows at `row` bytes each.
+            unsafe {
+                tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region(pw, ph),
+                    0,
+                    0,
+                    NonNull::new(bytes[at..at + len].as_ptr().cast_mut()).ok_or("empty texture")?.cast(),
+                    row,
+                    len,
+                );
+            }
+            Ok(())
+        };
+        let luma = self.texture(
+            MTLPixelFormat::R8Unorm,
+            w,
+            h_aligned,
+            1,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        )?;
+        upload(&luma, 0, w, h_aligned, stride, luma_len)?;
+        let first = self.texture(
+            if two {
+                MTLPixelFormat::RG8Unorm
+            } else {
+                MTLPixelFormat::R8Unorm
+            },
+            cw,
+            ch,
+            1,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        )?;
+        upload(&first, luma_len, cw, ch, if two { stride } else { stride / 2 }, chroma_len)?;
+        let second = if two {
+            None
+        } else {
+            let tex = self.texture(
+                MTLPixelFormat::R8Unorm,
+                cw,
+                ch,
+                1,
+                MTLTextureUsage::ShaderRead,
+                MTLStorageMode::Shared,
+            )?;
+            upload(&tex, luma_len + chroma_len, cw, ch, stride / 2, chroma_len)?;
+            Some(tex)
+        };
+        self.convert_yuv(t, &luma, &first, second.as_ref(), hash, now, w as usize * h as usize * 4)
+    }
+
+    /// One pass from the YUV planes to a cached RGBA8 texture under `key`.
+    fn convert_yuv(
+        &mut self,
+        t: &Texture,
+        luma: &Tex,
+        first: &Tex,
+        second: Option<&Tex>,
+        hash: u64,
+        now: u64,
+        tex_bytes: usize,
+    ) -> Result<Tex, String> {
+        let (w, h) = (t.width, t.height);
+        let out = self.texture(
+            MTLPixelFormat::RGBA8Unorm,
+            w,
+            h,
+            1,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            MTLStorageMode::Shared,
+        )?;
+        let variant = ((t.format >> 13) & 1) as usize + if second.is_some() { 2 } else { 0 };
+        let pipeline = self.yuv_pipeline(variant)?;
+        let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: attachment 0 always exists.
+        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setTexture(Some(&out));
+        color.setLoadAction(MTLLoadAction::Clear);
+        color.setStoreAction(MTLStoreAction::Store);
+        let e = commands
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or("no render encoder")?;
+        e.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: f64::from(w),
+            height: f64::from(h),
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        e.setRenderPipelineState(&pipeline);
+        // SAFETY: the textures outlive the encoding; the draw is a bare triangle.
+        unsafe {
+            e.setFragmentTexture_atIndex(Some(luma), 0);
+            e.setFragmentTexture_atIndex(Some(first), 1);
+            if let Some(second) = second {
+                e.setFragmentTexture_atIndex(Some(second), 2);
+            }
+            e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        e.endEncoding();
+        commands.commit();
+        self.upload_spend(tex_bytes as u64);
+        self.cache_texture(hash, t, &out, tex_bytes, now);
+        Ok(out)
+    }
+
+    /// The conversion pipeline for a variant (601/709 × two/three planes), built once.
+    fn yuv_pipeline(&mut self, variant: usize) -> Result<Object<dyn MTLRenderPipelineState>, String> {
+        if let Some(p) = &self.yuv[variant] {
+            return Ok(p.clone());
+        }
+        const SOURCE: &str = "#include <metal_stdlib>
+using namespace metal;
+struct O { float4 p [[position]]; float2 t; };
+vertex O vyuv(uint i [[vertex_id]]) {
+  float2 t = float2(float((i << 1) & 2), float(i & 2));
+  return { float4(t.x * 2.0 - 1.0, 1.0 - t.y * 2.0, 0.0, 1.0), t };
+}
+static float luma(float y) { return max(y - 16.0 / 255.0, 0.0) * (255.0 / 219.0); }
+static float4 rgb601(float c, float u, float v) {
+  return float4(clamp(c + 1.596027 * v, 0.0, 1.0),
+                clamp(c - 0.391762 * u - 0.812968 * v, 0.0, 1.0),
+                clamp(c + 2.017232 * u, 0.0, 1.0), 1.0);
+}
+static float4 rgb709(float c, float u, float v) {
+  return float4(clamp(c + 1.792741 * v, 0.0, 1.0),
+                clamp(c - 0.213249 * u - 0.532909 * v, 0.0, 1.0),
+                clamp(c + 2.112402 * u, 0.0, 1.0), 1.0);
+}
+fragment float4 fyuv601(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> u [[texture(1)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float2 c = u.sample(s, in.t).rg - 128.0 / 255.0;
+  return rgb601(luma(y.sample(s, in.t).r), c.r, c.g);
+}
+fragment float4 fyuv709(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> u [[texture(1)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float2 c = u.sample(s, in.t).rg - 128.0 / 255.0;
+  return rgb709(luma(y.sample(s, in.t).r), c.r, c.g);
+}
+fragment float4 fyuv601_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> u [[texture(1)]], texture2d<float> v [[texture(2)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  return rgb601(luma(y.sample(s, in.t).r), u.sample(s, in.t).r - 128.0 / 255.0, v.sample(s, in.t).r - 128.0 / 255.0);
+}
+fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> u [[texture(1)]], texture2d<float> v [[texture(2)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  return rgb709(luma(y.sample(s, in.t).r), u.sample(s, in.t).r - 128.0 / 255.0, v.sample(s, in.t).r - 128.0 / 255.0);
+}";
+        let entry = ["fyuv601", "fyuv709", "fyuv601_3p", "fyuv709_3p"][variant];
+        let d = MTLRenderPipelineDescriptor::new();
+        let (vertex, fragment) = (self.compile(SOURCE, "vyuv")?, self.compile(SOURCE, entry)?);
+        d.setVertexFunction(Some(&vertex));
+        d.setFragmentFunction(Some(&fragment));
+        // SAFETY: attachment 0 always exists.
+        let c = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        c.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        let made = self
+            .device
+            .newRenderPipelineStateWithDescriptor_error(&d)
+            .map_err(|e| e.localizedDescription().to_string())?;
+        self.yuv[variant] = Some(made.clone());
         Ok(made)
     }
 
@@ -1054,6 +1417,12 @@ impl Renderer {
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
         copied: &mut HashMap<(u32, u32, u32), Tex>,
     ) -> Result<Tex, String> {
+        if !self.surfaces.contains_key(&t.data)
+            && let Some(old) = self.rescaled.get(&t.data)
+        {
+            let (desc, drawn) = (old.desc, old.drawn);
+            self.target(desc, drawn, commands)?;
+        }
         let Some(s) = self.surfaces.get(&t.data) else {
             return self.uploaded(t, data);
         };
@@ -1068,27 +1437,29 @@ impl Renderer {
             return Ok(c.clone());
         }
         let full = (t.data, t.width, t.height, desc.format);
-        let copy = match self.copies.get(&full) {
-            Some(c) => c.clone(),
+        let s_scale = self.surface_scale(desc.width, desc.height);
+        let (copy, created) = match self.copies.get(&full) {
+            Some(c) => (c.clone(), false),
             None => {
                 self.stale.insert(full, Some(EVERYWHERE));
                 let c = self.texture(
                     source.pixelFormat(),
-                    scale_dim(t.width, self.scale_q),
-                    scale_dim(t.height, self.scale_q),
+                    scaled(t.width, s_scale),
+                    scaled(t.height, s_scale),
+                    1,
                     MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
                     MTLStorageMode::Private,
                 )?;
                 // The copy may be larger than the surface.
                 black(&c, commands)?;
                 self.copies.insert(full, c.clone());
-                c
+                (c, true)
             }
         };
         // Only what was drawn since the copy was last taken.
         let (width, height) = (
-            scale_dim(t.width.min(desc.width), self.scale_q) as usize,
-            scale_dim(t.height.min(desc.height), self.scale_q) as usize,
+            (scaled(t.width.min(desc.width), s_scale) as usize).min(source.width()).min(copy.width()),
+            (scaled(t.height.min(desc.height), s_scale) as usize).min(source.height()).min(copy.height()),
         );
         let Some([x0, y0, x1, y1]) = self.stale.get(&full).copied().unwrap_or(Some(EVERYWHERE))
         else {
@@ -1096,6 +1467,9 @@ impl Renderer {
             return Ok(copy);
         };
         self.stale.insert(full, None);
+        if !created && [x0, y0, x1, y1] == EVERYWHERE && (width < copy.width() || height < copy.height()) {
+            black(&copy, commands)?;
+        }
         let (x1, y1) = (x1.min(width), y1.min(height));
         if x0 >= x1 || y0 >= y1 {
             copied.insert(key, copy.clone());
@@ -1187,34 +1561,35 @@ impl Renderer {
         store: &dyn Store,
         outcome: &mut Outcome,
     ) -> Result<Arc<Parsed>, String> {
-        self.drain_progs();
         if let Some(p) = self.programs.get(&hash) {
             return p.clone();
         }
-        let key = ProgKey::Parse(hash);
-        let stale = self
-            .pending_progs
-            .get(&key)
-            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
-        if stale {
-            self.pending_progs.remove(&key);
-        }
-        if self.pending_progs.contains_key(&key) {
-            outcome.compiled += 1;
-            return Err(COMPILING.into());
-        }
-        let Some(bytes) = store.program(hash) else {
-            return Err("program missing".into());
-        };
-        let enqueued = self
-            .prog_sender()
-            .is_some_and(|tx| {
-                self.pending_progs.insert(key.clone(), std::time::Instant::now());
-                tx.send((key, ProgJob::Parse { bytes })).is_ok()
-            });
-        if enqueued {
-            outcome.compiled += 1;
-            return Err(COMPILING.into());
+        if async_skip() {
+            let key = ProgKey::Parse(hash);
+            let stale = self
+                .pending_progs
+                .get(&key)
+                .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
+            if stale {
+                self.pending_progs.remove(&key);
+            }
+            if self.pending_progs.contains_key(&key) {
+                outcome.compiled += 1;
+                return Err(COMPILING.into());
+            }
+            let Some(bytes) = store.program(hash) else {
+                return Err("program missing".into());
+            };
+            let enqueued = self
+                .prog_sender()
+                .is_some_and(|tx| {
+                    self.pending_progs.insert(key.clone(), std::time::Instant::now());
+                    tx.send((key, ProgJob::Parse { bytes })).is_ok()
+                });
+            if enqueued {
+                outcome.compiled += 1;
+                return Err(COMPILING.into());
+            }
         }
         self.parsed(hash, store)
     }
@@ -1247,7 +1622,7 @@ impl Renderer {
                         ProgJob::Vertex { program, primary, vp } => {
                             ProgOutcome::Translated(
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    autoreleasepool(|| -> Result<ProgDone, String> {
+                                    autoreleasepool(|_| -> Result<ProgDone, String> {
                                         let info = msl::vertex(&program, &primary, &vp)?;
                                         let function =
                                             Self::compile_on(&device.0, &info.source, "vmain")?;
@@ -1260,7 +1635,7 @@ impl Renderer {
                         ProgJob::Fragment { program, primary, natural } => {
                             ProgOutcome::Translated(
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    autoreleasepool(|| -> Result<ProgDone, String> {
+                                    autoreleasepool(|_| -> Result<ProgDone, String> {
                                         let info = msl::fragment(&program, &primary, natural)?;
                                         let function =
                                             Self::compile_on(&device.0, &info.source, "fmain")?;
@@ -1328,7 +1703,7 @@ impl Renderer {
                     let msg = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((key, t, bytes, hw_bc)) = msg else { break };
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        Self::decode_now(&t, &bytes, hw_bc)
+                        Self::decode_all(&t, &bytes, hw_bc)
                     }))
                     .unwrap_or_else(|_| Err("texture worker panicked".to_string()));
                     let _ = done_tx.send((key, made));
@@ -1339,15 +1714,15 @@ impl Renderer {
         self.tex_tx.clone()
     }
 
-    /// One texture decoded: BC unswizzled in place, or expanded, with its row bytes.
-    fn decode_now(
+    /// One level decoded: BC unswizzled in place, or expanded, with its row bytes.
+    fn decode_level(
         t: &Texture,
         bytes: &[u8],
         hw_bc: Option<(MTLPixelFormat, usize)>,
-    ) -> Result<DecodedTex, String> {
+    ) -> Result<(MTLPixelFormat, Vec<u8>, usize), String> {
         Ok(if let Some((fmt, block_bytes)) = hw_bc {
             let raw = texture::unswizzle_bc(t, bytes).map_err(|e| e.to_string())?;
-            let row = (t.width as usize / 4) * block_bytes;
+            let row = (t.width.div_ceil(4) as usize) * block_bytes;
             (fmt, raw, row)
         } else if t.format >> 24 == texture::F16X4 {
             let raw = texture::decode_f16x4(t, bytes).map_err(|e| e.to_string())?;
@@ -1356,6 +1731,31 @@ impl Renderer {
             let raw = texture::decode_rgba8(t, bytes).map_err(|e| e.to_string())?;
             (MTLPixelFormat::RGBA8Unorm, raw, t.width as usize * 4)
         })
+    }
+
+    /// Top level and (when enabled) lower mip levels decoded from `all`.
+    fn decode_all(
+        t: &Texture,
+        all: &[u8],
+        hw_bc: Option<(MTLPixelFormat, usize)>,
+    ) -> Result<DecodedTex, String> {
+        let size = texture::top_level_size(t).map_err(|e| e.to_string())? as usize;
+        let (format, raw, row) = Self::decode_level(t, &all[..size.min(all.len())], hw_bc)?;
+        let mut lower = Vec::new();
+        if mipmaps() && !t.is_cube() {
+            let chain = texture::mip_chain(t, if hw_bc.is_some() { 4 } else { 1 })
+                .map_err(|e| e.to_string())?;
+            for (level, offset) in &chain[1..] {
+                let Some(slice) = all.get(*offset as usize..) else {
+                    break;
+                };
+                match Self::decode_level(level, slice, hw_bc) {
+                    Ok((_, pixels, lvl_row)) => lower.push((*level, pixels, lvl_row)),
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok((format, raw, row, lower))
     }
 
     fn prepare(
@@ -1380,7 +1780,7 @@ impl Renderer {
         let vertex = match self.vertex.get(&vertex_key) {
             Some(f) => f.clone(),
             None => {
-                if !self.warming {
+                if !self.warming && async_skip() {
                     // Queued translations back up for seconds when a scene brings
                     // many new programs at once: the draw waits for the workers
                     // instead of the frame thread translating synchronously (the
@@ -1423,7 +1823,7 @@ impl Renderer {
         let fragment = match self.fragment.get(&fragment_key) {
             Some(f) => f.clone(),
             None => {
-                if !self.warming {
+                if !self.warming && async_skip() {
                     let pkey = ProgKey::Fragment(fragment_key.0, fragment_key.1);
                     let stale = self
                         .pending_progs
@@ -1770,7 +2170,7 @@ impl Renderer {
         if let Some(p) = self.pipelines.get(&key) {
             return p.clone();
         }
-        if !self.warming {
+        if !self.warming && async_skip() {
             // A variant never drawn before: build it on a worker thread. The draw
             // is skipped for the few milliseconds that takes rather than stalling
             // this frame on the driver's pipeline compiler. Queued builds back
@@ -2085,6 +2485,13 @@ impl Renderer {
             None
         };
         let indices = self.indices(data)?;
+        let scale = self.surface_scale(desc.width, desc.height);
+        let sw = scaled(desc.width, scale) as usize;
+        let sh = scaled(desc.height, scale) as usize;
+        let sx = (scaled_at(left, scale) as usize).min(sw);
+        let sy = (scaled_at(top, scale) as usize).min(sh);
+        let ex = (scaled(right, scale) as usize).min(sw);
+        let ey = (scaled(bottom, scale) as usize).min(sh);
         Ok(Some(Ready {
             pipeline,
             vertex,
@@ -2109,12 +2516,10 @@ impl Renderer {
                 _ => MTLCullMode::None,
             },
             scissor: MTLScissorRect {
-                x: scale_coord(left, self.scale_q) as usize,
-                y: scale_coord(top, self.scale_q) as usize,
-                width: scale_dim(right, self.scale_q)
-                    .saturating_sub(scale_coord(left, self.scale_q)) as usize,
-                height: scale_dim(bottom, self.scale_q)
-                    .saturating_sub(scale_coord(top, self.scale_q)) as usize,
+                x: sx,
+                y: sy,
+                width: ex.saturating_sub(sx),
+                height: ey.saturating_sub(sy),
             },
             indices,
         }))
@@ -2136,23 +2541,50 @@ impl Renderer {
             s.desc = desc;
             return Ok(s.texture.clone());
         }
+        let scale = self.surface_scale(desc.width, desc.height);
         let texture = self.texture(
             format,
-            scale_dim(desc.width, self.scale_q),
-            scale_dim(desc.height, self.scale_q),
+            scaled(desc.width, scale),
+            scaled(desc.height, scale),
+            1,
             MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
             MTLStorageMode::Private,
         )?;
-        // Now, not at its first draw: the scene may sample it before.
-        black(&texture, commands)?;
+        // Preserve the previous scale's surface contents across resize / dynamic-res switches.
+        match self.rescaled.remove(&desc.data) {
+            Some(old)
+                if (old.desc.width, old.desc.height, old.desc.format)
+                    == (desc.width, desc.height, desc.format)
+                    && self.stretch(&old.texture, &texture, commands).is_ok() => {}
+            _ => black(&texture, commands)?,
+        }
         self.touched(desc.data, EVERYWHERE);
         let made = Target {
             desc,
             texture: texture.clone(),
             drawn: frame,
         };
+        self.copies.retain(|&(addr, ..), _| addr != desc.data);
+        self.stale.retain(|&(addr, ..), _| addr != desc.data);
         self.surfaces.insert(desc.data, made);
         Ok(texture)
+    }
+
+    fn expire_surfaces(&mut self, frame_index: u64) {
+        let life = surface_life();
+        for map in [&mut self.surfaces, &mut self.rescaled] {
+            let mut expired: Vec<(u64, u32)> = map
+                .iter()
+                .filter(|(_, t)| frame_index.saturating_sub(t.drawn) > life)
+                .map(|(&k, t)| (t.drawn, k))
+                .collect();
+            expired.sort_unstable();
+            for (_, k) in expired.into_iter().take(8) {
+                map.remove(&k);
+                self.copies.retain(|c, _| c.0 != k);
+                self.stale.retain(|c, _| c.0 != k);
+            }
+        }
     }
 
     /// Render every scene of a frame.
@@ -2163,17 +2595,7 @@ impl Renderer {
             // scene's surfaces share a last-drawn frame (the loading screen
             // after a menu), so they expire together, and dropping them all
             // here stalls this frame (measured 39 ms at song starts).
-            let life = surface_life();
-            let mut expired: Vec<(u64, u32)> = self
-                .surfaces
-                .iter()
-                .filter(|(_, t)| frame.index.saturating_sub(t.drawn) > life)
-                .map(|(&k, t)| (t.drawn, k))
-                .collect();
-            expired.sort_unstable();
-            for (_, k) in expired.into_iter().take(8) {
-                self.surfaces.remove(&k);
-            }
+            self.expire_surfaces(frame.index);
             self.frame += 1;
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
@@ -2210,17 +2632,7 @@ impl Renderer {
             // scene's surfaces share a last-drawn frame (the loading screen
             // after a menu), so they expire together, and dropping them all
             // here stalls this frame (measured 39 ms at song starts).
-            let life = surface_life();
-            let mut expired: Vec<(u64, u32)> = self
-                .surfaces
-                .iter()
-                .filter(|(_, t)| frame.index.saturating_sub(t.drawn) > life)
-                .map(|(&k, t)| (t.drawn, k))
-                .collect();
-            expired.sort_unstable();
-            for (_, k) in expired.into_iter().take(8) {
-                self.surfaces.remove(&k);
-            }
+            self.expire_surfaces(frame.index);
             self.frame += 1;
             self.arenas[self.frame % IN_FLIGHT].reset();
             let Some(commands) = self.queue.commandBuffer() else {
@@ -2260,7 +2672,7 @@ impl Renderer {
         })
     }
 
-    fn samples_surface(&mut self, draw: &Draw, surface: u32, store: &dyn Store) -> bool {
+    fn samples_surface(&mut self, draw: &Draw, surface: u32) -> bool {
         let Some(fp) = &draw.fragment else {
             return false;
         };
@@ -2383,11 +2795,9 @@ impl Renderer {
             note(outcome, "approximate: no multisample resolve".into());
         }
         let target = self.target(desc, frame.index, commands)?;
+        let scale = self.surface_scale(desc.width, desc.height);
         let depth = if scene.depth.is_some() {
-            let key = (
-                scale_dim(desc.width, self.scale_q),
-                scale_dim(desc.height, self.scale_q),
-            );
+            let key = (scaled(desc.width, scale), scaled(desc.height, scale));
             let texture = match self.depths.get(&key) {
                 Some(d) => d.clone(),
                 None => {
@@ -2395,6 +2805,7 @@ impl Renderer {
                         MTLPixelFormat::Depth32Float,
                         key.0,
                         key.1,
+                        1,
                         MTLTextureUsage::RenderTarget,
                         MTLStorageMode::Private,
                     )?;
@@ -2406,14 +2817,17 @@ impl Renderer {
         } else {
             None
         };
-        let inv_scale = 4.0 / self.scale_q as f32;
+        let inv_scale = 1.0 / scale;
         let mut copied = HashMap::new();
         let mut batch = Vec::new();
         let mut first = true;
         for draw in &scene.draws {
+            // Drain newly parsed programs first so `samples_surface` sees programs
+            // ready in the same frame and never misses a pass split before `bound`.
+            self.drain_progs();
             // If a draw samples the surface being drawn into after earlier draws wrote to it, flush
             // the current render pass first so the blit in `bound` captures those writes.
-            if !batch.is_empty() && self.samples_surface(draw, desc.data, store) {
+            if !batch.is_empty() && self.samples_surface(draw, desc.data) {
                 if let Some(rect) = Self::reach(&batch) {
                     self.touched(desc.data, rect);
                 }
@@ -2443,10 +2857,11 @@ impl Renderer {
                 }
                 Err(e) => note(outcome, e),
             }
-            if draw
-                .textures
-                .iter()
-                .any(|(_, t)| t.mip_count > 1 && t.mip_filter != 0)
+            if !mipmaps()
+                && draw
+                    .textures
+                    .iter()
+                    .any(|(_, t)| t.mip_count > 1 && t.mip_filter != 0)
             {
                 note(outcome, "approximate: the mip chain is not used".into());
             }
@@ -2475,11 +2890,12 @@ impl Renderer {
 
     /// A surface's visible part as 8-bit RGB: width, height, rows.
     pub fn read(&self, address: u32) -> Result<(u32, u32, Vec<u8>), String> {
-        let s = self.surfaces.get(&address).ok_or("no surface")?;
-        let (w, h) = (
-            scale_dim(s.desc.width, self.scale_q),
-            scale_dim(s.desc.height, self.scale_q),
-        );
+        let s = self
+            .surfaces
+            .get(&address)
+            .or_else(|| self.rescaled.get(&address))
+            .ok_or("no surface")?;
+        let (w, h) = (s.texture.width() as u32, s.texture.height() as u32);
         let half = s.desc.format != 0;
         let row = w as usize * if half { 8 } else { 4 };
         let buffer = self
@@ -2519,42 +2935,198 @@ impl Renderer {
         Ok((w, h, rgb))
     }
 
+    fn blit_pipeline(&mut self, format: MTLPixelFormat) -> Result<Object<dyn MTLRenderPipelineState>, String> {
+        if let Some(p) = self.blits.get(&format) {
+            return Ok(p.clone());
+        }
+        const SOURCE: &str = "#include <metal_stdlib>
+using namespace metal;
+struct O { float4 p [[position]]; float2 t; };
+vertex O vblit(uint i [[vertex_id]]) {
+  float2 t = float2((i << 1) & 2, i & 2);
+  return { float4(t.x * 2 - 1, 1 - t.y * 2, 0, 1), t };
+}
+fragment float4 fblit(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  return x.sample(s, in.t);
+}";
+        let d = MTLRenderPipelineDescriptor::new();
+        let (vertex, fragment) = (
+            self.compile(SOURCE, "vblit")?,
+            self.compile(SOURCE, "fblit")?,
+        );
+        d.setVertexFunction(Some(&vertex));
+        d.setFragmentFunction(Some(&fragment));
+        // SAFETY: attachment 0 always exists.
+        let c = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        c.setPixelFormat(format);
+        let made = self
+            .device
+            .newRenderPipelineStateWithDescriptor_error(&d)
+            .map_err(|e| e.localizedDescription().to_string())?;
+        self.blits.insert(format, made.clone());
+        Ok(made)
+    }
+
+    fn stretch(
+        &mut self,
+        source: &Tex,
+        dest: &Tex,
+        commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(), String> {
+        let pipeline = self.blit_pipeline(dest.pixelFormat())?;
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: attachment 0 always exists.
+        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setTexture(Some(dest));
+        color.setLoadAction(MTLLoadAction::DontCare);
+        color.setStoreAction(MTLStoreAction::Store);
+        let e = commands
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or("no render encoder")?;
+        e.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: dest.width() as f64,
+            height: dest.height() as f64,
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        e.setRenderPipelineState(&pipeline);
+        // SAFETY: three vertices, no buffers.
+        unsafe {
+            e.setFragmentTexture_atIndex(Some(source), 0);
+            e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        e.endEncoding();
+        Ok(())
+    }
+
+    fn over_pipeline(&mut self) -> Result<Object<dyn MTLRenderPipelineState>, String> {
+        if let Some(p) = &self.over {
+            return Ok(p.clone());
+        }
+        const SOURCE: &str = "#include <metal_stdlib>
+using namespace metal;
+struct O { float4 p [[position]]; float2 t; };
+vertex O vover(uint i [[vertex_id]]) {
+  float2 t = float2((i << 1) & 2, i & 2);
+  return { float4(t.x * 2 - 1, 1 - t.y * 2, 0, 1), t };
+}
+fragment float4 fover(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  return x.sample(s, in.t);
+}";
+        let d = MTLRenderPipelineDescriptor::new();
+        let (vertex, fragment) = (
+            self.compile(SOURCE, "vover")?,
+            self.compile(SOURCE, "fover")?,
+        );
+        d.setVertexFunction(Some(&vertex));
+        d.setFragmentFunction(Some(&fragment));
+        // SAFETY: attachment 0 always exists.
+        let c = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        c.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        c.setBlendingEnabled(true);
+        c.setRgbBlendOperation(MTLBlendOperation::Add);
+        c.setSourceRGBBlendFactor(MTLBlendFactor::One);
+        c.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        c.setAlphaBlendOperation(MTLBlendOperation::Add);
+        c.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        c.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        let made = self
+            .device
+            .newRenderPipelineStateWithDescriptor_error(&d)
+            .map_err(|e| e.localizedDescription().to_string())?;
+        self.over = Some(made.clone());
+        Ok(made)
+    }
+
+    fn overlay_texture(&mut self) -> Result<Option<Tex>, String> {
+        let Some(overlay) = self.overlay.clone() else {
+            self.overlay_tex = None;
+            return Ok(None);
+        };
+        if let Some((shown, tex)) = &self.overlay_tex
+            && Arc::ptr_eq(shown, &overlay)
+        {
+            return Ok(Some(tex.clone()));
+        }
+        let (w, h) = (overlay.width.max(1), overlay.height.max(1));
+        if overlay.pixels.len() < (w * h * 4) as usize {
+            return Err("overlay picture too small".into());
+        }
+        let tex = self.texture(
+            MTLPixelFormat::RGBA8Unorm,
+            w,
+            h,
+            1,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        )?;
+        let row = w as usize * 4;
+        // SAFETY: `overlay.pixels` contains at least `row * h` bytes.
+        unsafe {
+            tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region(w, h),
+                0,
+                0,
+                NonNull::new(overlay.pixels.as_ptr().cast_mut())
+                    .ok_or("empty overlay")?
+                    .cast(),
+                row,
+                row * h as usize,
+            );
+        }
+        self.overlay_tex = Some((overlay, tex.clone()));
+        Ok(Some(tex))
+    }
+
     fn encode_present(
         &mut self,
         address: u32,
         layer: &WindowLayer,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<(), String> {
-        let s = self.surfaces.get(&address).ok_or("no surface")?;
-        let (texture, w, h) = (
-            s.texture.clone(),
-            f64::from(s.desc.width),
-            f64::from(s.desc.height),
-        );
+        let texture = self
+            .surfaces
+            .get(&address)
+            .or_else(|| self.rescaled.get(&address))
+            .ok_or("no surface")?
+            .texture
+            .clone();
         if self.show.is_none() {
             self.show = Some(self.show_pipeline()?);
         }
+        let overlay = self.overlay_texture()?;
+        let over = if overlay.is_some() {
+            Some(self.over_pipeline()?)
+        } else {
+            None
+        };
         let Some(drawable) = layer.next() else {
             return Ok(());
         };
+        let onto = objc2_quartz_core::CAMetalDrawable::texture(&*drawable);
+        let (ww, wh) = (onto.width() as f64, onto.height() as f64);
+        if ww <= 0.0 || wh <= 0.0 {
+            return Ok(());
+        }
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: attachment 0 always exists.
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        let onto = objc2_quartz_core::CAMetalDrawable::texture(&*drawable);
         color.setTexture(Some(&onto));
         color.setLoadAction(MTLLoadAction::Clear);
         color.setStoreAction(MTLStoreAction::Store);
         let e = commands
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or("no render encoder")?;
-        let (ww, wh) = layer.size();
-        // The game picture always fills the output surface.
-        let (x, y, fw, fh) = (0.0, 0.0, ww, wh);
+        // Use the acquired drawable's actual dimensions so concurrent resize never mismatches.
         e.setViewport(MTLViewport {
-            originX: x,
-            originY: y,
-            width: fw,
-            height: fh,
+            originX: 0.0,
+            originY: 0.0,
+            width: ww,
+            height: wh,
             znear: 0.0,
             zfar: 1.0,
         });
@@ -2565,6 +3137,14 @@ impl Renderer {
         unsafe {
             e.setFragmentTexture_atIndex(Some(&texture), 0);
             e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        if let (Some(ov_tex), Some(ov_pso)) = (overlay, over) {
+            e.setRenderPipelineState(&ov_pso);
+            // SAFETY: three vertices, no buffers.
+            unsafe {
+                e.setFragmentTexture_atIndex(Some(&ov_tex), 0);
+                e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
         }
         e.endEncoding();
         crate::layer::watch_presented(&drawable);
@@ -2594,10 +3174,45 @@ fragment float4 fshow(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
   constexpr sampler s(filter::linear, address::clamp_to_edge);
   return float4(x.sample(s, in.t).rgb, 1);
 }";
+        const SOURCE_FXAA: &str = "#include <metal_stdlib>
+using namespace metal;
+struct O { float4 p [[position]]; float2 t; };
+vertex O vshow(uint i [[vertex_id]]) {
+  float2 t = float2((i << 1) & 2, i & 2);
+  return { float4(t.x * 2 - 1, 1 - t.y * 2, 0, 1), t };
+}
+inline float luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+fragment float4 fshow(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float2 texel = 1.0f / float2(x.get_width(), x.get_height());
+  float3 c = x.sample(s, in.t, level(0.0f)).rgb;
+  float lc = luma(c);
+  float ln = luma(x.sample(s, in.t + float2(0.0f, -texel.y), level(0.0f)).rgb);
+  float ls = luma(x.sample(s, in.t + float2(0.0f, texel.y), level(0.0f)).rgb);
+  float le = luma(x.sample(s, in.t + float2(texel.x, 0.0f), level(0.0f)).rgb);
+  float lw = luma(x.sample(s, in.t + float2(-texel.x, 0.0f), level(0.0f)).rgb);
+  float lmin = min(lc, min(min(ln, ls), min(le, lw)));
+  float lmax = max(lc, max(max(ln, ls), max(le, lw)));
+  if (lmax - lmin < max(lmax * 0.25f, 1.0f / 128.0f)) {
+    return float4(c, 1.0f);
+  }
+  float2 dir = float2(-((ln + ls) - 2.0f * lc), (le + lw) - 2.0f * lc);
+  float dir_reduce = max((ln + ls + le + lw) * 0.03125f, 1.0f / 128.0f);
+  float rcp = 1.0f / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+  dir = clamp(dir * rcp, float2(-8.0f), float2(8.0f)) * texel;
+  float3 a = 0.5f * (x.sample(s, in.t + dir * (1.0f / 3.0f - 0.5f), level(0.0f)).rgb
+                   + x.sample(s, in.t + dir * (2.0f / 3.0f - 0.5f), level(0.0f)).rgb);
+  float3 b = 0.5f * a + 0.25f * (x.sample(s, in.t - dir * 0.5f, level(0.0f)).rgb
+                               + x.sample(s, in.t + dir * 0.5f, level(0.0f)).rgb);
+  float lb = luma(b);
+  return float4((lb < lmin || lb > lmax) ? a : b, 1.0f);
+}";
+        let fxaa = std::env::var_os("DIVAX_FXAA").is_some_and(|v| v != "0");
+        let src = if fxaa { SOURCE_FXAA } else { SOURCE };
         let d = MTLRenderPipelineDescriptor::new();
         let (vertex, fragment) = (
-            self.compile(SOURCE, "vshow")?,
-            self.compile(SOURCE, "fshow")?,
+            self.compile(src, "vshow")?,
+            self.compile(src, "fshow")?,
         );
         d.setVertexFunction(Some(&vertex));
         d.setFragmentFunction(Some(&fragment));
@@ -2634,5 +3249,6 @@ impl Renderer {
     /// Drop every surface, as if nothing had been drawn.
     pub fn forget_surfaces(&mut self) {
         self.surfaces.clear();
+        self.rescaled.clear();
     }
 }

@@ -20,6 +20,7 @@ impl WindowLayer {
         Err("no GPU renderer on this platform yet".into())
     }
     pub fn resize(&self, _width: u32, _height: u32) {}
+    pub fn set_scale_factor(&self, _scale: f64) {}
     pub fn set_vsync(&self, _on: bool) {}
 }
 
@@ -29,6 +30,7 @@ impl Renderer {
     pub fn new() -> Result<Self, String> {
         Err("no GPU renderer on this platform yet".into())
     }
+    pub fn set_overlay(&mut self, _overlay: Option<std::sync::Arc<divax_engine::Overlay>>) {}
 }
 
 pub fn on_presented(_f: fn(f64)) {}

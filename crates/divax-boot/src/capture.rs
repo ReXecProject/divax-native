@@ -15,7 +15,7 @@ use divax_rt::exec::{FastMap, FastSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -111,7 +111,7 @@ struct Capture {
     next: u64,
     blobs: BTreeSet<u64>,
     /// Where live frames go, and the data of the one being recorded.
-    live: Option<Sender<LiveFrame>>,
+    live: Option<SyncSender<LiveFrame>>,
     recording: Option<Recording>,
     /// Cached textures and large static vertex/index buffers of live frames, by address and size.
     kept: FastMap<(u32, u32), KeptEntry>,
@@ -169,9 +169,10 @@ pub fn request_live_min(min: u32) {
     WANTED.fetch_max(min, Ordering::AcqRel);
 }
 
-/// Give a renderer frames as it asks for them.
+/// Give a renderer frames with bounded backpressure so fast guest loops do not overflow the
+/// queue or force `render_gpu` to drop offscreen draw frames.
 pub fn enable_live() -> Receiver<LiveFrame> {
-    let (send, receive) = std::sync::mpsc::channel();
+    let (send, receive) = std::sync::mpsc::sync_channel(2);
     capture().live = Some(send);
     receive
 }
@@ -209,7 +210,7 @@ fn frames_ahead() -> usize {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|n| (1..=4).contains(n))
-            .unwrap_or(3)
+            .unwrap_or(2)
     })
 }
 
@@ -279,6 +280,17 @@ fn wait_done(index: u64) {
 /// changing (movie pictures, glyph atlases) and every [`FULL_EVERY`] frames for the rest, catches
 /// small edits.
 pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
+    let Some(mem) = GUEST.get() else {
+        return 0;
+    };
+    let Some(bytes) = mem.slice(address, size) else {
+        return 0;
+    };
+    texture_version_for_bytes(address, bytes, frame)
+}
+
+fn texture_version_for_bytes(address: u32, bytes: &[u8], frame: u64) -> u64 {
+    let size = bytes.len() as u32;
     struct Entry {
         version: u64,
         hash: u64,
@@ -293,12 +305,6 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
     const CALM: u64 = 300;
     static NEXT: AtomicU64 = AtomicU64::new(1);
     static T: OnceLock<Mutex<FastMap<(u32, u32), Entry>>> = OnceLock::new();
-    let Some(mem) = GUEST.get() else {
-        return 0;
-    };
-    let Some(bytes) = mem.slice(address, size) else {
-        return 0;
-    };
     let mut t = T
         .get_or_init(|| Mutex::new(FastMap::default()))
         .lock()
@@ -329,17 +335,12 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
         return e.version;
     }
     let version = NEXT.fetch_add(1, Ordering::Relaxed);
-    // No full hash on first sight: a scene change brings dozens of new
-    // textures at once, and hashing each one here (under the lock, on the
-    // caller's thread) cost ~18 ms in one frame at song starts. The sample
-    // above already separates nearly any two pictures, and the full hash
-    // follows within `FULL_EVERY` frames by the jitter below — a content
-    // change before then still shows up as a sample change and hashes then.
+    let hash = divax_engine::fast_hash(bytes);
     t.insert(
         (address, size),
         Entry {
             version,
-            hash: 0,
+            hash,
             sample: sample_hash(bytes),
             frame,
             next_full: frame + 1 + jitter,
@@ -969,7 +970,7 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
         eprintln!("[gxm] cannot dump frame {index}: {e}");
     }
     strip_dof(&mut frame);
-    if let Some(recording) = c.recording.take() {
+    let pending_live = if let Some(recording) = c.recording.take() {
         let cap = &mut *c;
         let kept_bytes = &mut cap.kept_bytes;
         cap.kept.retain(|_, entry| {
@@ -1006,36 +1007,40 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
             data: recording.data,
             programs,
         };
-        if c.live.as_ref().is_some_and(|l| l.send(live).is_err()) {
-            c.live = None;
-        }
-    }
+        c.live.clone().map(|tx| (tx, live))
+    } else {
+        None
+    };
+    let mut wait = Vec::new();
     if direct() && c.live.is_some() {
         // Every frame goes to the renderer. Before the engine writes the next frame, the GPU
         // must be done with the frame whose buffers that one reuses ([`frames_ahead`]).
         c.in_flight.push_back(index);
-        let mut wait = Vec::new();
         while c.in_flight.len() > frames_ahead() {
             wait.extend(c.in_flight.pop_front());
         }
         c.recording = Some(Recording::default());
-        drop(c);
-        for p in wait {
-            wait_done(p);
-        }
-        return;
-    }
-    // Every frame is recorded, not only those the renderer asked for: a frame left out is never
-    // drawn, and what it draws off screen with it. The game draws some layers only when they
-    // change (a song's header, a menu's background), so a frame skipped there left the layer
-    // stale or empty: flicker, and white where it was shown. The renderer draws the frames it
-    // cannot show and presents the newest ([`request_live_min`] still counts what it asks).
-    if c.live.is_some() {
+    } else if c.live.is_some() {
+        // Every frame is recorded, not only those the renderer asked for: a frame left out is never
+        // drawn, and what it draws off screen with it. The game draws some layers only when they
+        // change (a song's header, a menu's background), so a frame skipped there left the layer
+        // stale or empty: flicker, and white where it was shown. Bounded `sync_channel` applies
+        // backpressure outside the capture lock instead of queueing stale frames to drop later.
+        //
         // `fetch_update`, not its newer name `try_update` (Rust 1.95): installs build with
         // Rust 1.88.
         #[allow(deprecated)]
         let _ = WANTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         c.recording = Some(Recording::default());
+    }
+    drop(c);
+    if let Some((tx, live)) = pending_live
+        && tx.send(live).is_err()
+    {
+        capture().live = None;
+    }
+    for p in wait {
+        wait_done(p);
     }
 }
 
@@ -1223,5 +1228,25 @@ mod tests {
         request_live_min(2);
         assert_eq!(WANTED.load(Ordering::Acquire), 2);
         WANTED.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn texture_version_is_stable_and_frames_ahead_protects_three_slot_ring() {
+        if std::env::var_os("DIVAX_FRAMES_AHEAD").is_none() {
+            assert_eq!(frames_ahead(), 2);
+        }
+        let bytes = [0x5Au8; 4096];
+        let v0 = texture_version_for_bytes(0x9000_1234, &bytes, 1);
+        for f in 2..=120 {
+            assert_eq!(
+                texture_version_for_bytes(0x9000_1234, &bytes, f),
+                v0,
+                "version bumped spuriously at frame {f}"
+            );
+        }
+        let mut modified = bytes;
+        modified[2048] ^= 0xFF;
+        let v1 = texture_version_for_bytes(0x9000_1234, &modified, 121);
+        assert_ne!(v1, v0);
     }
 }

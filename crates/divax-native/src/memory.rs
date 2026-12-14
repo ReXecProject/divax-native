@@ -125,8 +125,8 @@ fn name_at(mem: &GuestMemory, ptr: u32) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// `SceUID sceKernelAllocMemBlock(name, type, size, opt)`. Size and alignment rules as Vita3K's
-/// SceSysmem: the size is a multiple of 4 KiB (256 KiB for CDRAM, 1 MiB for physically
+/// `SceUID sceKernelAllocMemBlock(name, type, size, opt)`. Size and alignment follow PS Vita
+/// SceSysmem rules: the size is a multiple of 4 KiB (256 KiB for CDRAM, 1 MiB for physically
 /// contiguous memory), and the options may raise the alignment. The block reads as zero.
 pub fn alloc(mem: &mut GuestMemory, name: u32, kind: u32, size: u32, opt: u32) -> u32 {
     if name == 0 {
@@ -246,8 +246,11 @@ mod tests {
     use super::*;
     use crate::guest::r32;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn blocks_are_aligned_zeroed_found_and_freed() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The whole block range is backed (lazily, by the host's zeroed pages).
         let mut mem = GuestMemory::new((START + range_size()) as usize).unwrap();
         // A name and an options block asking for 64 KiB alignment.
@@ -317,6 +320,7 @@ mod tests {
 
     #[test]
     fn a_block_bigger_than_the_old_range_fits_when_the_budget_allows() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if range_size() <= 0x3200_0000 {
             return; // small machine: the old range is the budget
         }

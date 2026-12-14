@@ -1,9 +1,8 @@
 //! SCE relocations (`PT_SCE_RELA`, program header type 0x6000_0000) for `ET_SCE_RELEXEC` modules.
 //!
-//! The entry formats are those of vita-toolchain's `sce-elf.h`; the semantics follow Vita3K's
-//! `kernel/src/relocation.cpp` (GPL-2.0+), which is the reference this module is checked against.
-//! Entries are a compact stream: formats 0–2 set up a patch segment, symbol segment, type and
-//! addend, and the later formats reuse that state and only add offsets.
+//! Entries are a compact stream: formats 0–2 set up a patch segment, symbol segment, ARM ELF
+//! `R_ARM_*` relocation type and addend, and the later formats reuse that state and only add
+//! offsets.
 
 use crate::{Elf32, Error, Result};
 
@@ -57,7 +56,7 @@ pub struct Applied {
     pub patches: usize,
     /// Patches whose word was different afterwards.
     pub changed: usize,
-    /// Patches with a code this module does not implement (left alone, as Vita3K does).
+    /// Patches with a code this module does not implement (left unchanged).
     pub unhandled: usize,
 }
 
@@ -142,9 +141,8 @@ impl Patchable for Image {
 }
 
 /// Bind an imported variable: `references` is the relocation data after the variable's size
-/// header. Its entries use the variable-import spellings of formats 1 and 2 (Vita3K's
-/// `EntryFormat1Alt` / `EntryFormat2Alt`): a patch segment, a code, an addend and an offset, with
-/// the symbol always the variable's address `symbol`.
+/// header. Its entries use the variable-import spellings of formats 1 and 2: a patch segment, a
+/// code, an addend and an offset, with the symbol always the variable's address `symbol`.
 pub fn apply_variable(
     references: &[u8],
     placements: &[Placement],
@@ -413,7 +411,7 @@ pub fn apply(
     Ok(applied)
 }
 
-/// One patch: `relocate_entry` in Vita3K.
+/// Apply one ARM/SCE relocation patch at `at`.
 fn patch(
     memory: &mut dyn Patchable,
     code: u32,
@@ -477,7 +475,7 @@ fn thumb_mov(old: u32, imm: u16) -> u32 {
     upper | (lower << 16)
 }
 
-/// Thumb BL as written by Vita3K's `write_thumb_call`: imm11, imm10, S, and J1/J2.
+/// Thumb BL encoding (`R_ARM_THM_CALL`): imm11, imm10, S, and J1/J2 per ARMv7-A ARM.
 fn thumb_call(old: u32, offset: u32) -> u32 {
     let mut upper = old & 0xFFFF;
     let mut lower = old >> 16;

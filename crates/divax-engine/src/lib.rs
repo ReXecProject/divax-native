@@ -14,6 +14,7 @@ pub mod msl;
 pub mod png;
 pub mod raster;
 pub mod screen;
+pub use screen::Overlay;
 pub mod shader_cache;
 pub mod stream;
 pub mod texture;
@@ -47,70 +48,7 @@ pub fn texture_budget_bytes() -> usize {
 /// device-scaled budgets (texture cache here, guest memory pools in
 /// `divax_native::memory`).
 pub fn system_memory_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(kib * 1024);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn sysctlbyname(
-                name: *const std::ffi::c_char,
-                oldp: *mut std::ffi::c_void,
-                oldlenp: *mut usize,
-                newp: *const std::ffi::c_void,
-                oldlenp: *mut usize,
-            ) -> std::ffi::c_int;
-        }
-        let mut bytes: u64 = 0;
-        let mut len = std::mem::size_of_val(&bytes);
-        let ok = unsafe {
-            sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&raw mut bytes).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            ) == 0
-        };
-        return ok.then_some(bytes);
-    }
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-        }
-        #[repr(C)]
-        struct MemoryStatusEx {
-            length: u32,
-            memory_load: u32,
-            total_phys: u64,
-            avail_phys: u64,
-            total_page_file: u64,
-            avail_page_file: u64,
-            total_virtual: u64,
-            avail_virtual: u64,
-            avail_extended_virtual: u64,
-        }
-        let mut status = MemoryStatusEx {
-            length: std::mem::size_of::<MemoryStatusEx>() as u32,
-            memory_load: 0,
-            total_phys: 0,
-            avail_phys: 0,
-            total_page_file: 0,
-            avail_page_file: 0,
-            total_virtual: 0,
-            avail_virtual: 0,
-            avail_extended_virtual: 0,
-        };
-        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) != 0 };
-        return ok.then_some(status.total_phys);
-    }
-    #[allow(unreachable_code)]
-    None
+    divax_platform::total_memory()
 }
 
 /// FNV-1a over bytes: stable identities for programs and dumped data.

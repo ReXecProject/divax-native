@@ -270,7 +270,14 @@ pub fn np_id(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-/// `sceNpManagerGetChatRestrictionFlag(int *)` and `GetContentRatingFlag(int *, int *age)`:
+/// `sceAppUtilSystemParamGetString(paramId, buf, bufSize)`: writes an empty NUL-terminated string.
+pub fn app_util_system_param_get_string(c: &mut Cpu, m: &mut GuestMemory) {
+    let (buf, buf_size) = (c.r[1], c.r[2]);
+    if buf != 0 && buf_size > 0 {
+        let _ = m.write_u8(buf, 0);
+    }
+    c.r[0] = 0;
+}
 /// no restriction.
 pub fn np_no_restriction(c: &mut Cpu, m: &mut GuestMemory) {
     for p in [c.r[0], c.r[1]] {

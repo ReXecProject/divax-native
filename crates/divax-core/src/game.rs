@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(
             check_identity(
                 "PCSB01007",
-                "EP0177-PCSB01007_00-PJDX393MAJITENSI",
+                "EP0177-PCSB01007_00-SAMPLECONTENTID0",
                 "1.00",
                 false
             ),
@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(
             check_identity(
                 "PCSB00554",
-                "EP0177-PCSB00554_00-PJDF2MOMJTNSDAYO",
+                "EP0177-PCSB00554_00-SAMPLECONTENTID1",
                 "1.00",
                 false
             ),

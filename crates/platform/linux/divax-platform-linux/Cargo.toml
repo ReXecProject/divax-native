@@ -1,0 +1,11 @@
+[package]
+name = "divax-platform-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Linux/Android platform services for DivaX Native's boot layer: CLOCK_MONOTONIC, nice levels, timer slack."
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

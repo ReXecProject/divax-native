@@ -1,8 +1,7 @@
 //! Gamepads, read natively, for the game and for the launcher's Controls page. Each operating
-//! system has its own module: `macos.rs` (Apple's GameController framework), `linux.rs` (the
-//! kernel's evdev devices, including Steam Deck), `windows.rs` (desktop: XInput + HID via WinRT
-//! `RawGameController`; Xbox One UWP: dedicated `Windows.Gaming.Input.Gamepad`), and `android.rs`
-//! (the activity's input events).
+//! system has its own backend crate under `crates/platform/<os>/divax-input-<os>`: Apple's
+//! GameController framework on macOS, evdev on Linux, XInput + WinRT on Windows/Xbox UWP, and
+//! Android's input queue.
 //!
 //! A controller's face buttons are first put in PlayStation positions:
 //! - south → `south` (Cross), east → `east` (Circle), west → `west` (Square), north → `north`
@@ -19,136 +18,11 @@
 //! Controllers also vibrate: [`haptics`].
 
 use divax_core::GamepadLayout;
-use divax_core::bindings::PadFamily;
-
-/// How a controller's face buttons map onto PlayStation positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerKind {
-    PlayStation,
-    Xbox,
-    SwitchPositional,
-    SwitchLabelled,
-}
-
-impl ControllerKind {
-    pub fn family(self) -> PadFamily {
-        match self {
-            Self::PlayStation => PadFamily::PlayStation,
-            Self::Xbox => PadFamily::Xbox,
-            Self::SwitchPositional | Self::SwitchLabelled => PadFamily::Switch,
-        }
-    }
-}
-
-/// One controller's state, as the framework reports it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct RawGamepad {
-    pub a: bool,
-    pub b: bool,
-    pub x: bool,
-    pub y: bool,
-    pub up: bool,
-    pub down: bool,
-    pub left: bool,
-    pub right: bool,
-    pub left_shoulder: bool,
-    pub right_shoulder: bool,
-    pub left_trigger: f32,
-    pub right_trigger: f32,
-    pub menu: bool,
-    pub options: bool,
-    pub left_stick_btn: bool,
-    pub right_stick_btn: bool,
-    pub touchpad_btn: bool,
-    pub lx: f32,
-    pub ly: f32,
-    pub rx: f32,
-    pub ry: f32,
-}
-
-/// A connected controller.
-#[derive(Debug, Clone)]
-pub struct Controller {
-    pub name: String,
-    pub kind: ControllerKind,
-    pub raw: RawGamepad,
-    /// Which one it is to the system's backend (stable while it stays connected).
-    pub id: u64,
-    /// The on-screen controls (Android): vibration comes from the device itself.
-    pub touch: bool,
-}
+pub use divax_input_core::{
+    Controller, ControllerKind, RawGamepad, detect_kind, pressed_inputs,
+};
 
 pub mod haptics;
-
-/// Which way `layout` says to read a controller called `vendor`.
-pub fn detect_kind(
-    layout: GamepadLayout,
-    vendor: Option<&str>,
-    button_a_symbol: Option<&str>,
-) -> ControllerKind {
-    match layout {
-        GamepadLayout::PlayStation => ControllerKind::PlayStation,
-        GamepadLayout::Xbox => ControllerKind::Xbox,
-        GamepadLayout::Switch => ControllerKind::SwitchLabelled,
-        GamepadLayout::Auto => {
-            if button_a_symbol.is_some_and(|s| s.eq_ignore_ascii_case("b.circle")) {
-                return ControllerKind::SwitchPositional;
-            }
-            let lower = vendor.unwrap_or_default().to_ascii_lowercase();
-            if lower.contains("sony")
-                || lower.contains("dualshock")
-                || lower.contains("dualsense")
-                || lower.contains("playstation")
-                || lower.contains("ps4")
-                || lower.contains("ps5")
-                || lower.contains("ps3")
-            {
-                ControllerKind::PlayStation
-            } else if lower.contains("nintendo")
-                || lower.contains("switch")
-                || lower.contains("joy-con")
-                || lower.contains("pro controller")
-            {
-                ControllerKind::SwitchLabelled
-            } else {
-                ControllerKind::Xbox
-            }
-        }
-    }
-}
-
-/// A trigger counts as pressed past this much travel.
-const TRIGGER: f32 = 0.15;
-
-/// The positional inputs (see [`divax_core::bindings::GAMEPAD_INPUTS`]) held on `raw`.
-pub fn pressed_inputs(raw: &RawGamepad, kind: ControllerKind) -> Vec<&'static str> {
-    let (south, east, west, north) = match kind {
-        ControllerKind::SwitchLabelled => (raw.b, raw.a, raw.y, raw.x),
-        _ => (raw.a, raw.b, raw.x, raw.y),
-    };
-    [
-        (south, "south"),
-        (east, "east"),
-        (west, "west"),
-        (north, "north"),
-        (raw.up, "dpad-up"),
-        (raw.down, "dpad-down"),
-        (raw.left, "dpad-left"),
-        (raw.right, "dpad-right"),
-        (raw.left_shoulder, "l1"),
-        (raw.right_shoulder, "r1"),
-        (raw.left_trigger > TRIGGER, "l2"),
-        (raw.right_trigger > TRIGGER, "r2"),
-        (raw.left_stick_btn, "l3"),
-        (raw.right_stick_btn, "r3"),
-        (raw.menu, "menu"),
-        (raw.options, "options"),
-        (raw.touchpad_btn, "touchpad"),
-    ]
-    .into_iter()
-    .filter_map(|(on, name)| on.then_some(name))
-    .collect()
-}
 
 fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
     let dz = deadzone.clamp(0.0, 0.95);
@@ -192,21 +66,25 @@ pub fn controllers(layout: GamepadLayout) -> Vec<Controller> {
     os::controllers(layout)
 }
 
-#[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(target_os = "linux", path = "linux.rs")]
-#[cfg_attr(target_os = "android", path = "android.rs")]
-#[cfg_attr(windows, path = "windows.rs")]
-mod os;
+#[cfg(target_os = "macos")]
+use divax_input_macos as os;
+#[cfg(target_os = "linux")]
+use divax_input_linux as os;
+#[cfg(target_os = "android")]
+use divax_input_android as os;
+#[cfg(windows)]
+use divax_input_windows as os;
 
 /// Android's controllers come from the activity's input queue: the game window feeds them here.
 #[cfg(target_os = "android")]
 pub mod android {
-    pub use super::os::{AXES, device_name, forget, key, motion, set_touch};
+    pub use divax_input_android::{AXES, device_name, forget, key, motion, set_touch};
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use divax_core::bindings::PadFamily;
 
     fn held(raw: RawGamepad, kind: ControllerKind) -> Vec<&'static str> {
         pressed_inputs(&raw, kind)

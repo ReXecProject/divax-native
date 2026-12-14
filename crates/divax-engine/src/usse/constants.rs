@@ -1,5 +1,5 @@
 //! PowerVR SGX543 USSE hardware constant bank (`c0`..`c63`): IEEE-754 F32 and F16 hardware
-//! scalar constants documented for the USSE ISA and cross-checked against Vita3K (GPL-2.0).
+//! scalar constants documented for the PowerVR USSE ISA.
 //! F32 constants are raw IEEE-754 bit patterns: channel y reads [`F32_Y`], every other channel
 //! reads [`F32_X`]. F16 constants have one table per channel.
 

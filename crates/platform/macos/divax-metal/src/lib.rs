@@ -9,6 +9,8 @@ mod renderer;
 pub use divax_engine::shader_cache;
 
 #[cfg(target_os = "macos")]
+pub use divax_engine::Overlay;
+#[cfg(target_os = "macos")]
 pub use layer::{WindowLayer, on_presented, present_latency, stay_awake};
 #[cfg(target_os = "macos")]
 pub use renderer::{Outcome, Renderer};

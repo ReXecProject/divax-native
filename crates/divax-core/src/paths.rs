@@ -4,6 +4,7 @@
 //! DivaX/
 //!   Saves/         the game's save data (savedata0:)
 //!   Backups/       save backups, one folder per backup
+//!   Mods/          installed mods, custom songs, and Rust SDK plugins
 //!   Game/          the installed game and its native program
 //!   Toolchain/     what the installer needs and downloads (Rust)
 //!   Logs/          one log per install and per game session
@@ -40,6 +41,8 @@ pub struct Paths {
     pub builds: PathBuf,
     /// Logs, one file per run.
     pub logs: PathBuf,
+    /// Installed mods, custom songs (WAV/FLAC/Opus), and Rust plugins.
+    pub mods: PathBuf,
 }
 
 impl Paths {
@@ -76,6 +79,7 @@ impl Paths {
             backups: root.join("Backups"),
             builds: root.join(".build"),
             logs: root.join("Logs"),
+            mods: root.join("Mods"),
             root,
         }
     }
@@ -90,6 +94,7 @@ impl Paths {
             &self.backups,
             &self.builds,
             &self.logs,
+            &self.mods,
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -205,23 +210,7 @@ fn remove_empty(dir: &Path) -> bool {
 }
 
 fn default_root() -> PathBuf {
-    if cfg!(target_os = "macos")
-        && let Some(home) = env::var_os("HOME")
-    {
-        return PathBuf::from(home).join("Library/Application Support/DivaX");
-    }
-    if cfg!(target_os = "windows")
-        && let Some(appdata) = env::var_os("LOCALAPPDATA")
-    {
-        return PathBuf::from(appdata).join("DivaX");
-    }
-    if let Some(data_home) = env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(data_home).join("divax");
-    }
-    if let Some(home) = env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/share/divax");
-    }
-    PathBuf::from("divax-data")
+    divax_platform::default_data_dir()
 }
 
 #[cfg(test)]

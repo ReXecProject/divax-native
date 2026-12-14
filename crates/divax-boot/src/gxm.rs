@@ -3,7 +3,7 @@
 //! This layer keeps the state the GXM API defines — initialisation, mapped memory, contexts, the
 //! shader patcher and its programs, render targets, the display queue — and answers queries about
 //! programs from the GXP binaries themselves. The engine's graphics device (`divax_native::gfx`)
-//! draws through the renderer's frontend, which this module installs. Semantics and error codes follow Vita3K's `modules/SceGxm`.
+//! draws through the renderer's frontend, which this module installs, matching SceGxm ABI semantics and error codes.
 
 use crate::runtime::guest_call;
 pub use divax_native::gfx::Object;
@@ -60,6 +60,9 @@ pub struct Gxm {
     /// The display queue, once started.
     pub display: Option<std::sync::mpsc::Sender<u32>>,
     pub display_pending: u32,
+    /// Pre-allocated ring of callback payload buffers so `present` never leaks driver RAM.
+    pub display_slots: Vec<u32>,
+    pub display_slot_size: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -216,7 +219,7 @@ pub(crate) fn map_memory_at(base: u32, size: u32) -> u32 {
     if base == 0 {
         return SCE_GXM_ERROR_INVALID_POINTER;
     }
-    // 4 KiB granularity, as Vita3K: round the range out to whole pages.
+    // 4 KiB page granularity: round the range out to whole pages.
     let start = base & !0xFFF;
     let end = (base + size + 0xFFF) & !0xFFF;
     gxm().mapped.insert(start, end - start);
@@ -1190,7 +1193,19 @@ pub(crate) fn present(mem: &mut GuestMemory, old: u32, new: u32, data: u32) -> u
         };
         crate::capture::end_frame(index, shown);
     }
-    let copy = driver_alloc(size.max(4));
+    let slot_count = (max_pending as usize + 1).max(2);
+    let need_bytes = size.max(4);
+    let slot_index = {
+        let mut g = gxm();
+        if g.display_slots.len() < slot_count || g.display_slot_size < need_bytes {
+            let new_size = g.display_slot_size.max(need_bytes);
+            g.display_slots = (0..slot_count).map(|_| driver_alloc(new_size)).collect();
+            g.display_slot_size = new_size;
+        }
+        let idx = ((g.frames_queued + u64::from(g.display_pending)) as usize) % g.display_slots.len();
+        (g.display_slots[idx], idx)
+    };
+    let copy = slot_index.0;
     if size != 0 {
         let bytes = mem.read_bytes(data, size).unwrap_or_default();
         let _ = mem.write_bytes(copy, &bytes);

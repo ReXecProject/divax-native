@@ -1,6 +1,6 @@
 //! Plays 16-bit PCM on the host's sound device. Each operating system has its own backend
-//! module: `macos.rs` (a Core Audio output unit), `linux.rs` (ALSA, which PipeWire and
-//! PulseAudio also serve) and `windows.rs` (not written yet: no sound).
+//! crate under `crates/platform/<os>/divax-audio-<os>`: Core Audio on macOS, ALSA (which PipeWire
+//! and PulseAudio also serve) on Linux, WASAPI on Windows, and AAudio on Android.
 //!
 //! The game's audio thread pushes into a lock-free single-producer, single-consumer ring. The
 //! device's real-time thread pulls exactly what each hardware cycle needs, in its render
@@ -14,11 +14,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-#[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(target_os = "linux", path = "linux.rs")]
-#[cfg_attr(target_os = "android", path = "android.rs")]
-#[cfg_attr(windows, path = "windows.rs")]
-mod os;
+#[cfg(target_os = "macos")]
+use divax_audio_macos as os;
+#[cfg(target_os = "linux")]
+use divax_audio_linux as os;
+#[cfg(target_os = "android")]
+use divax_audio_android as os;
+#[cfg(windows)]
+use divax_audio_windows as os;
 
 /// Samples (not frames) the ring holds: about 0.68 s of 48 kHz stereo.
 const CAPACITY: usize = 1 << 15;
@@ -197,8 +200,16 @@ impl Output {
     /// A stream of interleaved samples, or `None` without a sound device.
     pub fn open(rate: u32, channels: usize) -> Option<Self> {
         let ring = Arc::new(Ring::new());
+        let fill: os::FillFn = Arc::new({
+            let ring = ring.clone();
+            move |out, ch| ring.fill(out, ch)
+        });
+        let queued: os::QueuedFn = Arc::new({
+            let ring = ring.clone();
+            move || ring.queued()
+        });
         Some(Self {
-            device: os::Device::start(ring.clone(), rate, channels)?,
+            device: os::Device::start(fill, queued, rate, channels)?,
             channels,
             ring,
         })

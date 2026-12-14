@@ -462,11 +462,27 @@ unsafe fn mix_f32_to_i16_sse41(flat: &[f32], out: &mut Vec<i16>) -> usize {
     i
 }
 
+static MOD_AUDIO_HOOK: std::sync::OnceLock<fn(&mut [i16], usize)> =
+    std::sync::OnceLock::new();
+
+/// Register an external 48 kHz interleaved audio mixer hook (used by `divax-sdk` for custom songs
+/// and mod audio playback).
+pub fn set_mod_audio_hook(f: fn(&mut [i16], usize)) {
+    let _ = MOD_AUDIO_HOOK.set(f);
+}
+
+pub(crate) fn mix_mod_audio(pcm: &mut [i16], channels: usize) {
+    if let Some(hook) = MOD_AUDIO_HOOK.get() {
+        hook(pcm, channels);
+    }
+}
+
 /// Convert stereo `f32` samples (`[-1.0, 1.0]`) into interleaved `i16` PCM in `out`.
 pub(crate) fn mix_f32_to_i16(samples: &[[f32; 2]], out: &mut Vec<i16>) {
     let flat = samples.as_flattened();
     out.clear();
     out.reserve(flat.len());
+    #[allow(unused_mut)]
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
     {
@@ -499,6 +515,7 @@ fn output(samples: &[[f32; 2]], pcm: &mut Vec<i16>) {
     };
     // The lock is not held while waiting: the game's threads start and stop voices meanwhile.
     drop(x);
+    mix_mod_audio(pcm, 2);
     out.push(pcm);
     // One hardware cycle plus ~5 ms queued, never less than ~12.5 ms. The device wakes this
     // thread each time it takes a cycle, so the next update starts as soon as there is room.
@@ -1231,7 +1248,7 @@ pub(crate) fn hevag(f: &[u8], history: &mut [i32; 4], out: &mut [i16; 28]) {
     }
 }
 
-/// HEVAG's predictors (vgmstream / Vita3K): four coefficients over the last four samples.
+/// Standard PS Vita HEVAG 4-tap Q13 IIR ADPCM predictor coefficients over the last four samples.
 const HEVAG: [[i16; 4]; 128] = [
     [0, 0, 0, 0],
     [7680, 0, 0, 0],

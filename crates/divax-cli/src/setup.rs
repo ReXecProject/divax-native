@@ -128,7 +128,7 @@ fn install_build_tools() -> Result<(), String> {
     let paths = Paths::resolve();
     let installer = paths.components.join("vs_BuildTools.exe");
     progress(0, 0.05, "downloading Microsoft's C++ build tools installer");
-    download(URL, &installer).map_err(|e| format!("{e} {manual}"))?;
+    toolchain::download(URL, &installer).map_err(|e| format!("{e} {manual}"))?;
     progress(
         0,
         0.15,
@@ -203,8 +203,8 @@ fn rust(paths: &Paths) -> Result<Toolchain, String> {
     let dir = &paths.components;
     let init = dir.join(exe);
     progress(1, 0.02, "downloading rustup");
-    download(&url, &init)?;
-    let published = download_text(&format!("{url}.sha256"))?;
+    toolchain::download(&url, &init)?;
+    let published = toolchain::download_text(&format!("{url}.sha256"))?;
     let expected = published
         .split_whitespace()
         .next()
@@ -357,43 +357,8 @@ fn crates(paths: &Paths, rust: &Toolchain, runtime: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// `curl`: every Mac has it at `/usr/bin/curl`; on Linux, wherever the PATH has it.
-fn curl() -> Command {
-    if cfg!(target_os = "macos") {
-        Command::new("/usr/bin/curl")
-    } else {
-        let mut command = Command::new("curl");
-        command.env("PATH", toolchain::search_path(None));
-        command
-    }
-}
-
-/// `curl` to a file.
-pub(crate) fn download(url: &str, to: &Path) -> Result<(), String> {
-    let status = curl()
-        .args(["-fsSL", "--retry", "3", "-o"])
-        .arg(to)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("Could not start curl: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Could not download {url} (is the computer online?)."))
-    }
-}
-
-pub(crate) fn download_text(url: &str) -> Result<String, String> {
-    let out = curl()
-        .args(["-fsSL", "--retry", "3", url])
-        .output()
-        .map_err(|e| format!("Could not start curl: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!("Could not download {url} (is the computer online?)."))
-    }
-}
+// Downloads live in `divax_core::toolchain` (`download`/`download_text`), shared with
+// the platform package crates.
 
 /// This computer's target triple: only its crates are fetched.
 fn host_target() -> &'static str {

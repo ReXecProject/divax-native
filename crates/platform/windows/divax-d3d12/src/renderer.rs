@@ -3186,6 +3186,8 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn set_overlay(&mut self, _overlay: Option<std::sync::Arc<divax_engine::Overlay>>) {}
+
     /// Show surface `address` in a window, its shape kept (a frame of its own).
     pub fn present(&mut self, address: u32, layer: &mut WindowLayer) -> Result<(), String> {
         let frame = Frame {

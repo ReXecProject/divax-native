@@ -117,6 +117,8 @@ impl WindowLayer {
         self.stale.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn set_scale_factor(&self, _scale: f64) {}
+
     pub fn set_vsync(&self, on: bool) {
         if self.vsync.swap(on, Ordering::Relaxed) != on {
             self.stale.fetch_add(1, Ordering::Relaxed);

@@ -19,6 +19,8 @@
 //! backends that do not time pulses themselves).
 
 use crate::Controller;
+pub use divax_input_core::Pulse;
+use divax_input_core::Target;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -142,25 +144,7 @@ impl Model {
 }
 
 /// Both motors' strengths (0–1) for `ms` milliseconds.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Pulse {
-    pub strong: f32,
-    pub weak: f32,
-    pub ms: u32,
-}
-
-impl Pulse {
-    fn silent(&self) -> bool {
-        (self.strong <= 0.0 && self.weak <= 0.0) || self.ms == 0
-    }
-}
-
-/// Where a pulse goes: a backend's handle for the controller, or the device itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Target {
-    pub id: u64,
-    pub touch: bool,
-}
+// (`Pulse` and `Target` now live in `divax-input-core`.)
 
 struct Worker {
     send: Sender<(Target, Pulse)>,

@@ -15,11 +15,14 @@ name = "divaxctl"
 path = "src/main.rs"
 
 [features]
-default = ["android-package", "xbone-package", "game-divax"]
-# `divaxctl install --android`: the APK writer. The games themselves build without it.
-android-package = ["dep:p256", "dep:rand_core"]
-# `divaxctl install --xbone`: the Xbox One UWP MSIX builder & signer.
-xbone-package = []
+default = ["android-package", "windows-package", "xbone-package", "game-divax"]
+# `divaxctl install --android`: the APK writer (its own crate under `crates/platform/android`).
+# The games themselves build without the packaging crates.
+android-package = ["dep:divax-android-package"]
+# `divaxctl install --xbone`: the Xbox One UWP MSIX builder & signer (`crates/platform/xbox`).
+xbone-package = ["dep:divax-xbone-package"]
+# `divaxctl install --windows`: cross-build a Windows .exe (`crates/platform/windows`).
+windows-package = ["dep:divax-windows-package"]
 # Link Project DIVA X (PCSB01007) native engine replacements by guest address.
 game-divax = ["divax-native/game-divax"]
 
@@ -35,15 +38,17 @@ divax-translate.workspace = true
 divax-engine.workspace = true
 divax-gpu.workspace = true
 divax-input.workspace = true
-divax-xbone.workspace = true
+divax-platform.workspace = true
+divax-sdk.workspace = true
 serde_json = "1"
 sha2.workspace = true
 toml.workspace = true
 # The game's icon, for its window.
 png = "0.18"
-# Signing Android packages (`apk.rs`).
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"], optional = true }
-rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+# Platform packaging, each in its own crate under `crates/platform/`.
+divax-android-package = { workspace = true, optional = true }
+divax-windows-package = { workspace = true, optional = true }
+divax-xbone-package = { workspace = true, optional = true }
 
 # Desktop & Android windowing (`winit` / `softbuffer`). Excluded on Xbox One UWP so desktop Win32
 # DLLs (`user32`, `gdi32`, `shell32`, `dwmapi`) are never linked into the AppContainer binary.
@@ -58,8 +63,10 @@ softbuffer.workspace = true
 sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
 divax-metal.workspace = true
+
+[target.'cfg(target_vendor = "uwp")'.dependencies]
+divax-xbone.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 divax-d3d12.workspace = true
@@ -70,13 +77,7 @@ winit = { workspace = true, features = ["x11", "wayland", "wayland-dlopen", "way
 softbuffer = { workspace = true, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 
 # Android: the game window is a NativeActivity (no Java), started by winit's Android backend.
+# The activity host itself (`android-activity`, raw handles, libc) lives in
+# `crates/platform/android/divax-android-game`.
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
-android-activity = { version = "0.6", features = ["native-activity"] }
-raw-window-handle = "0.6"
-libc = "0.2"
-# The loading screen's text, in the phone's own font (`loading.rs`).
-ab_glyph = "0.2"
-
-[dev-dependencies]
-ab_glyph = "0.2"

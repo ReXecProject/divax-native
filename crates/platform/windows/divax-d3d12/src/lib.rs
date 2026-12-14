@@ -62,6 +62,10 @@ mod dispatch {
             self.0.resize(width, height);
         }
 
+        pub fn set_scale_factor(&self, scale: f64) {
+            self.0.set_scale_factor(scale);
+        }
+
         pub fn set_vsync(&self, on: bool) {
             self.0.set_vsync(on);
         }
@@ -178,6 +182,10 @@ mod dispatch {
             self.0.forget_surfaces();
         }
 
+        pub fn set_overlay(&mut self, overlay: Option<std::sync::Arc<divax_engine::Overlay>>) {
+            self.0.set_overlay(overlay);
+        }
+
         pub fn max_units() -> u32 {
             renderer::Renderer::max_units()
         }
@@ -265,6 +273,8 @@ mod dispatch {
                 Self::D3d11(l) => l.resize(width, height),
             }
         }
+
+        pub fn set_scale_factor(&self, _scale: f64) {}
 
         pub fn set_vsync(&self, on: bool) {
             match self {
@@ -476,6 +486,13 @@ mod dispatch {
             match self {
                 Self::D3d12(r) => r.forget_surfaces(),
                 Self::D3d11(r) => r.forget_surfaces(),
+            }
+        }
+
+        pub fn set_overlay(&mut self, overlay: Option<std::sync::Arc<divax_engine::Overlay>>) {
+            match self {
+                Self::D3d12(r) => r.set_overlay(overlay),
+                Self::D3d11(r) => r.set_overlay(overlay),
             }
         }
 

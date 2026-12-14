@@ -1,7 +1,6 @@
-//! SceVideodec / SceAvcdec on the host, following Vita3K's `modules/SceVideodec`: decoders are
-//! created and sized exactly as there, and every access unit given to `sceAvcdecDecode` is decoded
-//! by the platform's decoder (VideoToolbox on macOS, libavcodec on Linux; black frames where
-//! there is none) at the stream's size.
+//! SceVideodec / SceAvcdec on the host: decoders are created and sized per the SceVideodec ABI,
+//! and every access unit given to `sceAvcdecDecode` is decoded by the platform's decoder
+//! (VideoToolbox on macOS, libavcodec on Linux; black frames where there is none) at the stream's size.
 
 use divax_rt::GuestMemory;
 use std::collections::HashMap;
@@ -38,17 +37,9 @@ const PIC_PTS: u32 = 92;
 const AU_ES_BUF: u32 = 16;
 const AU_ES_SIZE: u32 = 20;
 
-#[derive(Clone)]
-pub(crate) struct DecodedFrame {
-    width: u32,
-    height: u32,
-    y_plane: Vec<u8>,
-    uv_plane: Vec<u8>,
-    pts: (u32, u32),
-    /// A picture left on the GPU (its planes above are empty).
-    #[cfg(target_os = "linux")]
-    gpu: Option<host::GpuPicture>,
-}
+/// One decoded picture, from the platform decoder (`divax-video`).
+use divax_video::DecodedFrame;
+pub(crate) use divax_video::parse_annex_b;
 
 struct Decoder {
     width: u32,
@@ -83,46 +74,25 @@ fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Split an Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into raw NAL units.
-pub(crate) fn parse_annex_b(es: &[u8]) -> Vec<&[u8]> {
-    let mut nals = Vec::new();
-    let mut i = 0;
-    let mut nal_start: Option<usize> = None;
-    while i < es.len() {
-        let sc_len = if es[i..].starts_with(&[0, 0, 0, 1]) {
-            4
-        } else if es[i..].starts_with(&[0, 0, 1]) {
-            3
-        } else {
-            0
-        };
-        if sc_len > 0 {
-            if let Some(start) = nal_start
-                && start < i
-            {
-                nals.push(&es[start..i]);
-            }
-            i += sc_len;
-            nal_start = Some(i);
-        } else {
-            i += 1;
-        }
-    }
-    if let Some(start) = nal_start
-        && start < es.len()
-    {
-        nals.push(&es[start..]);
-    }
-    nals
+/// The platform's H.264 decoder, from its own crate under
+/// `crates/platform/<os>/divax-video-<os>`: VideoToolbox on macOS, libavcodec
+/// on Linux, Media Foundation on Windows, MediaCodec on Android.
+#[cfg(target_os = "macos")]
+mod host {
+    pub use divax_video_macos::HostDecoder;
 }
-
-/// The platform's H.264 decoder: `video/macos.rs` (VideoToolbox), `video/linux.rs` (libavcodec)
-/// or `video/windows.rs` (not written yet: black pictures).
-#[cfg_attr(target_os = "macos", path = "video/macos.rs")]
-#[cfg_attr(target_os = "linux", path = "video/linux.rs")]
-#[cfg_attr(target_os = "android", path = "video/android.rs")]
-#[cfg_attr(windows, path = "video/windows.rs")]
-mod host;
+#[cfg(target_os = "linux")]
+mod host {
+    pub use divax_video_linux::HostDecoder;
+}
+#[cfg(target_os = "android")]
+mod host {
+    pub use divax_video_android::HostDecoder;
+}
+#[cfg(windows)]
+mod host {
+    pub use divax_video_windows::HostDecoder;
+}
 
 /// Bytes of one YUV 4:2:0 picture.
 fn picture_bytes(width: u32, height: u32) -> u32 {

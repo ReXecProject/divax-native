@@ -3,8 +3,7 @@
 //!
 //! The game leads the dialog step by step: it opens a dialog, waits until the person has
 //! answered (the *sub status* becomes finished), saves or loads, continues with the next
-//! message, and finishes. Behaviour follows Vita3K's `modules/SceCommonDialog` and
-//! `modules/SceAppUtil`.
+//! message, and finishes, matching the standard SceCommonDialog / SceAppUtil state machine.
 //!
 //! A front end that can show the dialog ([`attend`]) asks for what is open ([`prompt`]) and
 //! answers it ([`answer`]). Without one, questions are answered yes, a save goes to the slot the

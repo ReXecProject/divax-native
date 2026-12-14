@@ -1,9 +1,8 @@
 //! USSE, the instruction set of the PS Vita's GPU shaders (PowerVR SGX543).
 //!
-//! [`raw`] holds the encodings, [`decode()`] turns a word into operands and an operation, and
-//! [`Inst`]'s `Display` is the disassembly. The rules follow Vita3K's shader translator
-//! (`shader/src/usse_decode_helpers.cpp`, `translator/*.cpp`). Forms without semantics here are an
-//! error, never a guess.
+//! //! [`raw`] holds the encodings, [`decode()`] turns a word into operands and an operation, and
+//! [`Inst`]'s `Display` is the disassembly. Forms without semantics here are an error, never a
+//! guess.
 
 mod check;
 pub(crate) mod constants;

@@ -7,6 +7,11 @@ jobs=${JOBS:-$(sysctl -n hw.physicalcpu 2>/dev/null || echo 4)}
 command -v cargo >/dev/null 2>&1 || { echo "cargo not found: install Rust from https://rustup.rs" >&2; exit 1; }
 rust_ver=$(rustc --version | awk '{print $2}' | cut -d. -f1-2 | cut -d- -f1)
 awk -v v="$rust_ver" 'BEGIN { split(v, a, "."); if (a[1] < 1 || (a[1] == 1 && a[2] < 88)) { print "Rust " v " is too old (1.88+ needed): rustup update stable" > "/dev/stderr"; exit 1 } }'
+# macOS 26+ on Apple Silicon only: link against the macOS 26 SDK floor so binaries
+# carry a 26.0 minimum and new system APIs need no availability fallbacks.
+if [ "$(uname -m)" != "arm64" ]; then echo "Apple Silicon (arm64) build host required" >&2; exit 1; fi
+MACOSX_DEPLOYMENT_TARGET=26.0
+export MACOSX_DEPLOYMENT_TARGET
 cargo build --release --offline -j "$jobs" -p divax-ui -p divax-cli
 app="target/DivaX Native.app"
 rm -rf "$app"
@@ -46,7 +51,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

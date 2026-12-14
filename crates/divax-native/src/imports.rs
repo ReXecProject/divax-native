@@ -229,7 +229,8 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceTouchSetSamplingState" | "sceTouchEnableTouchForce" => crate::system::zero,
         "sceDisplayGetRefreshRate" => display_get_refresh_rate,
         "sceDisplaySetFrameBuf" => display_set_frame_buf,
-        "sceDisplayWaitVblankStart" | "sceDisplayWaitVblankStartMulti" => crate::device::g_81367230,
+        "sceDisplayWaitVblankStart" => crate::device::wait_vblank_start,
+        "sceDisplayWaitVblankStartMulti" => crate::device::g_81367230,
 
         // ── Video & Audio decoders ───────────────────────────────────────────────────────────────
         "sceVideodecInitLibrary" | "sceVideodecTermLibrary" => crate::device::g_814474e0,
@@ -264,6 +265,7 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceAppUtilSaveDataDataRemove" => crate::savedata::data_remove,
         "sceAppUtilDrmOpen" => crate::savedata::drm_open,
         "sceAppUtilDrmClose" => crate::savedata::drm_close,
+        "sceAppUtilSystemParamGetString" => crate::system::app_util_system_param_get_string,
         s if s.starts_with("sceAppUtil") => crate::savedata::accept,
 
         // ── JPEG & Photo export ──────────────────────────────────────────────────────────────────
@@ -407,7 +409,8 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceGxmTextureSetVAddrMode" => crate::gxm_hle::texture_set_v_addr,
         "sceGxmTextureSetLodBias" => crate::gxm_hle::texture_set_lod_bias,
         "sceGxmDisplayQueueAddEntry" => crate::gxm_hle::display_queue_add_entry,
-        "sceGxmDisplayQueueFinish" | "sceGxmFinish" | "sceGxmPadHeartbeat" => crate::setup::accepted,
+        "sceGxmDisplayQueueFinish" => crate::setup::display_finish,
+        "sceGxmFinish" | "sceGxmPadHeartbeat" => crate::setup::accepted,
         "sceGxmTransferCopy" => crate::transfer::copy,
         "sceGxmTransferFinish" => crate::transfer::finish,
 
@@ -440,7 +443,9 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceNgsPatchCreateRouting" => crate::ngs::patch_create_routing,
         "sceNgsPatchRemoveRouting" => crate::ngs::patch_remove_routing,
         "sceNgsPatchGetInfo" => crate::ngs::patch_get_info,
-        "sceNgsPatchSetVolumeMatrix" => crate::ngs::patch_set_volume_matrix,
+        "sceNgsVoicePatchSetVolumesMatrix" | "sceNgsPatchSetVolumeMatrix" => {
+            crate::ngs::patch_set_volume_matrix
+        }
         s if s.starts_with("sceNgs") => crate::system::zero,
 
         // ── Sysmodule, AppMgr, Trophies, NP, Net, HTTP, SSL, Camera, Motion, Smart ───────────────
@@ -454,12 +459,38 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceNpTrophySetupDialogGetStatus" => crate::system::trophy_dialog_status,
         "sceNpTrophySetupDialogGetResult" => crate::system::trophy_dialog_result,
         "sceNpTrophySetupDialogTerm" => crate::system::trophy_dialog_term,
-        "sceNpManagerGetAccountRegion" | "sceNpGetNpId" => crate::system::np_id,
+        "sceNpManagerGetAccountRegion" | "sceNpGetNpId" | "sceNpManagerGetNpId" => {
+            crate::system::np_id
+        }
+        "sceNpManagerGetChatRestrictionFlag" | "sceNpManagerGetContentRatingFlag" => {
+            crate::system::np_no_restriction
+        }
         "sceNpGetServiceState" => crate::system::np_service_state,
+        "sceNetCtlInetGetState" => crate::syslib::net_ctl_inet_state,
         "sceNetCheckDialogInit" => crate::syslib::net_check_init,
         "sceNetCheckDialogGetStatus" => crate::syslib::net_check_status,
         "sceNetCheckDialogGetResult" => crate::syslib::net_check_result,
         "sceNetCheckDialogTerm" => crate::syslib::net_check_term,
+        "sceNpTusInit"
+        | "sceNpTusTerm"
+        | "sceNpTusCreateTitleCtx"
+        | "sceNpTusDestroyTitleCtx"
+        | "sceNpTusCreateTransactionCtx"
+        | "sceNpTusDestroyTransactionCtx"
+        | "sceNpTusAbortTransaction"
+        | "sceNpTusGetData"
+        | "sceNpTusGetDataAsync"
+        | "sceNpTusSetData"
+        | "sceNpTusSetDataAsync"
+        | "sceNpTusGetMultiSlotDataStatus"
+        | "sceNpTusGetMultiSlotDataStatusAsync"
+        | "sceNpTusDeleteMultiSlotData"
+        | "sceNpTusPollAsync"
+        | "sceNpTusWaitAsync"
+        | "sceNpTusGetMultiSlotVariable"
+        | "sceNpTusSetMultiSlotVariable"
+        | "sceNpTusTryAndSetVariable"
+        | "sceNpTusAddAndGetVariable" => crate::syslib::tus_cross_save,
         "_sceAppMgrGetAppState" => app_mgr_get_app_state,
         s if s.starts_with("sceAppMgr")
             || s.starts_with("_sceAppMgr")

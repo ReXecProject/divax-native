@@ -1,0 +1,15 @@
+[package]
+name = "divax-video-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Linux H.264 decoding for DivaX Native: libavcodec (dlopen'd), hardware frames where available."
+
+[dependencies]
+divax-video.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+divax-engine.workspace = true
+libc = "0.2"

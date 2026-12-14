@@ -3307,7 +3307,7 @@ mod tests {
         for (i, op) in ops.iter().enumerate() {
             if let Some(text) = simd(op, i as u32) {
                 cases.push_str(&format!(
-                    "        ({op:?}, |c: &mut Cpu, b: *mut u8| {{ let _ = b; {text} }}),\n"
+                    "        ({op:?}, |c: &mut Cpu, b: *mut u8| unsafe {{ let _ = b; {text} }}),\n"
                 ));
             }
         }

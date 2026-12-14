@@ -2,31 +2,19 @@
 //! [`main_with`]) and the developer tools (code and shader commands). Each command reports what it
 //! actually did. DivaX never decrypts anything: `install` takes a folder the user already decrypted.
 
-#[cfg(feature = "android-package")]
-pub mod apk;
-#[cfg(feature = "android-package")]
-mod android_icon;
-#[cfg(feature = "android-package")]
-mod android_install;
-#[cfg(feature = "xbone-package")]
-mod xbone_install;
-mod windows_install;
-mod gamepad;
+// Platform packaging lives in its own crates (`crates/platform/android`,
+// `crates/platform/windows`, `crates/platform/xbox`); this crate only dispatches to them.
+/// Gamepad input for the window and the platform entry crates.
+pub mod gamepad;
 mod gpu;
 pub mod install;
+pub mod mods;
 mod recompile;
 pub mod setup;
-mod window;
-/// The game as an Android NativeActivity.
-#[cfg(target_os = "android")]
-pub mod android;
-/// The game as an Xbox One UWP `CoreApplication` (`xbone`).
-#[cfg(target_vendor = "uwp")]
-pub mod xbone;
-#[cfg(any(target_os = "android", test))]
-mod touch_controls;
-#[cfg(any(target_os = "android", test))]
-mod loading;
+/// The game window (desktop and Android share it; the Android and Xbox One
+/// entry points live in `crates/platform/android/divax-android-game` and
+/// `crates/platform/xbox/divax-xbone-game` and drive it through this API).
+pub mod window;
 
 use divax_core::toolchain::toml_string;
 use std::path::{Path, PathBuf};
@@ -45,7 +33,7 @@ static FUNCTIONS: std::sync::OnceLock<&'static [(u32, divax_rt::exec::GuestFn)]>
 /// Which supported game this process was built for.
 static ACTIVE_GAME: std::sync::OnceLock<GameId> = std::sync::OnceLock::new();
 
-pub(crate) fn set_active_game(game: GameId) {
+pub fn set_active_game(game: GameId) {
     let _ = ACTIVE_GAME.set(game);
     divax_rt::system::set_force_song_fps(game != GameId::DivaX);
 }
@@ -70,7 +58,7 @@ pub fn main_with_game(
 }
 
 /// Run one command line (`args` without the program's name), with `functions` as the game.
-pub(crate) fn command(
+pub fn command(
     functions: &'static [(u32, divax_rt::exec::GuestFn)],
     args: Vec<String>,
 ) -> ExitCode {
@@ -94,14 +82,15 @@ pub(crate) fn command(
         Some("recompile") => recompile_game(&args[1..]),
         #[cfg(feature = "android-package")]
         Some("install") if args.iter().any(|a| a == "--android") => {
-            android_install::command(&args[1..])
+            divax_android_package::command(&args[1..])
         }
         #[cfg(feature = "xbone-package")]
         Some("install") if args.iter().any(|a| a == "--xbone") => {
-            xbone_install::command(&args[1..])
+            divax_xbone_package::command(&args[1..])
         }
+        #[cfg(feature = "windows-package")]
         Some("install") if args.iter().any(|a| a == "--windows") => {
-            windows_install::command(&args[1..])
+            divax_windows_package::command(&args[1..])
         }
         Some("install") => install::command(&args[1..]),
         Some("setup") => setup::command(&args[1..]),
@@ -1543,11 +1532,28 @@ fn run_guest(args: &[String]) -> ExitCode {
     }));
     // The application tree and bundled modules: the options, else the environment; the memory card
     // lives in the data folder.
-    let saved = Settings::load(&Paths::resolve().config).unwrap_or_default();
+    let paths = Paths::resolve();
+    let saved = Settings::load(&paths.config).unwrap_or_default();
+    crate::mods::init(&paths, &saved.mods);
     let target_fps = options
         .fps
         .or_else(|| std::env::var("DIVAX_FPS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(saved.graphics.target_fps);
+    let target_fps = match active_game() {
+        GameId::DivaF if target_fps == 0 || target_fps > 60 => {
+            eprintln!(
+                "[display] Project DIVA F: capping guest rate to 60 FPS (character tick accumulator freezes above 60 FPS)"
+            );
+            60
+        }
+        GameId::DivaF2nd if target_fps == 0 => {
+            eprintln!(
+                "[display] Project DIVA F 2nd: using locked 120 FPS for unlimited mode (cached refresh rate)"
+            );
+            120
+        }
+        _ => target_fps,
+    };
     divax_boot::devices::set_target_fps(target_fps);
     let vsync = options
         .vsync
@@ -1625,16 +1631,9 @@ fn run_guest(args: &[String]) -> ExitCode {
     ExitCode::from(boot_guest(path, config))
 }
 
-/// Shader variants known to be drawn in the game (derived from play sessions: program hashes and
-/// pipeline state only, no game data). The cache compiles the ones whose programs it has.
-pub const SHADER_SEED: &str = include_str!("../shaders/PCSB01007.jsonl");
-
-/// Shader variants known to be drawn in the active game.
+/// Shader variants generated cleanly on-device from the user's installed game files.
 pub fn shader_seed() -> &'static str {
-    match active_game() {
-        GameId::DivaX => SHADER_SEED,
-        GameId::DivaF2nd | GameId::DivaF => "",
-    }
+    ""
 }
 
 /// The installed game's shader cache, unless `DIVAX_SHADER_CACHE=0`.

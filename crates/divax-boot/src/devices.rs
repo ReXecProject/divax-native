@@ -1,6 +1,6 @@
 //! The console's devices and services, on the host, for a headless run: no buttons pressed, no
 //! touches, the console at rest, audio paced (and played, in a window), display frames counted, dialogs that
-//! close at once, no network and no PSN sign-in. Structure sizes follow Vita3K.
+//! close at once, no network and no PSN sign-in, matching the SceCtrl/SceTouch/SceDisplay ABIs.
 
 use divax_native::guest::abi::write_u32;
 use divax_rt::{Cpu, GuestMemory};
@@ -347,12 +347,12 @@ const UNLIMITED_CAP: u32 = 480;
 
 /// Vertical blanks the game waits between two frames it shows: 1 for a game made for 60 FPS,
 /// 2 for one made for 30. A frame rate setting is a rate of the game's frames, so a vblank lasts
-/// `1 / (fps × this)` and the refresh rate the game is told is `fps × this`: a 60 FPS game is
-/// not run at 120 by a setting of 60. Starts at 1 (every supported game is a 60 FPS game:
-/// learning assumed 2 and, for games that pace by `sceDisplayWaitVblankStartMulti` counts
-/// the history never reaches, halved the 120/unlimited settings to 60 forever). Drops to 2
-/// only if 10 of the last 16 frames waited two vblanks without any waiting one.
-static VBLANKS_PER_FRAME: AtomicU32 = AtomicU32::new(1);
+/// `1 / (fps × this)` and the refresh rate the game is told is `fps × this`: every supported
+/// game is a 30 FPS Vita title calling `sceDisplayWaitVblankStartMulti(2)`, so starting at 2
+/// ensures games that cache `sceDisplayGetRefreshRate()` once on frame 1 (Project DIVA F and
+/// F 2nd) compute the true frame rate from the very first frame. Switches to 1 only if a pure
+/// one-vblank game runs at least 10 one-vblank frames in 16 with zero two-vblank frames.
+static VBLANKS_PER_FRAME: AtomicU32 = AtomicU32::new(2);
 /// Vblanks waited since the last frame was shown.
 static VBLANKS_SINCE_FRAME: AtomicU32 = AtomicU32::new(0);
 /// The last frames' vblank counts, four bits each (newest lowest).
@@ -364,9 +364,6 @@ pub fn vblanks_per_frame() -> u32 {
 }
 
 /// A frame was shown: the vblanks waited since the last one count toward the game's rhythm.
-/// Frames shown without a wait (a game that paces itself) say nothing. Starts at 1 (see
-/// [`VBLANKS_PER_FRAME`]): only a sustained run of two-vblank frames with no one-vblank
-/// frame in the last 16 — a 30 FPS game's rhythm — moves it to 2, once, for good.
 fn note_frame_vblanks() {
     let n = VBLANKS_SINCE_FRAME.swap(0, Ordering::Relaxed);
     if n == 0 {
@@ -375,14 +372,16 @@ fn note_frame_vblanks() {
     let n = u64::from(n.min(4));
     let history = (VBLANK_HISTORY.load(Ordering::Relaxed) << 4) | n;
     VBLANK_HISTORY.store(history, Ordering::Relaxed);
-    if VBLANKS_PER_FRAME.load(Ordering::Relaxed) != 1 {
-        return;
-    }
     let mut counts = [0u32; 5];
     for i in 0..16 {
         counts[((history >> (4 * i)) & 0xf) as usize] += 1;
     }
-    if counts[1] == 0 && counts[2] >= 10 {
+    let cur = VBLANKS_PER_FRAME.load(Ordering::Relaxed);
+    if cur == 2 && counts[2] == 0 && counts[1] >= 10 {
+        VBLANKS_PER_FRAME.store(1, Ordering::Relaxed);
+        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        eprintln!("[display] a 60 FPS game (one vblank a frame): frame rates follow it");
+    } else if cur == 1 && counts[1] == 0 && counts[2] >= 10 {
         VBLANKS_PER_FRAME.store(2, Ordering::Relaxed);
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         eprintln!("[display] a 30 FPS game (two vblanks a frame): frame rates follow it");
@@ -455,6 +454,17 @@ static VSYNC: AtomicBool = AtomicBool::new(false);
 /// (ns), measured from presented frames; 0 until known.
 static DISPLAY_VBLANK: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_PERIOD: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_OS_HZ: AtomicU32 = AtomicU32::new(0);
+
+/// Record the OS display refresh rate (Hz) so sub-refresh presentation bursts are filtered out.
+pub fn set_display_hz(hz: f32) {
+    let clamped = if (24.0..=480.0).contains(&hz) {
+        hz.round() as u32
+    } else {
+        0
+    };
+    DISPLAY_OS_HZ.store(clamped, Ordering::Relaxed);
+}
 
 /// Tell frame pacing whether VSync is on.
 pub fn set_vsync(on: bool) {
@@ -505,16 +515,22 @@ pub fn note_presented(media_seconds: f64) {
         .zip(h.shown.iter().skip(1))
         .map(|(a, b)| b.saturating_sub(*a))
         .collect();
+    let os_hz = DISPLAY_OS_HZ.load(Ordering::Relaxed);
+    let min_gap = if os_hz > 0 {
+        (1_000_000_000u64 / (u64::from(os_hz) + 4)).max(3_500_000)
+    } else {
+        3_500_000
+    };
     let mut usable: Vec<u64> = gaps
         .iter()
         .copied()
-        .filter(|g| (2_000_000..=50_000_000).contains(g))
+        .filter(|g| (min_gap..=50_000_000).contains(g))
         .collect();
-    if usable.len() < 8 {
+    if usable.len() < 16 {
         return;
     }
     usable.sort_unstable();
-    let coarse = usable[usable.len() / 4];
+    let coarse = usable[usable.len() / 2];
     // Whole refreshes in the span (a frame replaced in the queue shows up as a gap near 0).
     let refreshes: u64 = gaps.iter().map(|&g| (g + coarse / 2) / coarse).sum();
     let span = h.shown.back().copied().unwrap_or(0) - h.shown.front().copied().unwrap_or(0);
@@ -736,6 +752,7 @@ pub(crate) fn align_movie_frame() {
     let now = boot_time().elapsed().as_nanos() as u64;
     let fps = match effective_fps(now) {
         30 => 0,
+        0 => UNLIMITED_CAP,
         fps => fps,
     };
     if fps == 0 || !crate::video::movie_playing(now) {
@@ -1085,39 +1102,58 @@ mod press_tests {
         STAR_BURST_UNTIL.store(0, Ordering::Release);
     }
 
+    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn refresh_rate_scales_with_target_fps() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vblanks = f32::from(vblanks_per_frame() as u16);
         // No song has ticked yet in this process: menus tick at the guest's
         // native cadence whatever the setting (Phase 3 clock separation —
         // frame-stepped menu animation must not change speed with the setting).
-        for (fps, expected) in [(30, 59.940_05f32), (60, 60.0), (120, 60.0), (0, 60.0)] {
+        for (fps, expected) in [
+            (30, 59.940_05f32),
+            (60, 60.0 * vblanks),
+            (120, 60.0 * vblanks),
+            (0, 60.0 * vblanks),
+        ] {
             set_target_fps(fps);
             let got = refresh_rate_hz();
             assert!((got - expected).abs() < 1e-4, "menu fps={fps} got={got}");
         }
         // While a song plays, the setting is the rate.
         divax_rt::system::song_tick();
-        for (fps, expected) in [(30, 59.940_05f32), (60, 60.0f32), (120, 120.0f32)] {
+        for (fps, expected) in [
+            (30, 59.940_05f32),
+            (60, 60.0 * vblanks),
+            (120, 120.0 * vblanks),
+        ] {
             set_target_fps(fps);
             let got = refresh_rate_hz();
             assert!((got - expected).abs() < 1e-4, "song fps={fps} got={got}");
         }
         set_target_fps(0);
         let got = refresh_rate_hz();
-        assert!((60.0..=480.0).contains(&got), "unlimited got={got}");
+        assert!((60.0..=960.0).contains(&got), "unlimited got={got}");
         set_target_fps(60);
     }
 
     #[test]
-    fn vblanks_default_to_one_and_learn_two_only_from_a_clean_run() {
+    fn vblanks_default_to_two_and_adapt_on_clean_runs() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(vblanks_per_frame(), 2);
+        // Ten one-vblank frames with no two-vblank frame switches to 1.
+        for _ in 0..16 {
+            VBLANKS_SINCE_FRAME.store(1, Ordering::Relaxed);
+            note_frame_vblanks();
+        }
         assert_eq!(vblanks_per_frame(), 1);
-        // Ten two-vblank frames with no one-vblank frame: a 30 FPS game.
+        // Ten two-vblank frames with no one-vblank frame switches back to 2.
         for _ in 0..16 {
             VBLANKS_SINCE_FRAME.store(2, Ordering::Relaxed);
             note_frame_vblanks();
         }
         assert_eq!(vblanks_per_frame(), 2);
-        VBLANKS_PER_FRAME.store(1, Ordering::Relaxed);
         VBLANK_HISTORY.store(0, Ordering::Relaxed);
     }
 
@@ -1147,6 +1183,8 @@ mod press_tests {
 
     #[test]
     fn display_lock_needs_vsync_and_a_fitting_rate() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vpf = u64::from(vblanks_per_frame());
         let now = boot_time().elapsed().as_nanos() as u64 + 1_000_000;
         RENDER_NS.store(0, Ordering::Relaxed);
         DISPLAY_VBLANK.store(now - 1_000_000, Ordering::Relaxed);
@@ -1156,8 +1194,8 @@ mod press_tests {
         set_vsync(true);
         // 60 fps on 59.94 Hz: one refresh a frame.
         let (period, anchor, step) = display_lock(now, 60).expect("locked");
-        assert_eq!(period, 16_683_333);
-        assert_eq!(step, 16_683_333);
+        assert_eq!(period, 16_683_333 / vpf);
+        assert_eq!(step, 16_683_333 / vpf);
         assert_eq!(anchor, now - 1_000_000 + 500_000);
         // Fast frame (~3 ms) shifts JIT anchor closer to next vblank while respecting [0.5 ms, 75%].
         note_render_time(3_000_000);
@@ -1171,25 +1209,25 @@ mod press_tests {
         // A 120 Hz display locks 120 (and 60) exactly; on 59.94 Hz 120 does not
         // fit a whole number of refreshes, so it paces on the game's own clock.
         DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
-        assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333));
+        assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333 / vpf));
         // A rate slower than the refresh that fits no whole number of
         // refreshes locks on the refresh grid itself: 90 fps on 120 Hz
         // frames land 1 or 2 refreshes apart, averaging the exact rate.
         let (grid, _, step) = display_lock(now, 90).expect("refresh-grid locked");
-        assert_eq!(grid, 8_333_333);
-        assert_eq!(step, 11_111_111);
+        assert_eq!(grid, 8_333_333 / vpf);
+        assert_eq!(step, 11_111_111 / vpf);
         // 60 fps on 144 Hz: grid is the refresh, step the exact frame.
         DISPLAY_PERIOD.store(6_944_444, Ordering::Relaxed);
         let (grid, _, step) = display_lock(now, 60).expect("refresh-grid locked");
-        assert_eq!(grid, 6_944_444);
-        assert_eq!(step, 16_666_666);
+        assert_eq!(grid, 6_944_444 / vpf);
+        assert_eq!(step, 16_666_666 / vpf);
         // Faster than the refresh with no exact subdivision (120 on 90 Hz)
         // still paces on the game's own clock.
         DISPLAY_PERIOD.store(11_111_111, Ordering::Relaxed);
         assert_eq!(display_lock(now, 120), None);
         // 60 fps on 120 Hz: two refreshes a frame (the whole frame period).
         DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
-        assert_eq!(display_lock(now, 60).map(|l| l.0), Some(16_666_666));
+        assert_eq!(display_lock(now, 60).map(|l| l.0), Some(16_666_666 / vpf));
         // A stale clock does not lock.
         assert_eq!(display_lock(now + 300_000_000, 60), None);
         set_vsync(false);

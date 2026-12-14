@@ -1,0 +1,11 @@
+[package]
+name = "divax-input-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Shared controller types and haptics primitives for divax-input and its OS backends."
+
+[dependencies]
+divax-core.workspace = true

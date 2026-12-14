@@ -85,7 +85,7 @@ pub struct WindowOptions {
     pub dynamic_resolution: bool,
 }
 
-pub(crate) struct Shown {
+pub struct Shown {
     pub(crate) frame: u64,
     /// Seconds it took to render, on the renderer's thread.
     pub(crate) seconds: f32,
@@ -108,9 +108,10 @@ struct Picture {
 }
 
 /// What the window tells the renderer that draws into it.
-pub(crate) enum Target {
+pub enum Target {
     Layer(divax_gpu::WindowLayer),
     Size(u32, u32),
+    ScaleFactor(f64),
     /// The window is gone (Android: the app went to the background). The renderer lets the
     /// layer go, says so on the channel, and passes frames back undrawn until the next
     /// [`Target::Layer`].
@@ -121,6 +122,40 @@ pub(crate) enum Target {
     /// swapchain is remade on the same window), then acknowledges.
     #[cfg_attr(not(target_vendor = "uwp"), allow(dead_code))]
     ResetDevice(Sender<()>),
+}
+
+/// Scripted presses for unattended runs: `DIVAX_KEYS=25:cross,28:down:0.3` presses each
+/// button at that many seconds from startup (held 0.15 s unless a third field says otherwise).
+/// Lets a capture script drive the menus into a song with no one at the keyboard.
+fn key_script() -> Vec<(Duration, String, bool)> {
+    std::env::var_os("DIVAX_KEYS").and_then(|s| s.into_string().ok()).map_or_else(Vec::new, |spec| parse_key_script(&spec))
+}
+
+fn parse_key_script(spec: &str) -> Vec<(Duration, String, bool)> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let mut fields = part.trim().split(':');
+        let (Some(at), Some(button)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(at) = at.trim().parse::<f32>() else {
+            continue;
+        };
+        let button = button.trim().to_string();
+        if button.is_empty() {
+            continue;
+        }
+        let hold = fields
+            .next()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.15)
+            .max(0.0);
+        let start = Duration::from_secs_f32(at.max(0.0));
+        out.push((start, button.clone(), true));
+        out.push((start + Duration::from_secs_f32(hold), button, false));
+    }
+    out.sort_by_key(|(at, _, _)| *at);
+    out
 }
 
 /// The player's keyboard bindings: key (winit's `KeyCode` name) → action id.
@@ -181,6 +216,12 @@ enum Backend {
 #[cfg(not(target_vendor = "uwp"))]
 impl Backend {
     fn screen(&self, window: &Rc<Window>) -> Result<Screen, String> {
+        if let Some(mhz) = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+        {
+            divax_boot::devices::set_display_hz(mhz as f32 / 1000.0);
+        }
         match self {
             Backend::Software(context) => Surface::new(context, window.clone())
                 .map(Screen::Software)
@@ -217,12 +258,15 @@ struct App {
     mouse_right: bool,
     key_stick_dirs: u8,
     keys: HashMap<String, &'static str>,
+    /// Scripted presses ([`key_script`]) still to fire, and when the script started.
+    script: Vec<(Duration, String, bool)>,
+    script_at: Instant,
     fullscreen: bool,
     mouse_touch: bool,
     modifiers: winit::keyboard::ModifiersState,
 }
 
-pub(crate) fn pointer_to_vita(pos: (f64, f64), win: (u32, u32)) -> (u16, u16) {
+pub fn pointer_to_vita(pos: (f64, f64), win: (u32, u32)) -> (u16, u16) {
     if win.0 == 0 || win.1 == 0 {
         return (960, 544);
     }
@@ -275,6 +319,36 @@ impl App {
             _ => 0x80,
         };
         devices::set_key_left_stick(lx, ly);
+    }
+
+    /// One button by its action id, from the keyboard or from [`key_script`].
+    fn press(&mut self, button: &str, down: bool) {
+        match button {
+            "fullscreen" => {
+                if down && let Some((window, _)) = &self.screen {
+                    self.fullscreen = window.fullscreen().is_none();
+                    window.set_fullscreen(
+                        self.fullscreen.then_some(winit::window::Fullscreen::Borderless(None)),
+                    );
+                }
+            }
+            "star" => devices::set_star_input(false, down),
+            "star-double" => devices::set_star_input(true, down),
+            "stick-up" => self.update_key_stick(1, down),
+            "stick-down" => self.update_key_stick(2, down),
+            "stick-left" => self.update_key_stick(4, down),
+            "stick-right" => self.update_key_stick(8, down),
+            _ => devices::press_button(button, down),
+        }
+    }
+
+    /// Fire every scripted press that is due.
+    fn run_script(&mut self) {
+        let now = self.script_at.elapsed();
+        while self.script.first().is_some_and(|(at, _, _)| *at <= now) {
+            let (_, button, down) = self.script.remove(0);
+            self.press(&button, down);
+        }
     }
 
     fn redraw(&mut self) -> Result<(), softbuffer::SoftBufferError> {
@@ -362,7 +436,8 @@ impl ApplicationHandler<Event> for App {
                     {
                         self.last_title = Some(now);
                         window.set_title(&format!(
-                            "DivaX · {fps:.0} FPS · {:.1} ms · {}",
+                            "{} · {fps:.0} FPS · {:.1} ms · {}",
+                            crate::active_game().spec().short_title,
                             self.pace * 1000.0,
                             divax_core::resolution::format_scale_q(shown.scale_q),
                         ));
@@ -405,6 +480,7 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        self.run_script();
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::RedrawRequested => {
@@ -412,14 +488,21 @@ impl ApplicationHandler<Event> for App {
                     eprintln!("cannot draw to the window: {e}");
                 }
             }
-            WindowEvent::Resized(_size) => match &self.screen {
+            WindowEvent::Resized(size) => match &self.screen {
                 Some((window, Screen::Software(_))) => window.request_redraw(),
                 Some((_, Screen::Gpu(send))) => {
-                    // Only fails once the renderer has ended.
-                    let _ = send.send(Target::Size(_size.width, _size.height));
+                    if size.width > 0 && size.height > 0 {
+                        // Only fails once the renderer has ended.
+                        let _ = send.send(Target::Size(size.width, size.height));
+                    }
                 }
                 None => {}
             },
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some((_, Screen::Gpu(send))) = &self.screen {
+                    let _ = send.send(Target::ScaleFactor(scale_factor));
+                }
+            }
             // A key released while another window has the keyboard is never reported.
             WindowEvent::Focused(false) => {
                 self.mouse_left = false;
@@ -451,24 +534,17 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
-                    match self.keys.get(&format!("{key:?}")).copied() {
-                        Some("fullscreen") => {
-                            if down && let Some((window, _)) = &self.screen {
-                                self.fullscreen = window.fullscreen().is_none();
-                                window.set_fullscreen(
-                                    self.fullscreen
-                                        .then_some(winit::window::Fullscreen::Borderless(None)),
-                                );
-                            }
-                        }
-                        Some("star") => devices::set_star_input(false, down),
-                        Some("star-double") => devices::set_star_input(true, down),
-                        Some("stick-up") => self.update_key_stick(1, down),
-                        Some("stick-down") => self.update_key_stick(2, down),
-                        Some("stick-left") => self.update_key_stick(4, down),
-                        Some("stick-right") => self.update_key_stick(8, down),
-                        Some(button) => devices::press_button(button, down),
-                        None => {}
+                    let key_name = format!("{key:?}");
+                    if down && key_name == "F6" {
+                        crate::mods::toggle_custom_songs();
+                        return;
+                    }
+                    if crate::mods::has_active_scene() {
+                        crate::mods::handle_key(&key_name, down);
+                        return;
+                    }
+                    if let Some(button) = self.keys.get(&key_name).copied() {
+                        self.press(button, down);
                     }
                 }
             }
@@ -517,14 +593,22 @@ impl Pacer {
     const HOLD: Duration = Duration::from_secs(30);
 
     fn budget() -> f32 {
-        static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        *MS.get_or_init(|| {
+        static ENV_MS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let env = *ENV_MS.get_or_init(|| {
             std::env::var("DIVAX_DRS_BUDGET_MS")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|ms| (2.0..=100.0).contains(ms))
-                .map_or(Self::BUDGET, |ms| ms / 1000.0)
-        })
+                .map(|ms| ms / 1000.0)
+        });
+        if let Some(ms) = env {
+            return ms;
+        }
+        match divax_boot::devices::target_fps() {
+            120 | 0 => 1.0 / 120.0,
+            fps if fps > 60 => 1.0 / fps as f32,
+            _ => Self::BUDGET,
+        }
     }
 
     /// Settle again after a change: the time is judged afresh at the new scale.
@@ -680,13 +764,11 @@ fn render(frames: &Receiver<LiveFrame>, send: impl Fn(Shown), dir: Option<&Path>
 
 /// The most frames drawn without being shown before the newest: capped at 1 to prevent
 /// multi-frame input/display latency backlogs.
-const MAX_BEHIND: usize = 1;
+const MAX_BEHIND: usize = 3;
 
-/// How many frames behind the newest are drawn, from the GPU's time for a frame: as many as
-/// fit in a 60 Hz display's frame with the newest, at most [`MAX_BEHIND`]. A GPU that needs
-/// more than 8 ms a frame (a phone) draws none of them: each one drawn is a frame not shown.
-/// `DIVAX_MAX_BEHIND=<n>` sets it.
-fn max_behind(gpu: Option<f32>) -> usize {
+/// How many frames behind the newest are drawn so bounded-channel frames never lose offscreen
+/// updates. `DIVAX_MAX_BEHIND=<n>` overrides it.
+fn max_behind(_gpu: Option<f32>) -> usize {
     static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     if let Some(n) = *SET.get_or_init(|| {
         std::env::var("DIVAX_MAX_BEHIND")
@@ -695,14 +777,11 @@ fn max_behind(gpu: Option<f32>) -> usize {
     }) {
         return n;
     }
-    match gpu {
-        Some(g) if g > 0.0 => ((1.0 / 60.0 / g) as usize).saturating_sub(1).min(MAX_BEHIND),
-        _ => MAX_BEHIND,
-    }
+    MAX_BEHIND
 }
 
 /// [`render`] on the GPU, into the window's layer.
-pub(crate) fn render_gpu(
+pub fn render_gpu(
     frames: &Receiver<LiveFrame>,
     target: &Receiver<Target>,
     send: impl Fn(Shown),
@@ -793,7 +872,7 @@ pub(crate) fn render_gpu(
         None => loop {
             match target.recv() {
                 Ok(Target::Layer(layer)) => break Some(layer),
-                Ok(Target::Size(..)) => {}
+                Ok(Target::Size(..) | Target::ScaleFactor(..)) => {}
                 Ok(Target::Lost(done)) => {
                     let _ = done.send(());
                 }
@@ -869,14 +948,6 @@ pub(crate) fn render_gpu(
             // The engine may reuse its memory.
             divax_boot::capture::frame_done(old.frame.index);
         }
-        let drew = behind.len();
-        for old in behind {
-            let outcome = renderer.render(&old.frame, &old);
-            for what in outcome.notes.keys() {
-                notes.add(old.frame.index, what);
-            }
-        }
-        divax_boot::capture::request_live_min(2);
         if direct
             && !renderer.has_guest()
             && let Some((base, size)) = divax_boot::capture::guest_region()
@@ -890,6 +961,14 @@ pub(crate) fn render_gpu(
                 Err(e) => eprintln!("[window] {e}"),
             }
         }
+        let drew = behind.len();
+        for old in behind {
+            let outcome = renderer.render(&old.frame, &old);
+            for what in outcome.notes.keys() {
+                notes.add(old.frame.index, what);
+            }
+        }
+        divax_boot::capture::request_live_min(2);
         for told in early.drain(..).chain(target.try_iter()) {
             if let Target::ResetDevice(done) = told {
                 #[cfg(windows)]
@@ -909,9 +988,13 @@ pub(crate) fn render_gpu(
                 layer = Some(new);
                 continue;
             }
+            if let (Target::ScaleFactor(scale), Some(layer)) = (&told, &layer) {
+                layer.set_scale_factor(*scale);
+                continue;
+            }
             if let (Target::Size(width, height), Some(layer)) = (told, &layer) {
-                layer.resize(width, height);
                 if width > 0 && height > 0 {
+                    layer.resize(width, height);
                     ceiling_q = chosen_q.unwrap_or_else(|| {
                         divax_core::resolution::native_scale_q(width, height)
                     });
@@ -921,10 +1004,7 @@ pub(crate) fn render_gpu(
                     // clamp down inside one: a bigger window with the old
                     // scale renders small and upscales (blurry), which is the
                     // bug this guards against.
-                    if !in_song_now
-                        || renderer.scale_q() > ceiling_q
-                        || renderer.scale_q() < ceiling_q
-                    {
+                    if !in_song_now || renderer.scale_q() > ceiling_q {
                         renderer.set_scale_q(ceiling_q);
                         pacer = Pacer::default();
                     }
@@ -936,8 +1016,9 @@ pub(crate) fn render_gpu(
             divax_boot::capture::frame_done(live.frame.index);
             continue;
         };
-        #[cfg(target_os = "android")]
-        renderer.set_overlay(crate::android::overlay());
+        if let Some(hook) = OVERLAY_HOOK.get() {
+            renderer.set_overlay(hook());
+        }
         let started = Instant::now();
         let (index, shown) = (live.frame.index, live.frame.displayed);
         let outcome = if let Some(dir) = dir {
@@ -1103,10 +1184,17 @@ fn loading_screen(
                 let _ = done.send(());
             }
             Target::Size(width, height) => {
-                if let Some(layer) = layer.as_mut() {
-                    layer.resize(width, height);
+                if width > 0 && height > 0 {
+                    if let Some(layer) = layer.as_mut() {
+                        layer.resize(width, height);
+                    }
+                    early.push(Target::Size(width, height));
                 }
-                early.push(Target::Size(width, height));
+            }
+            Target::ScaleFactor(scale) => {
+                if let Some(layer) = layer.as_mut() {
+                    layer.set_scale_factor(scale);
+                }
             }
         }
     }
@@ -1118,16 +1206,8 @@ fn loading_screen(
     *drawn = Some(Instant::now());
     // A stale swapchain is made again by the renderer; the next update draws into it.
     let _ = renderer.present_picture(layer, |width, height| {
-        crate::loading::picture(
-            width,
-            height,
-            &crate::loading::Loading {
-                title: "Preparing graphics",
-                detail: "Building shaders for this phone's GPU",
-                note: "Only on the first start: later starts take seconds",
-                progress: Some((done, all)),
-            },
-        )
+        loading_hook(width, height, done, all)
+            .unwrap_or_else(|| vec![22u8; width as usize * height as usize * 4])
     });
 }
 
@@ -1136,8 +1216,38 @@ fn loading_screen(
 static SHADERS_READY: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
+/// The platform/mod entry registers how to fetch the overlay picture (Android touch controls,
+/// desktop/mod custom scenes); the window draws what it returns.
+static OVERLAY_HOOK: std::sync::OnceLock<fn() -> Option<std::sync::Arc<divax_gpu::Overlay>>> =
+    std::sync::OnceLock::new();
+
+static LOADING_HOOK: std::sync::OnceLock<fn(u32, u32, usize, usize) -> Vec<u8>> =
+    std::sync::OnceLock::new();
+
+/// Register the loading-screen renderer (once at startup on platforms that prewarm shaders).
+pub fn set_loading_hook(f: fn(u32, u32, usize, usize) -> Vec<u8>) {
+    let _ = LOADING_HOOK.set(f);
+}
+
+#[cfg(target_os = "android")]
+fn loading_hook(width: u32, height: u32, done: usize, all: usize) -> Option<Vec<u8>> {
+    LOADING_HOOK
+        .get()
+        .map(|f| f(width, height, done, all))
+}
+
+/// Register the overlay provider (once at startup).
+pub fn set_overlay_hook(f: fn() -> Option<std::sync::Arc<divax_gpu::Overlay>>) {
+    let _ = OVERLAY_HOOK.set(f);
+}
+
+#[allow(dead_code)]
+fn overlay_hook() -> Option<std::sync::Arc<divax_gpu::Overlay>> {
+    OVERLAY_HOOK.get().and_then(|f| f())
+}
+
 /// The shader cache is built (or there is none, or the renderer gave up).
-pub(crate) fn shaders_ready() {
+pub fn shaders_ready() {
     let (ready, changed) = &SHADERS_READY;
     *ready.lock().unwrap_or_else(|e| e.into_inner()) = true;
     changed.notify_all();
@@ -1145,7 +1255,7 @@ pub(crate) fn shaders_ready() {
 
 /// Wait for [`shaders_ready`].
 #[cfg_attr(not(any(target_os = "android", target_vendor = "uwp")), allow(dead_code))]
-pub(crate) fn wait_for_shaders() {
+pub fn wait_for_shaders() {
     let (ready, changed) = &SHADERS_READY;
     let mut done = ready.lock().unwrap_or_else(|e| e.into_inner());
     while !*done {
@@ -1227,6 +1337,8 @@ pub fn run(
         mouse_right: false,
         key_stick_dirs: 0,
         keys: key_map(&input.keyboard),
+        script: key_script(),
+        script_at: Instant::now(),
         fullscreen,
         mouse_touch,
         modifiers: Default::default(),
@@ -1281,5 +1393,20 @@ mod tests {
         let mut changed = BTreeMap::new();
         divax_core::bindings::rebind(&mut changed, false, "cross", "KeyM");
         assert_eq!(key_map(&changed)["KeyM"], "cross");
+    }
+
+    #[test]
+    fn a_key_script_presses_and_releases_in_order() {
+        let script = parse_key_script("28:down:0.3, 25:cross, junk, 30:");
+        assert_eq!(
+            script,
+            vec![
+                (Duration::from_secs_f32(25.0), "cross".into(), true),
+                (Duration::from_secs_f32(25.0) + Duration::from_secs_f32(0.15), "cross".into(), false),
+                (Duration::from_secs_f32(28.0), "down".into(), true),
+                (Duration::from_secs_f32(28.0) + Duration::from_secs_f32(0.3), "down".into(), false),
+            ]
+        );
+        assert!(parse_key_script("").is_empty());
     }
 }

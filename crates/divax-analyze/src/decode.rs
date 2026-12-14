@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(thumb(0xE8BD, 0x87F0, 0).flow, Flow::Return); // pop.w {r4-r10, pc}
         assert_eq!(thumb(0xE8BD, 0x07F0, 0).flow, Flow::Next); // ldmia.w sp!, {r4-r10}
         assert_eq!(thumb(0x4780, 0, 0).flow, Flow::Next); // blx r0: an indirect call returns
-        // beq.w from the game (0x81000996: f000 8084) -> 0x81000aa2, per capstone.
+        // Thumb-2 conditional branch: beq.w +0x108 from 0x8100_0996 -> 0x8100_0aa2.
         assert_eq!(
             thumb(0xF000, 0x8084, 0x8100_0996).flow,
             Flow::Branch {

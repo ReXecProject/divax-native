@@ -127,6 +127,8 @@ impl WindowLayer {
         }
     }
 
+    pub fn set_scale_factor(&self, _scale: f64) {}
+
     /// Wait for the display's vertical blank (FIFO) or not (mailbox / immediate).
     pub fn set_vsync(&self, on: bool) {
         if self.vsync.swap(on, Ordering::Relaxed) != on {

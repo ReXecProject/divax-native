@@ -1,0 +1,10 @@
+[package]
+name = "divax-windows-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows packaging for DivaX Native: cross-build an installed game as a Windows .exe (`divaxctl install --windows`)."
+
+[dependencies]
+divax-core.workspace = true

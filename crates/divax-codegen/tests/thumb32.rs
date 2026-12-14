@@ -191,9 +191,9 @@ fn every_32bit_form_that_decodes_also_executes() {
     );
 }
 
-// ---- Regressions found by checking the decoder's IR choice against Capstone ------------------
+// ---- Regressions for 32-bit Thumb-2 decoding and IR translation ----------------------------
 
-/// Every encoding below is a real word from the game's text, with Capstone's reading.
+/// Synthetic ARMv7 Thumb-2 instruction encodings verified against the ARMv7-A ARM.
 #[test]
 fn signed_loads_sign_extend() {
     let (mut cpu, mut mem) = machine();

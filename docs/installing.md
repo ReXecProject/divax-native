@@ -2,7 +2,7 @@
 
 ## What you need
 
-- A supported host OS: **macOS** (Apple Silicon, 13+), **Windows** (10/11, x86-64), or
+- A supported host OS: **macOS** (Apple Silicon, 26+), **Windows** (10/11, x86-64), or
   **Linux / Steam Deck** (x86-64, Vulkan 1.3).
 - **Your own game files, already decrypted.** DivaX does not decrypt anything and does not accept
   encrypted packages or an encrypted `eboot.bin`. Prepare the folder with the tools you normally

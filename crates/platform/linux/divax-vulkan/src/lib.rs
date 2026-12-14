@@ -138,6 +138,8 @@ mod dispatch {
             }
         }
 
+        pub fn set_scale_factor(&self, _scale: f64) {}
+
         pub fn set_vsync(&self, on: bool) {
             match self {
                 Self::Vulkan(l) => l.set_vsync(on),

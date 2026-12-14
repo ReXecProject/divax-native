@@ -1,6 +1,6 @@
-//! USSE instruction encodings: the bit patterns and named fields of Vita3K's
-//! `shader/src/usse_translator_entry.cpp`, extracted by script. The first form that matches a word
-//! is the instruction, so the order matters.
+//! PowerVR SGX543 USSE 64-bit instruction encodings and named bit-fields from the USSE ISA
+//! specification. The first form that matches an instruction word is selected, so table order
+//! matters.
 
 /// A named field: (name, lowest bit, width).
 pub type Field = (&'static str, u8, u8);

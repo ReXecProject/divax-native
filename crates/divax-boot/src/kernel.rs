@@ -3,7 +3,7 @@
 //! Every guest thread is a host thread with its own [`Cpu`] and a view of the shared guest memory.
 //! Kernel objects live in one [`Kernel`] behind a mutex, and every wait is a wait on one condition
 //! variable that any state change notifies: coarse, but each waiter re-checks exactly its own
-//! condition, so it is easy to see that it is right. Error codes are the Vita's (as Vita3K has them).
+//! condition, so it is easy to see that it is right. Error codes match the PS Vita kernel ABI.
 //!
 //! The lightweight mutex and condition variable keep their state here, keyed by the address of
 //! the work area the guest passes; the guest-visible work area is left alone.
@@ -427,9 +427,9 @@ thread_local! {
     static TLS_AREA: Cell<u32> = const { Cell::new(0) };
 }
 
-/// The kernel's part of a thread's TLS area, below the program's (Vita3K's `SCE_KERNEL_TLS_SIZE`).
+/// The kernel's part of a thread's TLS area, below the program's (`SCE_KERNEL_TLS_SIZE`).
 pub(crate) const KERNEL_TLS_SIZE: u32 = 0x800;
-/// The per-process stack canary (Vita3K's `STACK_CHECK_GUARD`); also `__stack_chk_guard`.
+/// The per-process stack canary (`STACK_CHECK_GUARD`); also `__stack_chk_guard`.
 pub(crate) const STACK_CHECK_GUARD: u32 = 0xC325_C2A7;
 
 /// Give the calling host thread its guest TLS area, as the Vita kernel does for a new thread:

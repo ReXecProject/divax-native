@@ -1,0 +1,25 @@
+[package]
+name = "divax-audio-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Windows WASAPI backend for DivaX Native."
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+] }
+
+[target.'cfg(target_vendor = "uwp")'.dependencies]
+windows = { version = "0.62", features = [
+  "Media_Devices",
+] }
+windows-core = "0.62"

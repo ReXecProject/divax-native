@@ -60,6 +60,9 @@ pub mod system;
 pub mod transfer;
 pub mod ult;
 
+pub use sound::set_mod_audio_hook;
+pub use syslib::set_cross_save_hook;
+
 use divax_rt::exec::GuestFn;
 
 /// Engine functions replaced by native code, by guest address, per subsystem.

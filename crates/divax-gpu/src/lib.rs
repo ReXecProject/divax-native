@@ -13,10 +13,12 @@
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+pub use divax_engine::Overlay;
+
 #[cfg(target_os = "macos")]
 pub use divax_metal::{Outcome, Renderer, WindowLayer, on_presented, present_latency, stay_awake};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use divax_vulkan::{Outcome, Overlay, Renderer, WindowLayer, frame_stats, on_presented, present_latency, stay_awake};
+pub use divax_vulkan::{Outcome, Renderer, WindowLayer, frame_stats, on_presented, present_latency, stay_awake};
 #[cfg(target_os = "android")]
 pub use divax_vulkan::WarmRenderer;
 #[cfg(windows)]

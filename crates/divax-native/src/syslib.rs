@@ -297,7 +297,25 @@ pub const DIALOG_IME: u32 = 3;
 pub const DIALOG_NET_CHECK: u32 = 4;
 pub const DIALOG_PHOTO: u32 = 5;
 
+static CROSS_SAVE_HOOK: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+static NET_CHECK_OPENED_CUSTOM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Register a handler invoked when the guest triggers the Cross-Save / NetCheck flow,
+/// replacing PSN dialogs with the in-game Custom Songs menu.
+pub fn set_cross_save_hook(f: fn() -> bool) {
+    let _ = CROSS_SAVE_HOOK.set(f);
+}
+
+fn trigger_cross_save_hook() -> bool {
+    CROSS_SAVE_HOOK.get().is_some_and(|hook| hook())
+}
+
 fn dialog_init(c: &mut Cpu, kind: u32) {
+    if kind == DIALOG_NET_CHECK {
+        let handled = trigger_cross_save_hook();
+        NET_CHECK_OPENED_CUSTOM.store(handled, Ordering::Release);
+    }
     c.r[0] = match DIALOG.compare_exchange(0, kind, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => 0,
         Err(_) => COMMON_DIALOG_ERROR_BUSY,
@@ -336,6 +354,14 @@ fn dialog_result(c: &mut Cpu, m: &mut GuestMemory, kind: u32) {
             DIALOG_IME => {
                 write_u32(c, m, out, 0);
                 write_u32(c, m, out + 4, 2);
+            }
+            DIALOG_NET_CHECK => {
+                let res = if NET_CHECK_OPENED_CUSTOM.swap(false, Ordering::AcqRel) {
+                    1 // USER_CANCELED: dismisses guest PSN check cleanly while Custom Songs runs
+                } else {
+                    0
+                };
+                write_u32(c, m, out, res);
             }
             _ => write_u32(c, m, out, 0),
         }
@@ -409,6 +435,29 @@ pub fn unsupported(c: &mut Cpu, _: &mut GuestMemory) {
             "[native] signed-out/NGS stub answered natively, caller 0x{:08x}",
             c.r[14] & !1
         );
+    }
+    c.r[0] = 0;
+}
+
+/// Online title-user storage (`sceNpTus*`) calls triggered from Cross-Save open Custom Songs cleanly.
+pub fn tus_cross_save(c: &mut Cpu, m: &mut GuestMemory) {
+    let _ = trigger_cross_save_hook();
+    unsupported(c, m);
+}
+
+/// Compile-time replacement for Project DIVA X's Cross-Save sequence handlers
+/// (`seqDownloadSavedata` / `seqUploadSavedata`), opening Custom Songs instead.
+pub fn cross_save_seq_replace(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    if this != 0 {
+        let state_ptr = read_u32(c, m, this.wrapping_add(0x64));
+        if state_ptr != 0 {
+            let cur = read_u32(c, m, state_ptr.wrapping_add(8));
+            if cur != 0x14 {
+                let _ = trigger_cross_save_hook();
+                write_u32(c, m, state_ptr.wrapping_add(8), 0x14);
+            }
+        }
     }
     c.r[0] = 0;
 }
@@ -588,21 +637,24 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8144_8660, crate::setup::release_program),
     (0x8144_8740, crate::setup::unregister_program),
     (0x8144_8630, crate::setup::display_finish),
-    // online storage, NGS voices and audio-out ports the game can still reach
-    (0x8144_7e30, unsupported),
-    (0x8144_7e40, unsupported),
-    (0x8144_7e80, unsupported),
-    (0x8144_7ea0, unsupported),
-    (0x8144_7ec0, unsupported),
-    (0x8144_7ed0, unsupported),
-    (0x8144_7ee0, unsupported),
-    (0x8144_7ef0, unsupported),
-    (0x8144_7f30, unsupported),
-    (0x8144_7f40, unsupported),
-    (0x8144_7f50, unsupported),
-    (0x8144_7f60, unsupported),
-    (0x8144_7f80, unsupported),
-    (0x8144_7fa0, unsupported),
+    // Cross-Save sequence menus replaced at compile time with Custom Songs
+    (0x8113_cf26, cross_save_seq_replace),
+    (0x8113_f95e, cross_save_seq_replace),
+    // online storage (Cross-Save -> Custom Songs) and NGS/audio-out ports
+    (0x8144_7e30, tus_cross_save),
+    (0x8144_7e40, tus_cross_save),
+    (0x8144_7e80, tus_cross_save),
+    (0x8144_7ea0, tus_cross_save),
+    (0x8144_7ec0, tus_cross_save),
+    (0x8144_7ed0, tus_cross_save),
+    (0x8144_7ee0, tus_cross_save),
+    (0x8144_7ef0, tus_cross_save),
+    (0x8144_7f30, tus_cross_save),
+    (0x8144_7f40, tus_cross_save),
+    (0x8144_7f50, tus_cross_save),
+    (0x8144_7f60, tus_cross_save),
+    (0x8144_7f80, tus_cross_save),
+    (0x8144_7fa0, tus_cross_save),
     (0x8144_81a0, unsupported),
     (0x8144_81c0, unsupported),
     (0x8144_81f0, unsupported),

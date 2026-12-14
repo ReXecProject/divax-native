@@ -1,5 +1,5 @@
-//! The GXP shader program format, as Vita3K's `gxm/include/gxm/types.h` (`SceGxmProgram`) lays
-//! it out. Offsets marked "relative" count from the field that holds them.
+//! The GXP shader program binary format (`SceGxmProgram`). Offsets marked "relative" count from
+//! the field that holds them.
 
 use serde::Serialize;
 

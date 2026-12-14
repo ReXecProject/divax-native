@@ -1,0 +1,15 @@
+[package]
+name = "divax-video-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Android H.264 decoding for DivaX Native: MediaCodec (via the NDK media library)."
+
+[target.'cfg(target_os = "android")'.dependencies]
+divax-video.workspace = true
+libc = "0.2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+divax-video.workspace = true

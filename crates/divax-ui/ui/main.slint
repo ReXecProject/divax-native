@@ -32,6 +32,21 @@ export struct BindingRow {
     pad-fixed: bool,
 }
 
+// An installed mod, custom song pack, or divax-sdk plugin.
+export struct ModItem {
+    id: string,
+    name: string,
+    author: string,
+    version: string,
+    description: string,
+    kind: string,
+    formats: string,
+    songs: int,
+    enabled: bool,
+    has-plugin: bool,
+    has-vfs: bool,
+}
+
 global Theme {
     out property <color> bg: #0e0f13;
     out property <color> sidebar: #121318;
@@ -501,6 +516,16 @@ export component MainWindow inherits Window {
     callback open-path(string);
     callback open-website();
 
+    // Mods
+    in property <[ModItem]> mods;
+    in property <string> mods-path;
+    in property <int> custom-song-count;
+    callback refresh-mods();
+    callback open-mods-folder();
+    callback import-mod();
+    callback toggle-mod(string, bool);
+    callback move-mod(string, int);
+
     callback nav(int);
     callback select-game(int);
     callback start-install();
@@ -567,7 +592,8 @@ export component MainWindow inherits Window {
                 NavItem { icon: "M12 4v11 M7.5 10.5L12 15l4.5-4.5 M5 20h14"; label: "Install"; active: root.page == 1; activate => { root.nav(1); } }
                 NavItem { icon: "M4 5h16a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z M9 20h6 M12 16v4"; label: "Graphics"; active: root.page == 2; activate => { root.nav(2); } }
                 NavItem { icon: "M7.5 7h9a4.5 4.5 0 0 1 4.5 4.5v2a3 3 0 0 1-5.4 1.8L14 13h-4l-1.6 2.3A3 3 0 0 1 3 13.5v-2A4.5 4.5 0 0 1 7.5 7z M8 9.5v3.5 M6.25 11.25h3.5 M15.5 10.5h.01 M17.5 12.5h.01"; label: "Controls"; active: root.page == 3; activate => { root.nav(3); } }
-                NavItem { icon: "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z M12 11v5.5 M12 7.75h.01"; label: "About"; active: root.page == 4; activate => { root.nav(4); } }
+                NavItem { icon: "M12 3l8 4.5-8 4.5-8-4.5L12 3z M4 12l8 4.5 8-4.5 M4 16.5l8 4.5 8-4.5"; label: "Mods"; active: root.page == 4; activate => { root.nav(4); } }
+                NavItem { icon: "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18z M12 11v5.5 M12 7.75h.01"; label: "About"; active: root.page == 5; activate => { root.nav(5); } }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     padding-left: 8px;
@@ -1317,8 +1343,125 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // Mods
+                    if root.page == 4: PageTitle {
+                        title: "Mods";
+                        subtitle: "Custom songs (WAV / FLAC / Opus), VFS overrides, scenes & divax-sdk plugins";
+                    }
+                    if root.page == 4: Section {
+                        title: "Mod library";
+                        subtitle: root.mods.length + " mod(s) · " + root.custom-song-count + " custom song(s) in " + root.mods-path;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action {
+                                text: "Import Mod / Song";
+                                primary: true;
+                                clicked => { root.import-mod(); }
+                            }
+                            Action {
+                                text: "Open Mods Folder";
+                                clicked => { root.open-mods-folder(); }
+                            }
+                            Action {
+                                text: "Refresh";
+                                quiet: true;
+                                clicked => { root.refresh-mods(); }
+                            }
+                        }
+                        if root.mods.length == 0: Rectangle {
+                            border-radius: 10px;
+                            background: Theme.raised;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 6px;
+                                Text {
+                                    text: "No mods or custom songs installed yet";
+                                    color: Theme.text;
+                                    font-size: 13.5px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Drop a folder with mod.toml or song.toml (WAV, FLAC, or Opus audio + TOML/JSON chart) into Mods/, or use Import Mod / Song. In-game, select Custom Song (replaces Cross-Save) or press F6 to open the song browser.";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        for mod-entry[idx] in root.mods: Rectangle {
+                            border-radius: 10px;
+                            background: Theme.raised;
+                            border-width: 1px;
+                            border-color: mod-entry.enabled ? Theme.accent.with-alpha(0.35) : Theme.line;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+                                alignment: stretch;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: mod-entry.name;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 650;
+                                            vertical-alignment: center;
+                                        }
+                                        Badge { text: mod-entry.kind; }
+                                        if mod-entry.formats != "": Badge { text: mod-entry.formats; }
+                                        if mod-entry.has-plugin: Badge { text: "Rust SDK"; }
+                                        if mod-entry.has-vfs: Badge { text: "VFS"; }
+                                        if mod-entry.songs > 0: Badge { text: mod-entry.songs + " song(s)"; }
+                                    }
+                                    Text {
+                                        text: "v" + mod-entry.version + " · by " + mod-entry.author + (mod-entry.description != "" ? (" — " + mod-entry.description) : "");
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
+                                    Action {
+                                        text: "Up";
+                                        quiet: true;
+                                        enabled: idx > 0;
+                                        clicked => { root.move-mod(mod-entry.id, -1); }
+                                    }
+                                    Action {
+                                        text: "Down";
+                                        quiet: true;
+                                        enabled: idx + 1 < root.mods.length;
+                                        clicked => { root.move-mod(mod-entry.id, 1); }
+                                    }
+                                    Switch {
+                                        checked: mod-entry.enabled;
+                                        toggled => { root.toggle-mod(mod-entry.id, self.checked); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.page == 4: Section {
+                        title: "DivaX Rust SDK (divax-sdk)";
+                        subtitle: "Build custom songs, scenes, VFS overrides, audio hooks & gameplay mods";
+                        Text {
+                            text: "Plugins are standalone Rust cdylib crates using divax_sdk::declare_mod! and the DivaXMod trait (on_init, on_frame, on_input, on_vfs_open, on_audio_mix, on_gameplay_event, and Canvas2D Scene overlays). Custom songs accept WAV, FLAC, and Opus natively resampled to 48 kHz stereo.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
                     // About
-                    if root.page == 4: Rectangle {
+                    if root.page == 5: Rectangle {
                         border-radius: 16px;
                         background: @linear-gradient(125deg, #143f3c 0%, #1b2a3f 55%, #2a1f3d 100%);
                         border-width: 1px;
@@ -1365,15 +1508,16 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    if root.page == 4: Section {
+                    if root.page == 5: Section {
                         title: "Folders";
                         InfoRow { label: "Data"; value: root.data-path; open => { root.open-path(root.data-path); } }
                         InfoRow { label: "Settings"; value: root.settings-path; open => { root.open-path(root.settings-path); } }
                         InfoRow { label: "Saves"; value: root.save-path; open => { root.open-saves(); } }
+                        InfoRow { label: "Mods"; value: root.mods-path; open => { root.open-mods-folder(); } }
                         InfoRow { label: "Backups"; value: root.backups-path; open => { root.open-path(root.backups-path); } }
                         InfoRow { label: "Logs"; value: root.logs-path; open => { root.open-logs(); } }
                     }
-                    if root.page == 4: Section {
+                    if root.page == 5: Section {
                         title: "Legal";
                         Text {
                             text: "DivaX ships no game files, firmware or keys; the game is installed only from files you own. It is an independent project, not affiliated with Sony Interactive Entertainment, SEGA or Crypton Future Media.";

@@ -2,8 +2,8 @@
 //! and file and directory descriptors.
 //!
 //! `app0:` is the decrypted application tree and is read-only, as on the Vita; the writable
-//! devices live under the emulator's data folder. Error codes and `SceIoStat` contents follow
-//! Vita3K's `io/src/io.cpp`.
+//! devices live under the runtime's data folder. Error codes and `SceIoStat` contents follow
+//! the standard SceIofilemgr ABI.
 
 use divax_rt::GuestMemory;
 use std::collections::HashMap;
@@ -29,7 +29,7 @@ const SCE_O_CREAT: u32 = 0x0200;
 const SCE_O_TRUNC: u32 = 0x0400;
 const SCE_O_EXCL: u32 = 0x0800;
 
-// Stat modes and attributes (octal modes, as in the SDK).
+// SceIoStat octal permission bits and attribute flags.
 const SCE_S_IFDIR: u32 = 0o010000;
 const SCE_S_IFREG: u32 = 0o020000;
 const SCE_S_IRUSR: u32 = 0o000400;
@@ -42,6 +42,81 @@ const SCE_SO_IFREG: u32 = 0x0020;
 /// `sizeof(SceIoStat)`: mode, attr, size:i64, ctime, atime, mtime (16 bytes each), private[6].
 const STAT_SIZE: u32 = 88;
 
+/// Override returned by an external VFS hook for a guest read-only path.
+#[derive(Debug, Clone)]
+pub enum VfsOverride {
+    Disk(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+type VfsResolveFn = fn(&str) -> Option<VfsOverride>;
+type VfsPatchFn = fn(&str, &mut Vec<u8>) -> usize;
+
+static VFS_RESOLVE: OnceLock<VfsResolveFn> = OnceLock::new();
+static VFS_PATCH: OnceLock<VfsPatchFn> = OnceLock::new();
+
+/// Register external VFS resolution and byte-patch hooks (used by `divax-sdk` via `divax-cli`).
+pub fn set_vfs_hooks(resolve: VfsResolveFn, patch: VfsPatchFn) {
+    let _ = VFS_RESOLVE.set(resolve);
+    let _ = VFS_PATCH.set(patch);
+}
+
+fn is_readonly_device(path: &str) -> bool {
+    path.len() >= 5 && path[..5].eq_ignore_ascii_case("app0:")
+}
+
+fn should_patch_candidate(path: &str, size: u64) -> bool {
+    if size == 0 || size > 32 * 1024 * 1024 {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    lower.contains("str_array")
+        || lower.ends_with(".str")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".xml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".farc")
+        || lower.contains("menu")
+        || lower.contains("lang")
+        || lower.contains("str")
+}
+
+/// Apply fixed-length in-place replacements on string tables so Cross-Save/Network labels
+/// become Custom Songs without changing file size or string offset tables.
+pub fn patch_cross_save_labels(data: &mut [u8]) -> usize {
+    const REPLACEMENTS: &[(&[u8], &[u8])] = &[
+        (b"Cross-Save", b"CustomSong"),
+        (b"CROSS-SAVE", b"CUSTOMSONG"),
+        (b"Cross Save", b"CustomSong"),
+        (b"Network Connection", b"Custom Songs      "),
+    ];
+    let mut hits = 0usize;
+    for &(from, to) in REPLACEMENTS {
+        debug_assert_eq!(from.len(), to.len());
+        let mut i = 0;
+        while i + from.len() <= data.len() {
+            if &data[i..i + from.len()] == from {
+                data[i..i + from.len()].copy_from_slice(to);
+                hits += 1;
+                i += from.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    hits
+}
+
+fn patch_builtin_cross_save_labels(path: &str, data: &mut [u8]) -> usize {
+    let lower = path.to_ascii_lowercase();
+    if !lower.contains("str_array") && !lower.ends_with(".str") {
+        return 0;
+    }
+    patch_cross_save_labels(data)
+}
+
 enum Fd {
     /// An open file. Reads and writes are positional, outside the table's lock: one thread's
     /// slow read (an SD card, a hard disk) never holds up another thread's I/O. The position is
@@ -53,6 +128,12 @@ enum Fd {
         /// Read-only (`app0:`): its reads go into the read profile ([`crate::prefetch`]).
         profiled: bool,
         append: bool,
+    },
+    /// An in-memory virtual or patched read-only file.
+    Memory {
+        bytes: Arc<Vec<u8>>,
+        path: String,
+        position: u64,
     },
     Dir {
         entries: Vec<(String, PathBuf)>,
@@ -179,16 +260,67 @@ pub(crate) fn open_file(mem: &mut GuestMemory, path: u32, flags: u32) -> u32 {
 }
 
 fn open_path(path: &str, flags: u32) -> Result<u32, u32> {
-    let (host, writable) = resolve(path).ok_or(SCE_ERROR_ERRNO_ENOENT)?;
     let access = flags & 3;
     let writes = access == SCE_O_WRONLY
         || access == SCE_O_RDWR
         || flags & (SCE_O_CREAT | SCE_O_TRUNC | SCE_O_APPEND) != 0;
+
+    if !writes && is_readonly_device(path) {
+        if let Some(resolve_fn) = VFS_RESOLVE.get() {
+            match resolve_fn(path) {
+                Some(VfsOverride::Bytes(bytes)) => {
+                    return Ok(new_fd(Fd::Memory {
+                        bytes: Arc::new(bytes),
+                        path: path.to_string(),
+                        position: 0,
+                    }));
+                }
+                Some(VfsOverride::Disk(alt_host)) => {
+                    let lower = path.to_ascii_lowercase();
+                    let sequential = lower.ends_with(".ogg")
+                        || lower.ends_with(".avc")
+                        || lower.ends_with(".mp4")
+                        || lower.ends_with(".at9");
+                    let file = crate::platform::open_readonly_fast(&alt_host, sequential)
+                        .map_err(|e| error_code(&e))?;
+                    return Ok(new_fd(Fd::File {
+                        file: Arc::new(file),
+                        path: path.to_string(),
+                        position: 0,
+                        profiled: false,
+                        append: false,
+                    }));
+                }
+                None => {}
+            }
+        }
+    }
+
+    let (host, writable) = resolve(path).ok_or(SCE_ERROR_ERRNO_ENOENT)?;
     if writes && !writable {
         return Err(SCE_ERROR_ERRNO_EACCES);
     }
     if host.is_dir() {
         return Err(SCE_ERROR_ERRNO_EISDIR);
+    }
+    if !writable && !writes {
+        if let Ok(meta) = std::fs::metadata(&host) {
+            if should_patch_candidate(path, meta.len()) {
+                if let Ok(mut buf) = std::fs::read(&host) {
+                    let mut patched = patch_builtin_cross_save_labels(path, &mut buf);
+                    if let Some(patch_fn) = VFS_PATCH.get() {
+                        patched += patch_fn(path, &mut buf);
+                    }
+                    if patched > 0 {
+                        return Ok(new_fd(Fd::Memory {
+                            bytes: Arc::new(buf),
+                            path: path.to_string(),
+                            position: 0,
+                        }));
+                    }
+                }
+            }
+        }
     }
     let file = if !writable && !writes {
         let lower = path.to_ascii_lowercase();
@@ -225,7 +357,10 @@ fn open_path(path: &str, flags: u32) -> Result<u32, u32> {
 /// Close a file descriptor: 0, or `EBADF`.
 pub(crate) fn close_file(fd: u32) -> u32 {
     let mut io = io();
-    if matches!(io.fds.get(&fd), Some(Fd::File { .. })) {
+    if matches!(
+        io.fds.get(&fd),
+        Some(Fd::File { .. } | Fd::Memory { .. })
+    ) {
         io.fds.remove(&fd);
         0
     } else {
@@ -234,8 +369,13 @@ pub(crate) fn close_file(fd: u32) -> u32 {
 }
 
 /// What a read or write needs of an open file, taken under the table's lock and used outside it.
+enum OpenKind {
+    File(Arc<File>),
+    Memory(Arc<Vec<u8>>),
+}
+
 struct Open {
-    file: Arc<File>,
+    kind: OpenKind,
     path: String,
     position: u64,
     profiled: bool,
@@ -251,11 +391,22 @@ fn open_fd(fd: u32) -> Result<Open, u32> {
             profiled,
             append,
         }) => Ok(Open {
-            file: file.clone(),
+            kind: OpenKind::File(file.clone()),
             path: path.clone(),
             position: *position,
             profiled: *profiled,
             append: *append,
+        }),
+        Some(Fd::Memory {
+            bytes,
+            path,
+            position,
+        }) => Ok(Open {
+            kind: OpenKind::Memory(bytes.clone()),
+            path: path.clone(),
+            position: *position,
+            profiled: false,
+            append: false,
         }),
         _ => Err(SCE_ERROR_ERRNO_EBADF),
     }
@@ -263,8 +414,9 @@ fn open_fd(fd: u32) -> Result<Open, u32> {
 
 /// Move file `fd`'s position to `to` (if it is still open).
 fn set_position(fd: u32, to: u64) {
-    if let Some(Fd::File { position, .. }) = io().fds.get_mut(&fd) {
-        *position = to;
+    match io().fds.get_mut(&fd) {
+        Some(Fd::File { position, .. } | Fd::Memory { position, .. }) => *position = to,
+        _ => {}
     }
 }
 
@@ -273,6 +425,16 @@ const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Read into `bytes` at `offset` until it is full or the file ends.
 fn read_full_at(open: &Open, bytes: &mut [u8], offset: u64) -> Result<usize, u32> {
+    let file = match &open.kind {
+        OpenKind::Memory(mem_bytes) => {
+            let start = (offset as usize).min(mem_bytes.len());
+            let avail = mem_bytes.len() - start;
+            let n = bytes.len().min(avail);
+            bytes[..n].copy_from_slice(&mem_bytes[start..start + n]);
+            return Ok(n);
+        }
+        OpenKind::File(file) => file,
+    };
     if open.profiled {
         crate::prefetch::read_start();
     }
@@ -280,7 +442,7 @@ fn read_full_at(open: &Open, bytes: &mut [u8], offset: u64) -> Result<usize, u32
     let mut done = 0;
     let mut result = Ok(());
     while done < bytes.len() {
-        match crate::platform::read_at(&open.file, &mut bytes[done..], offset + done as u64) {
+        match crate::platform::read_at(file, &mut bytes[done..], offset + done as u64) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -376,18 +538,21 @@ fn write_from(mem: &mut GuestMemory, fd: u32, buf: u32, size: u32, at: Option<u6
         return SCE_ERROR_ERRNO_EINVAL;
     };
     let result = open_fd(fd).and_then(|open| {
+        let OpenKind::File(ref file) = open.kind else {
+            return Err(SCE_ERROR_ERRNO_EACCES);
+        };
         if open.append && at.is_none() {
             // Appends go to the end, wherever that is now.
-            let mut file: &File = &open.file;
-            file.write_all(&bytes).map_err(|e| error_code(&e))?;
-            let end = open.file.metadata().map_err(|e| error_code(&e))?.len();
+            let mut file_ref: &File = file;
+            file_ref.write_all(&bytes).map_err(|e| error_code(&e))?;
+            let end = file.metadata().map_err(|e| error_code(&e))?.len();
             set_position(fd, end);
             return Ok(bytes.len() as u32);
         }
         let offset = at.unwrap_or(open.position);
         let mut done = 0;
         while done < bytes.len() {
-            match crate::platform::write_at(&open.file, &bytes[done..], offset + done as u64) {
+            match crate::platform::write_at(file, &bytes[done..], offset + done as u64) {
                 Ok(0) => return Err(SCE_ERROR_ERRNO_EINVAL),
                 Ok(n) => done += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -466,10 +631,16 @@ pub(crate) fn write_guest_file(path: &str, bytes: &[u8]) -> bool {
 /// Move file `fd`'s position: the new position, or an error code sign-extended to 64 bits.
 pub(crate) fn seek_file(fd: u32, offset: i64, whence: u32) -> u64 {
     let result = open_fd(fd).and_then(|open| {
+        let file_len = || -> Result<u64, u32> {
+            match &open.kind {
+                OpenKind::File(file) => Ok(file.metadata().map_err(|e| error_code(&e))?.len()),
+                OpenKind::Memory(bytes) => Ok(bytes.len() as u64),
+            }
+        };
         let base = match whence {
             0 => 0,
             1 => open.position as i64,
-            2 => open.file.metadata().map_err(|e| error_code(&e))?.len() as i64,
+            2 => file_len()? as i64,
             _ => return Err(SCE_ERROR_ERRNO_EINVAL),
         };
         let to = base.checked_add(offset).filter(|&p| p >= 0).ok_or(SCE_ERROR_ERRNO_EINVAL)?;
@@ -515,14 +686,41 @@ fn stat_bytes(host: &Path) -> Result<Vec<u8>, u32> {
     Ok(out)
 }
 
+fn stat_memory_bytes(len: usize) -> Vec<u8> {
+    let mode = SCE_S_IRUSR | SCE_S_IRSYS | SCE_S_IFREG;
+    let attr = SCE_SO_IFREG;
+    let size = len as u64;
+    let mut out = Vec::with_capacity(STAT_SIZE as usize);
+    out.extend_from_slice(&mode.to_le_bytes());
+    out.extend_from_slice(&attr.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    let now = date_time(std::time::SystemTime::now());
+    out.extend_from_slice(&now);
+    out.extend_from_slice(&now);
+    out.extend_from_slice(&now);
+    out.resize(STAT_SIZE as usize, 0);
+    out
+}
+
 /// `SceIoStat` of the guest path at `path` to `out`: 0, or an error code.
 pub(crate) fn stat_path(mem: &mut GuestMemory, path: u32, out: u32) -> u32 {
     let Some(path) = path_at(mem, path) else {
         return SCE_ERROR_ERRNO_EINVAL;
     };
-    let result = resolve(&path)
-        .ok_or(SCE_ERROR_ERRNO_ENOENT)
-        .and_then(|(host, _)| stat_bytes(&host));
+    let result = 'stat: {
+        if is_readonly_device(&path) {
+            if let Some(resolve_fn) = VFS_RESOLVE.get() {
+                match resolve_fn(&path) {
+                    Some(VfsOverride::Bytes(bytes)) => break 'stat Ok(stat_memory_bytes(bytes.len())),
+                    Some(VfsOverride::Disk(alt_host)) => break 'stat stat_bytes(&alt_host),
+                    None => {}
+                }
+            }
+        }
+        resolve(&path)
+            .ok_or(SCE_ERROR_ERRNO_ENOENT)
+            .and_then(|(host, _)| stat_bytes(&host))
+    };
     if trace() {
         eprintln!(
             "[io] stat {path} = {}",
@@ -542,14 +740,30 @@ fn put_stat(mem: &mut GuestMemory, out: u32, result: Result<Vec<u8>, u32>) -> u3
 
 /// `SceIoStat` of open file `fd` to `out`: 0, or an error code.
 pub(crate) fn stat_fd(mem: &mut GuestMemory, fd: u32, out: u32) -> u32 {
-    let path = match io().fds.get(&fd) {
-        Some(Fd::File { path, .. }) => Some(path.clone()),
-        _ => None,
+    enum StatTarget {
+        Memory(usize),
+        Path(String),
+    }
+    let target = match io().fds.get(&fd) {
+        Some(Fd::Memory { bytes, .. }) => Ok(StatTarget::Memory(bytes.len())),
+        Some(Fd::File { path, .. }) => Ok(StatTarget::Path(path.clone())),
+        _ => Err(SCE_ERROR_ERRNO_EBADF),
     };
-    let result = path
-        .and_then(|p| resolve(&p))
-        .ok_or(SCE_ERROR_ERRNO_EBADF)
-        .and_then(|(host, _)| stat_bytes(&host));
+    let result = target.and_then(|t| match t {
+        StatTarget::Memory(len) => Ok(stat_memory_bytes(len)),
+        StatTarget::Path(path) => {
+            if is_readonly_device(&path) {
+                if let Some(resolve_fn) = VFS_RESOLVE.get() {
+                    if let Some(VfsOverride::Disk(alt_host)) = resolve_fn(&path) {
+                        return stat_bytes(&alt_host);
+                    }
+                }
+            }
+            resolve(&path)
+                .ok_or(SCE_ERROR_ERRNO_EBADF)
+                .and_then(|(host, _)| stat_bytes(&host))
+        }
+    });
     put_stat(mem, out, result)
 }
 

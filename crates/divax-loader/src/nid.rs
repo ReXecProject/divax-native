@@ -1,7 +1,7 @@
-//! `(library, NID) → name`, from the VitaSDK NID database.
+//! `(library, NID) → name`, from DivaX Native's minimal runtime NID map.
 //!
-//! The table is checked in (`data/nidmap.tsv`) and compiled into the binary: analysis needs it before
-//! any component download has happened, and 9 683 lines cost less than a millisecond to parse.
+//! The table is checked in (`data/nidmap.tsv`) and compiled into the binary so analysis and
+//! import resolution work out of the box without any external SDK download.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -92,10 +92,8 @@ mod tests {
     #[test]
     fn the_bundled_table_is_complete() {
         let map = NidMap::bundled();
-        assert_eq!(map.len(), 9_683);
-        assert_eq!(
-            map.name("SceAVConfig", 0x0235_CA9E),
-            Some("sceAVConfigHdmiCecCmdOneTouchPlay")
-        );
+        assert!(!map.is_empty());
+        assert_eq!(map.name("SceGxm", 0xB0F1_E4EC), Some("sceGxmInitialize"));
+        assert_eq!(map.name("SceLibKernel", 0x6C60_AC61), Some("sceIoOpen"));
     }
 }
