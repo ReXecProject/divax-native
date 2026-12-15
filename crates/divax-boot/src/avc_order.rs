@@ -60,13 +60,15 @@ impl Bits {
     }
 }
 
-/// The SPS fields slice headers need.
+/// The SPS fields slice headers and sizing need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sps {
     log2_max_frame_num: u32,
     poc_type: u32,
     log2_max_poc_lsb: u32,
     frame_mbs_only: bool,
+    coded_width: u32,
+    coded_height: u32,
 }
 
 fn parse_sps(payload: &[u8]) -> Option<Sps> {
@@ -110,15 +112,34 @@ fn parse_sps(payload: &[u8]) -> Option<Sps> {
     }
     r.ue()?; // max_num_ref_frames
     r.bit()?;
-    r.ue()?;
-    r.ue()?;
+    let pic_width_in_mbs_minus1 = r.ue()?;
+    let pic_height_in_map_units_minus1 = r.ue()?;
     let frame_mbs_only = r.bit()? == 1;
+    let coded_width = (pic_width_in_mbs_minus1 + 1).saturating_mul(16);
+    let coded_height = (2 - u32::from(frame_mbs_only))
+        .saturating_mul(pic_height_in_map_units_minus1 + 1)
+        .saturating_mul(16);
     Some(Sps {
         log2_max_frame_num,
         poc_type,
         log2_max_poc_lsb,
         frame_mbs_only,
+        coded_width,
+        coded_height,
     })
+}
+
+/// Returns the coded `(width, height)` of the first SPS NAL unit in `nals`, if present.
+pub(crate) fn sps_coded_size(nals: &[&[u8]]) -> Option<(u32, u32)> {
+    for nal in nals {
+        let (&head, payload) = nal.split_first()?;
+        if head & 0x1F == 7
+            && let Some(sps) = parse_sps(payload)
+        {
+            return Some((sps.coded_width, sps.coded_height));
+        }
+    }
+    None
 }
 
 /// Puts decoded pictures back in display order.
@@ -247,6 +268,13 @@ mod tests {
             (Some(0), Some(1), Some(2), Some(3))
         );
         assert_eq!(Bits::new(&[0, 0, 3, 1]).data, vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn sps_coded_size_reads_macroblock_dimensions() {
+        // Baseline SPS for 640x352 (40x22 macroblocks, frame_mbs_only=1).
+        let sps = [0x67u8, 0x42, 0x00, 0x1E, 0xF6, 0x05, 0x01, 0x68];
+        assert_eq!(sps_coded_size(&[&sps]), Some((640, 352)));
     }
 
     #[test]

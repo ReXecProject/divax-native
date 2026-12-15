@@ -1289,7 +1289,7 @@ fn draw_one(
 
 /// How long a surface nothing draws to is kept, in seconds: after that its memory may be
 /// something else.
-const SURFACE_SECONDS: u64 = 2;
+const SURFACE_SECONDS: u64 = 4;
 /// The game's frame rate in force (60, or a song's 120 or up to 240), which surfaces' ages are
 /// counted in.
 static FRAME_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60);
@@ -1300,10 +1300,10 @@ pub fn set_frame_rate(fps: u32) {
 }
 
 /// Frames after which a surface nothing draws to is forgotten: [`SURFACE_SECONDS`] at the frame
-/// rate in force (120 frames at 60 fps, 480 at 240), so a layer the game draws once and keeps
-/// showing (a song's header, a menu's background) lasts as long whatever the frame rate.
+/// rate in force (at least 240 frames), so a layer the game draws once and keeps showing
+/// survives rate transitions without premature eviction.
 pub fn surface_life() -> u64 {
-    SURFACE_SECONDS * FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed)
+    (SURFACE_SECONDS * FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed)).clamp(240, 1920)
 }
 
 /// The renderer: what carries over from frame to frame.

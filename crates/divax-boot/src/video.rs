@@ -26,6 +26,7 @@ const PIXEL_YUV420_PACKED_RASTER: u32 = 0x20;
 /// the info block whose timestamp is at 92.
 const PIC_PIXEL_TYPE: u32 = 4;
 const PIC_PITCH: u32 = 8;
+const PIC_FRAME_WIDTH: u32 = 12;
 const PIC_FRAME_HEIGHT: u32 = 16;
 const PIC_HORIZONTAL: u32 = 20;
 const PIC_VERTICAL: u32 = 24;
@@ -55,16 +56,25 @@ struct Decoder {
 
 /// When (ns since boot) the game last decoded a picture; `0` = never.
 static LAST_DECODE_NS: AtomicU64 = AtomicU64::new(0);
+/// Number of currently active AVC decoders between first decode and `avc_stop`/`avc_delete`.
+static RUNNING_DECODERS: AtomicU32 = AtomicU32::new(0);
 
-/// Whether a movie is playing now.
+/// Whether a movie is actively playing frames now (recent decode activity).
 pub fn playing() -> bool {
     movie_playing(crate::devices::boot_time().elapsed().as_nanos() as u64)
 }
 
-/// Whether a movie is playing: a picture was decoded in the last quarter second.
+/// Whether a movie is actively decoding frames: uses a 500 ms decode recency window so
+/// pre-created/warmed decoders idle during a 3D intro do not trigger movie frame pacing.
 pub(crate) fn movie_playing(now_ns: u64) -> bool {
     let last = LAST_DECODE_NS.load(Ordering::Relaxed);
-    last != 0 && now_ns.saturating_sub(last) < 250_000_000
+    last != 0 && now_ns.saturating_sub(last) < 500_000_000
+}
+
+/// Whether any AVC decoder is currently alive or recently decoded frames (used to skip
+/// write-watch protection on large video frame buffers while a decoder is resident).
+pub fn decoder_active() -> bool {
+    RUNNING_DECODERS.load(Ordering::Relaxed) > 0 || playing()
 }
 
 fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
@@ -187,11 +197,11 @@ fn write_decoded_or_black(
         return;
     }
     let pixel = rd(mem, picture + PIC_PIXEL_TYPE);
-    let pitch = rd(mem, picture + PIC_PITCH).max(width);
-    let rows = rd(mem, picture + PIC_FRAME_HEIGHT).max(height);
-    let plane = rd(mem, picture + PIC_PLANES);
     let out_w = frame.map_or(width, |f| f.width);
     let out_h = frame.map_or(height, |f| f.height);
+    let pitch = out_w;
+    let rows = out_h;
+    let plane = rd(mem, picture + PIC_PLANES);
 
     // A picture left on the GPU: published under the plane's address, the memory untouched.
     #[cfg(target_os = "linux")]
@@ -294,6 +304,9 @@ fn write_decoded_or_black(
         };
         wbytes(mem, plane, &bytes);
     }
+    wr(mem, picture + PIC_PITCH, pitch);
+    wr(mem, picture + PIC_FRAME_WIDTH, out_w);
+    wr(mem, picture + PIC_FRAME_HEIGHT, rows);
     wr(mem, picture + PIC_HORIZONTAL, out_w);
     wr(mem, picture + PIC_VERTICAL, out_h);
     // Frames carry the decoder's own counter when the game gave no timestamp; give back its -1.
@@ -333,12 +346,20 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
         let Some(d) = map.get_mut(&handle) else {
             return SCE_AVCDEC_ERROR_INVALID_PARAM;
         };
+        let nals = parse_annex_b(&es);
+        if let Some((sw, sh)) = crate::avc_order::sps_coded_size(&nals)
+            && sw > 0
+            && sh > 0
+        {
+            d.width = sw;
+            d.height = sh;
+        }
         // Decoders that give decode order get their pictures sorted here; the others already
         // sort them.
         let key = if host::HostDecoder::DISPLAY_ORDER {
             None
         } else {
-            d.order.key(&parse_annex_b(&es))
+            d.order.key(&nals)
         };
         // NV12 into a buffer exactly the picture's size: the picture can stay on the GPU.
         #[cfg(target_os = "linux")]
@@ -359,6 +380,8 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
             (f, _) => f,
         };
         if let Some(ref f) = decoded {
+            d.width = f.width;
+            d.height = f.height;
             if trace_video() {
                 static SHOWN: AtomicU32 = AtomicU32::new(0);
                 let n = SHOWN.fetch_add(1, Ordering::Relaxed);
@@ -373,7 +396,10 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
             d.last_frame = Some(f.clone());
         }
         d.pts = pts;
-        d.running = true;
+        if !d.running {
+            d.running = true;
+            RUNNING_DECODERS.fetch_add(1, Ordering::Relaxed);
+        }
         (d.width, d.height, decoded, d.last_frame.clone())
     };
     write_decoded_or_black(mem, array, w, h, frame.as_ref().or(prev.as_ref()), pts);
@@ -428,6 +454,9 @@ pub(crate) fn avc_stop(mem: &mut GuestMemory, ctrl: u32, array: u32) -> u32 {
             finished.or_else(|| d.last_frame.clone()),
         );
         d.running = false;
+        if out.0 {
+            RUNNING_DECODERS.fetch_sub(1, Ordering::Relaxed);
+        }
         out
     };
     let (was_running, w, h, pts, frame) = snapshot;
@@ -457,7 +486,10 @@ pub(crate) fn avc_delete(mem: &mut GuestMemory, ctrl: u32) -> u32 {
         return SCE_AVCDEC_ERROR_INVALID_POINTER;
     }
     let handle = rd(mem, ctrl);
-    if decoders().remove(&handle).is_some() {
+    if let Some(d) = decoders().remove(&handle) {
+        if d.running {
+            RUNNING_DECODERS.fetch_sub(1, Ordering::Relaxed);
+        }
         0
     } else {
         SCE_AVCDEC_ERROR_INVALID_PARAM
@@ -509,5 +541,66 @@ mod tests {
         assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1E]);
         assert_eq!(nals[1], &[0x68, 0xCE, 0x3C, 0x80]);
         assert_eq!(nals[2], &[0x65, 0x88, 0x84, 0x21]);
+    }
+
+    #[test]
+    fn write_decoded_uses_stream_size_over_decoder_max() {
+        let mut mem = GuestMemory::new(0x10_0000).unwrap();
+        let array = 0x1000u32;
+        let list = 0x1100u32;
+        let pic = 0x1200u32;
+        let plane = 0x2_0000u32;
+
+        mem.write_u32(array, 0).unwrap();
+        mem.write_u32(array + 8, list).unwrap();
+        mem.write_u32(list, pic).unwrap();
+
+        mem.write_u32(pic + PIC_PIXEL_TYPE, PIXEL_YUV420_PACKED_RASTER)
+            .unwrap();
+        // Guest initializes ring slots to max 960x544 before receiving the first 640x352 output.
+        mem.write_u32(pic + PIC_PITCH, 960).unwrap();
+        mem.write_u32(pic + PIC_FRAME_WIDTH, 960).unwrap();
+        mem.write_u32(pic + PIC_FRAME_HEIGHT, 544).unwrap();
+        mem.write_u32(pic + PIC_PLANES, plane).unwrap();
+
+        // Guard byte right after the 640x352 NV12 buffer (337,920 bytes).
+        let nv12_len = 640usize * 352 * 3 / 2;
+        mem.write_u8(plane + nv12_len as u32, 0xAA).unwrap();
+
+        // Both a pre-output black frame (from SPS size 640x352) and a decoded 640x352 frame must
+        // stay within 640x352 and update all five SceAvcdecFrame dimension fields.
+        write_decoded_or_black(&mut mem, array, 640, 352, None, (u32::MAX, u32::MAX));
+        assert_eq!(mem.read_u32(pic + PIC_PITCH), Some(640));
+        assert_eq!(mem.read_u32(pic + PIC_FRAME_WIDTH), Some(640));
+        assert_eq!(mem.read_u32(pic + PIC_FRAME_HEIGHT), Some(352));
+        assert_eq!(mem.read_u32(pic + PIC_HORIZONTAL), Some(640));
+        assert_eq!(mem.read_u32(pic + PIC_VERTICAL), Some(352));
+        assert_eq!(mem.read_u8(plane), Some(0x10));
+        assert_eq!(mem.read_u8(plane + (nv12_len - 1) as u32), Some(0x80));
+        assert_eq!(mem.read_u8(plane + nv12_len as u32), Some(0xAA));
+
+        mem.write_u32(pic + PIC_PITCH, 960).unwrap();
+        mem.write_u32(pic + PIC_FRAME_WIDTH, 960).unwrap();
+        mem.write_u32(pic + PIC_FRAME_HEIGHT, 544).unwrap();
+
+        let frame = DecodedFrame {
+            width: 640,
+            height: 352,
+            y_plane: vec![0x55; 640 * 352],
+            uv_plane: vec![0x99; 640 * 352 / 2],
+            pts: (10, 1),
+        };
+        write_decoded_or_black(&mut mem, array, 960, 544, Some(&frame), (u32::MAX, u32::MAX));
+
+        assert_eq!(mem.read_u32(pic + PIC_PITCH), Some(640));
+        assert_eq!(mem.read_u32(pic + PIC_FRAME_WIDTH), Some(640));
+        assert_eq!(mem.read_u32(pic + PIC_FRAME_HEIGHT), Some(352));
+        assert_eq!(mem.read_u32(pic + PIC_HORIZONTAL), Some(640));
+        assert_eq!(mem.read_u32(pic + PIC_VERTICAL), Some(352));
+        assert_eq!(mem.read_u8(plane), Some(0x55));
+        assert_eq!(mem.read_u8(plane + (640 * 352 - 1) as u32), Some(0x55));
+        assert_eq!(mem.read_u8(plane + (640 * 352) as u32), Some(0x99));
+        assert_eq!(mem.read_u8(plane + (nv12_len - 1) as u32), Some(0x99));
+        assert_eq!(mem.read_u8(plane + nv12_len as u32), Some(0xAA));
     }
 }

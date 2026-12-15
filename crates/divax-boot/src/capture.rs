@@ -131,7 +131,7 @@ struct Capture {
 /// Frames a texture or static buffer is kept for after it was last used.
 const KEPT_FRAMES: u64 = 120;
 /// Frames a kept buffer must stay the same before it is write-watched instead of hashed.
-const STABLE_FRAMES: u8 = 2;
+const STABLE_FRAMES: u8 = 8;
 /// Upper RAM budget for live-capture kept buffers/textures (important for 8 GB systems).
 const KEPT_MAX_BYTES: usize = 128 << 20;
 
@@ -782,7 +782,10 @@ fn kept_buffer(
     }
     // Data that stayed the same for a few frames is watched from here on. The pages are made
     // read-only before they are read, so that no write after the read goes unseen.
-    let watched = if c.kept.get(&key).is_some_and(|e| e.stable >= STABLE_FRAMES) {
+    // Skip write-watch on large active video frame buffers during playback to avoid per-frame
+    // `mprotect` + SIGBUS faults at 60–180 FPS when 30 FPS video decodes repeat every 2–6 frames.
+    let skip_video_watch = crate::video::decoder_active() && key.1 >= 128 * 1024;
+    let watched = if !skip_video_watch && c.kept.get(&key).is_some_and(|e| e.stable >= STABLE_FRAMES) {
         divax_rt::watch::protect(mem, key.0, key.1)
     } else {
         None

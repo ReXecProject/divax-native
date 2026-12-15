@@ -432,6 +432,17 @@ pub struct Renderer {
     overlay_tex: Option<(Arc<Overlay>, Tex)>,
     /// YUV conversion pipelines by variant (601/709 × NV12/I420), built on first use.
     yuv: [Option<Object<dyn MTLRenderPipelineState>>; 4],
+    /// Ring-buffered per-address YUV staging/output textures (keyed by `(frame_idx, data, w, h, two)`).
+    yuv_slots: HashMap<(usize, u32, u32, u32, bool), YuvSlot>,
+}
+
+struct YuvSlot {
+    luma: Tex,
+    first: Tex,
+    second: Option<Tex>,
+    out: Tex,
+    last_hash: u64,
+    used: u64,
 }
 
 fn note(outcome: &mut Outcome, text: String) {
@@ -584,7 +595,7 @@ impl Data<'_> {
             .iter()
             .filter_map(|b| {
                 let at = address.checked_sub(b.address)?;
-                (at.checked_add(size)? <= b.size).then_some((b.size - at, b.hash, at as usize))
+                (at.checked_add(size)? <= b.size).then(|| (b.size - at, b.hash, at as usize))
             })
             .max_by_key(|&(left, ..)| left)
             .map(|(_, hash, at)| (hash, at))
@@ -669,6 +680,7 @@ impl Renderer {
             overlay: None,
             overlay_tex: None,
             yuv: Default::default(),
+            yuv_slots: HashMap::new(),
         })
     }
 
@@ -1254,67 +1266,99 @@ impl Renderer {
             }
             Ok(())
         };
-        let luma = self.texture(
-            MTLPixelFormat::R8Unorm,
-            w,
-            h_aligned,
-            1,
-            MTLTextureUsage::ShaderRead,
-            MTLStorageMode::Shared,
-        )?;
-        upload(&luma, 0, w, h_aligned, stride, luma_len)?;
-        let first = self.texture(
-            if two {
-                MTLPixelFormat::RG8Unorm
-            } else {
-                MTLPixelFormat::R8Unorm
-            },
-            cw,
-            ch,
-            1,
-            MTLTextureUsage::ShaderRead,
-            MTLStorageMode::Shared,
-        )?;
-        upload(&first, luma_len, cw, ch, if two { stride } else { stride / 2 }, chroma_len)?;
-        let second = if two {
-            None
-        } else {
-            let tex = self.texture(
+        for ring in 0..IN_FLIGHT {
+            if let Some(slot) = self.yuv_slots.get_mut(&(ring, t.data, w, h, two))
+                && slot.last_hash == hash
+            {
+                slot.used = now;
+                return Ok(slot.out.clone());
+            }
+        }
+        let ring = self.frame % IN_FLIGHT;
+        let slot_key = (ring, t.data, w, h, two);
+        if !self.yuv_slots.contains_key(&slot_key) {
+            if self.yuv_slots.len() >= 8 * IN_FLIGHT
+                && let Some(oldest) = self
+                    .yuv_slots
+                    .iter()
+                    .min_by_key(|(_, v)| v.used)
+                    .map(|(&k, _)| k)
+            {
+                self.yuv_slots.remove(&oldest);
+            }
+            let luma = self.texture(
                 MTLPixelFormat::R8Unorm,
+                w,
+                h_aligned,
+                1,
+                MTLTextureUsage::ShaderRead,
+                MTLStorageMode::Shared,
+            )?;
+            let first = self.texture(
+                if two {
+                    MTLPixelFormat::RG8Unorm
+                } else {
+                    MTLPixelFormat::R8Unorm
+                },
                 cw,
                 ch,
                 1,
                 MTLTextureUsage::ShaderRead,
                 MTLStorageMode::Shared,
             )?;
-            upload(&tex, luma_len + chroma_len, cw, ch, stride / 2, chroma_len)?;
-            Some(tex)
-        };
-        self.convert_yuv(t, &luma, &first, second.as_ref(), hash, now, w as usize * h as usize * 4)
-    }
-
-    /// One pass from the YUV planes to a cached RGBA8 texture under `key`.
-    fn convert_yuv(
-        &mut self,
-        t: &Texture,
-        luma: &Tex,
-        first: &Tex,
-        second: Option<&Tex>,
-        hash: u64,
-        now: u64,
-        tex_bytes: usize,
-    ) -> Result<Tex, String> {
-        let (w, h) = (t.width, t.height);
-        let out = self.texture(
-            MTLPixelFormat::RGBA8Unorm,
-            w,
-            h,
-            1,
-            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
-            MTLStorageMode::Shared,
-        )?;
-        let variant = ((t.format >> 13) & 1) as usize + if second.is_some() { 2 } else { 0 };
+            let second = if two {
+                None
+            } else {
+                Some(self.texture(
+                    MTLPixelFormat::R8Unorm,
+                    cw,
+                    ch,
+                    1,
+                    MTLTextureUsage::ShaderRead,
+                    MTLStorageMode::Shared,
+                )?)
+            };
+            let out = self.texture(
+                MTLPixelFormat::RGBA8Unorm,
+                w,
+                h,
+                1,
+                MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+                MTLStorageMode::Private,
+            )?;
+            self.yuv_slots.insert(
+                slot_key,
+                YuvSlot {
+                    luma,
+                    first,
+                    second,
+                    out,
+                    last_hash: 0,
+                    used: now,
+                },
+            );
+        }
+        let variant = ((t.format >> 13) & 1) as usize + if !two { 2 } else { 0 };
         let pipeline = self.yuv_pipeline(variant)?;
+        let (luma, first, second, out) = {
+            let slot = self
+                .yuv_slots
+                .get_mut(&slot_key)
+                .ok_or("missing yuv slot")?;
+            slot.last_hash = hash;
+            slot.used = now;
+            (
+                slot.luma.clone(),
+                slot.first.clone(),
+                slot.second.clone(),
+                slot.out.clone(),
+            )
+        };
+        upload(&luma, 0, w, h_aligned, stride, luma_len)?;
+        upload(&first, luma_len, cw, ch, if two { stride } else { stride / 2 }, chroma_len)?;
+        if let Some(sec) = &second {
+            upload(sec, luma_len + chroma_len, cw, ch, stride / 2, chroma_len)?;
+        }
         let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: attachment 0 always exists.
@@ -1336,17 +1380,16 @@ impl Renderer {
         e.setRenderPipelineState(&pipeline);
         // SAFETY: the textures outlive the encoding; the draw is a bare triangle.
         unsafe {
-            e.setFragmentTexture_atIndex(Some(luma), 0);
-            e.setFragmentTexture_atIndex(Some(first), 1);
-            if let Some(second) = second {
-                e.setFragmentTexture_atIndex(Some(second), 2);
+            e.setFragmentTexture_atIndex(Some(&luma), 0);
+            e.setFragmentTexture_atIndex(Some(&first), 1);
+            if let Some(sec) = &second {
+                e.setFragmentTexture_atIndex(Some(sec), 2);
             }
             e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
         e.endEncoding();
         commands.commit();
-        self.upload_spend(tex_bytes as u64);
-        self.cache_texture(hash, t, &out, tex_bytes, now);
+        self.upload_spend((w as usize * h as usize * 4) as u64);
         Ok(out)
     }
 
@@ -2676,10 +2719,10 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
         let Some(fp) = &draw.fragment else {
             return false;
         };
-        // Cache only: an unparsed program's draws are skipped this frame
-        // anyway (see `parsed_or_parse`), so no pass is recorded for it yet.
         let Some(Ok(fs)) = self.programs.get(&fp.hash) else {
-            return false;
+            // If the fragment program is not cached yet, conservatively split when any bound
+            // texture matches the current render target so first-frame feedback draws never miss.
+            return draw.textures.iter().any(|(_, t)| t.data == surface);
         };
         fs.sampler_units.iter().any(|&unit| {
             draw.textures

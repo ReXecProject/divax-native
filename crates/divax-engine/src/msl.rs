@@ -23,7 +23,7 @@ using namespace metal;
 struct View { packed_float3 offset; packed_float3 scale; packed_float2 size; uint words; };
 struct FragInfo { uint words; float inv_scale; };
 inline float uf16(uint b) { return float(as_type<half>(ushort(b))); }
-inline uint pf16(float v) { return isnan(v) ? 0u : uint(as_type<ushort>(half(clamp(v, -65504.0f, 65504.0f)))); }
+inline uint pf16(float v) { return !isfinite(v) ? 0u : uint(as_type<ushort>(half(clamp(v, -65504.0f, 65504.0f)))); }
 inline float uc10(uint b) { return fmax(float(extract_bits(int(b), 0, 10)) / 255.0f, -2.0f); }
 inline uint pc10(float v) { return isnan(v) ? 0u : uint(int(rint(clamp(v, -2.0f, 2.0f) * 255.0f))) & 0x3FFu; }
 inline uint pu(float v, float hi) { return uint(fmin(fmax(v, 0.0f), hi)); }

@@ -439,6 +439,19 @@ fn measured_fps() -> f32 {
     f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed)).clamp(1.0, UNLIMITED_CAP as f32)
 }
 
+/// With VSync on and the display period known, the physical panel refresh rate (Hz) caps
+/// unlimited cadence so bursty queue submissions never spike `MEASURED_FPS_BITS`.
+fn vsync_display_hz() -> Option<f32> {
+    if !VSYNC.load(Ordering::Relaxed) {
+        return None;
+    }
+    let period = DISPLAY_PERIOD.load(Ordering::Relaxed);
+    if period == 0 {
+        return None;
+    }
+    Some((1_000_000_000.0 / period as f64) as f32).map(|hz| hz.clamp(24.0, UNLIMITED_CAP as f32))
+}
+
 /// The frame rate the guest is actually ticking at now (Hz). Fixed targets use their exact rate;
 /// unlimited follows the measured present cadence, which is what the games' per-frame timing
 /// accumulators must step by to stay in real time.
@@ -768,7 +781,7 @@ const MOVIE_PICTURE_NS: u64 = 33_366_667;
 /// Frames per movie picture at `fps`, and the gap between the ones after the first.
 fn movie_frames(fps: u32) -> (u64, u64) {
     let frames = ((u64::from(fps) * MOVIE_PICTURE_NS + 500_000_000) / 1_000_000_000).max(2);
-    (frames, 16_000_000 / (frames - 1))
+    (frames, 15_000_000 / (frames - 1))
 }
 
 /// Frame pacing while a movie plays (the game has just queued a frame for display).
@@ -786,10 +799,13 @@ fn movie_frames(fps: u32) -> (u64, u64) {
 /// 17.37 ms. Both sides clear the threshold by ~0.7 ms; the average rate, and so the game's speed,
 /// stay those of the target.
 pub(crate) fn align_movie_frame() {
+    mark_frame_thread();
     let now = boot_time().elapsed().as_nanos() as u64;
     let fps = match effective_fps(now) {
         30 => 0,
-        0 => UNLIMITED_CAP,
+        0 => vsync_display_hz()
+            .map(|hz| (hz.round() as u32).clamp(30, UNLIMITED_CAP))
+            .unwrap_or(UNLIMITED_CAP),
         fps => fps,
     };
     if fps == 0 || !crate::video::movie_playing(now) {
@@ -831,14 +847,71 @@ fn fast_load_enabled() -> bool {
     })
 }
 
+/// Whether the main frame-submission thread is active; once started, any other guest thread
+/// calling `wait_vblank` (such as a background movie/sync thread) paces independently on the
+/// hardware 59.94 Hz vblank clock without disturbing the main thread's frame counters or lock state.
+static FRAME_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IS_FRAME_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AUX_VBLANK_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static AUX_RETURNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Mark the calling thread as the main frame-submission thread (`guest-main`).
+pub(crate) fn mark_frame_thread() {
+    if !IS_FRAME_THREAD.with(|c| c.get()) {
+        IS_FRAME_THREAD.with(|c| c.set(true));
+        FRAME_THREAD_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+fn is_aux_vblank_thread() -> bool {
+    FRAME_THREAD_ACTIVE.load(Ordering::Acquire) && !IS_FRAME_THREAD.with(|c| c.get())
+}
+
 /// the rate the frame-rate setting gives.
 pub(crate) fn wait_vblank(count: u32) {
     frame_thread_priority();
+    let now = boot_time().elapsed().as_nanos() as u64;
+    let count_u64 = u64::from(count.max(1));
+    if is_aux_vblank_thread() {
+        let fast_load = fast_load_enabled()
+            && !divax_rt::system::song_playing()
+            && !crate::video::movie_playing(now)
+            && crate::prefetch::loading_io_active();
+        if fast_load {
+            AUX_VBLANK_TICK.with(|t| t.set(0));
+            return;
+        }
+        let period = VBLANK.as_nanos() as u64;
+        let current_tick = now / period;
+        let prev = AUX_VBLANK_TICK.with(|t| t.get());
+        let target_tick = next_vblank_tick(prev, current_tick, count_u64);
+        AUX_VBLANK_TICK.with(|t| t.set(target_tick));
+        let target = target_tick * period;
+        if target > now {
+            sleep_until(now, target);
+        }
+        if crate::video::trace_video() {
+            let back = boot_time().elapsed().as_nanos() as u64;
+            let work = now.saturating_sub(AUX_RETURNED.with(|r| r.replace(back)));
+            eprintln!(
+                "[vblank-aux] t={:.4} work={:.2} late={:.2} movie={}",
+                back as f64 / 1e9,
+                work as f64 / 1e6,
+                back.saturating_sub(target) as f64 / 1e6,
+                u8::from(crate::video::movie_playing(now))
+            );
+        }
+        return;
+    }
     // Unlimited still stops at the cap the measured clock can follow, so the refresh rate
     // the game scales its timing by always matches the frames it really gets.
-    let now = boot_time().elapsed().as_nanos() as u64;
     let fps = match effective_fps(now) {
-        0 => UNLIMITED_CAP,
+        0 => vsync_display_hz()
+            .map(|hz| (hz.round() as u32).clamp(30, UNLIMITED_CAP))
+            .unwrap_or(UNLIMITED_CAP),
         fps => fps,
     };
     // The tick counts periods of the rate in force; when that changes (a song starts or ends),
@@ -850,7 +923,7 @@ pub(crate) fn wait_vblank(count: u32) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         LOCKED_IDEAL.store(0, Ordering::Relaxed);
     }
-    let count = u64::from(count.max(1));
+    let count = count_u64;
     VBLANKS_SINCE_FRAME.fetch_add(count as u32, Ordering::Relaxed);
     let fast_load = fast_load_enabled()
         && !divax_rt::system::song_playing()
@@ -936,7 +1009,8 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
         let prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
         if prev_ns > 0 && now_ns > prev_ns {
             let dt = (now_ns - prev_ns) as f32 / 1_000_000_000.0;
-            let inst_fps = (1.0 / dt).clamp(10.0, UNLIMITED_CAP as f32);
+            let ceiling = vsync_display_hz().unwrap_or(UNLIMITED_CAP as f32);
+            let inst_fps = (1.0 / dt).clamp(10.0, ceiling);
             // The first real interval replaces the placeholder (60) outright; later intervals
             // smooth, so an unlimited run does not spend its first frames ramping up from 60.
             static SAMPLES: AtomicU64 = AtomicU64::new(0);
@@ -1367,5 +1441,36 @@ mod movie_pacing_tests {
                 "{fps}: {rate}"
             );
         }
+    }
+
+    #[test]
+    fn aux_thread_wait_vblank_paces_independently_of_frame_thread() {
+        struct ResetGuard(bool);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                FRAME_THREAD_ACTIVE.store(self.0, Ordering::Release);
+            }
+        }
+        let prev_active = FRAME_THREAD_ACTIVE.load(Ordering::Acquire);
+        let _guard = ResetGuard(prev_active);
+        let frame_thread_is_aux = std::thread::spawn(|| {
+            mark_frame_thread();
+            is_aux_vblank_thread()
+        })
+        .join()
+        .expect("frame marker thread");
+        assert!(!frame_thread_is_aux);
+
+        VBLANKS_SINCE_FRAME.store(0, Ordering::Relaxed);
+        AUX_VBLANK_TICK.with(|t| t.set(0));
+        let start = Instant::now();
+        wait_vblank(1);
+        let elapsed = start.elapsed();
+
+        assert_eq!(VBLANKS_SINCE_FRAME.load(Ordering::Relaxed), 0);
+        assert!(
+            elapsed >= Duration::from_millis(10),
+            "aux wait_vblank should sleep ~16.7 ms, got {elapsed:?}"
+        );
     }
 }
