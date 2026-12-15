@@ -894,7 +894,9 @@ pub fn command(args: &[String]) -> ExitCode {
         },
         None => settings.library.selected_game,
     };
-    let layout = Layout::for_game(&paths, game);
+    let layout = divax_core::library::find_installed(&paths, &settings, game)
+        .map(|i| i.layout)
+        .unwrap_or_else(|| Layout::for_game(&paths, game));
     if !layout.eboot().is_file() || !layout.app0.is_dir() {
         println!(
             "@error {} is not installed on this PC yet; install it first before building for Xbox One.",

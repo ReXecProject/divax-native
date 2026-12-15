@@ -131,19 +131,28 @@ pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
         if buf != 0 {
             let sample_count = len * channels;
             let byte_count = (sample_count * 2) as u32;
-            let mut pcm = Vec::with_capacity(sample_count);
-            if let Some(raw) = m.slice(buf, byte_count) {
-                for &[lo, hi] in raw.as_chunks::<2>().0 {
-                    pcm.push(i16::from_le_bytes([lo, hi]));
-                }
-            } else {
-                pcm.resize(sample_count, 0);
+            thread_local! {
+                static PCM: std::cell::RefCell<Vec<i16>> = const { std::cell::RefCell::new(Vec::new()) };
             }
-            crate::sound::mix_mod_audio(&mut pcm, channels);
-            out.push(&pcm);
-            let target = (out.cycle() + rate as usize / 200)
-                .max(rate as usize / 80)
-                .max(len);
+            PCM.with(|cell| {
+                let mut pcm = cell.borrow_mut();
+                pcm.clear();
+                pcm.reserve(sample_count);
+                if let Some(raw) = m.slice(buf, byte_count) {
+                    for &[lo, hi] in raw.as_chunks::<2>().0 {
+                        pcm.push(i16::from_le_bytes([lo, hi]));
+                    }
+                } else {
+                    pcm.resize(sample_count, 0);
+                }
+                crate::sound::mix_mod_audio(&mut pcm, channels);
+                out.push(&pcm);
+            });
+            // Two hardware periods queued (~4 ms on the direct ALSA path): enough slack for a
+            // busy guest thread without putting a whole block's worth of delay into the ring.
+            let target = (out.cycle() * 2)
+                .max(rate as usize / 250)
+                .max(len.min(rate as usize / 250));
             out.wait_until_queued(target, Duration::from_millis(500));
         } else {
             out.wait_until_queued(0, Duration::from_millis(100));
@@ -343,10 +352,7 @@ impl NgsVoice {
             let take = wanted.min(b.bytes - self.position);
             let at = b.data.wrapping_add(self.position);
             match m.slice(at, take) {
-                Some(bytes) => {
-                    let bytes = bytes.to_vec();
-                    self.decode(&bytes);
-                }
+                Some(bytes) => self.decode(bytes),
                 None => self.decode(&vec![0; take as usize]),
             }
             self.position += take;

@@ -104,6 +104,7 @@ impl Ring {
 /// One playing stream; dropped, it stops.
 pub struct Output {
     ring: Arc<Ring>,
+    rate: u32,
     channels: usize,
     device: os::Device,
 }
@@ -151,7 +152,7 @@ pub mod trace {
         }
     }
     /// Print and reset, at most every two seconds.
-    pub fn report(latency: f64) {
+    pub fn report(latency: f64, queued: usize, device: usize) {
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
@@ -160,7 +161,7 @@ pub mod trace {
         }
         *last = Some(now);
         eprintln!(
-            "[audio] pulls {} × {} frames · short {} ({} frames of silence) · least queued {} · longest gap {} µs · longest mix {} µs · heard after {:.1} ms",
+            "[audio] pulls {} × {} frames · short {} ({} frames of silence) · least queued {} · longest gap {} µs · longest mix {} µs · heard after {:.1} ms (ring {queued} + device {device} frames)",
             PULLS.swap(0, Ordering::Relaxed),
             FRAMES.load(Ordering::Relaxed),
             SHORT.swap(0, Ordering::Relaxed),
@@ -210,6 +211,7 @@ impl Output {
         });
         Some(Self {
             device: os::Device::start(fill, queued, rate, channels)?,
+            rate: rate.max(1),
             channels,
             ring,
         })
@@ -218,7 +220,11 @@ impl Output {
     pub fn push(&self, samples: &[i16]) {
         self.ring.push(samples);
         if trace::on() {
-            trace::report(self.latency());
+            trace::report(
+                self.latency(),
+                self.queued(),
+                self.device.latency_frames(),
+            );
         }
         record(samples, self.channels);
     }
@@ -245,7 +251,7 @@ impl Output {
     /// latency, safety offset and one hardware buffer.
     pub fn latency(&self) -> f64 {
         let device = self.device.latency_frames();
-        (self.queued() + device) as f64 / 48_000.0
+        (self.queued() + device) as f64 / f64::from(self.rate)
     }
 
     /// Frames the device takes per hardware cycle (0 until it has run once).

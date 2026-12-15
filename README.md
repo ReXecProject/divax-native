@@ -73,8 +73,9 @@ native controllers and audio devices.
   — 60 / 120 / unlimited — applies everywhere, menus and movies included.
 - **Native controllers:** macOS `GameController`, Windows XInput + `RawGameController`, Linux
   `evdev`, Android input, and Xbox One WinRT `Gamepad`.
-- **Desktop launcher:** sets up build tools, installs games, manages per-game saves and backups,
-  and builds Android APKs and Xbox One MSIX packages.
+- **Desktop launcher:** sets up build tools, installs games (into the data folder, a custom
+  folder, or an external disk), manages per-game saves and backups, detects games on connected
+  disks with a direct Play button, and builds Android APKs and Xbox One MSIX packages.
 - **Optional hardware video decoding:** VA-API or NVDEC on Linux (Intel, AMD, NVIDIA), VideoToolbox on macOS, Media Foundation
   on Windows, and MediaCodec on Android, with a software fallback.
 

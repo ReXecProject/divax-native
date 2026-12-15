@@ -39,15 +39,25 @@ The launcher checks the local toolchain when it starts. You can also run `divaxc
 
 ## Step 2: install a decrypted folder
 
-From the launcher, open **Install**, choose the folder, and press **Install**. From the command
-line:
+From the launcher, open **Install**, choose the folder, and press **Install**. On the same page,
+**Install location** chooses where the game is stored: the default data folder, any custom folder
+(including a folder on an external disk), or one click on a connected disk (**Install on this
+disk**). From the command line:
 
 ```sh
 divaxctl install --assets <decrypted-folder>
+divaxctl install --assets <decrypted-folder> --install-dir "/media/your-disk/DivaX"
 ```
 
-The installer reads `sce_sys/param.sfo` for the title, copies the tree into the data folder,
-recompiles the game's code, and builds the native program.
+The installer reads `sce_sys/param.sfo` for the title, copies the tree into the chosen install
+location (`<install-dir>/<TITLE_ID>`), recompiles the game's code, and builds the native program.
+The chosen `--install-dir` is saved in `settings.toml` so the launcher installs there too.
+
+When an external disk is connected, the launcher scans its folders (the conventional `DivaX/`
+folder and bounded folders holding `install.toml`) and lists the disk and any games found on it
+under **Connected disks** / **Games on connected disks**, each with a direct **Play** button.
+Unplugging the disk removes those entries; plugging it back in brings them back without
+reinstalling.
 
 | # | Stage | What it does |
 | :--- | :--- | :--- |

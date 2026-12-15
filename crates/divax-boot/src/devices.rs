@@ -429,10 +429,23 @@ fn effective_fps(now: u64) -> u32 {
 pub(crate) fn refresh_rate_hz() -> f32 {
     match effective_fps(boot_time().elapsed().as_nanos() as u64) {
         30 => 59.940_05,
-        0 => (f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed))
-            * vblanks_per_frame() as f32)
-            .clamp(60.0, 960.0),
+        0 => (measured_fps() * vblanks_per_frame() as f32).clamp(60.0, 960.0),
         fps => (fps * vblanks_per_frame()) as f32,
+    }
+}
+
+/// The present cadence measured from shown frames, as a sane Hz value.
+fn measured_fps() -> f32 {
+    f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed)).clamp(1.0, UNLIMITED_CAP as f32)
+}
+
+/// The frame rate the guest is actually ticking at now (Hz). Fixed targets use their exact rate;
+/// unlimited follows the measured present cadence, which is what the games' per-frame timing
+/// accumulators must step by to stay in real time.
+pub fn game_frame_rate() -> f32 {
+    match effective_fps(boot_time().elapsed().as_nanos() as u64) {
+        0 => measured_fps(),
+        fps => fps as f32,
     }
 }
 
@@ -454,16 +467,17 @@ static VSYNC: AtomicBool = AtomicBool::new(false);
 /// (ns), measured from presented frames; 0 until known.
 static DISPLAY_VBLANK: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_PERIOD: AtomicU64 = AtomicU64::new(0);
-static DISPLAY_OS_HZ: AtomicU32 = AtomicU32::new(0);
+/// The OS-reported display refresh rate (Hz), stored as `f32` bits; 0 until known.
+static DISPLAY_OS_HZ_BITS: AtomicU32 = AtomicU32::new(0);
 
-/// Record the OS display refresh rate (Hz) so sub-refresh presentation bursts are filtered out.
+/// Record the OS display refresh rate (Hz). This is the nominal display period before presented
+/// frames refine it; dropped frames (30/20 Hz gaps) must never be mistaken for the refresh rate.
 pub fn set_display_hz(hz: f32) {
-    let clamped = if (24.0..=480.0).contains(&hz) {
-        hz.round() as u32
-    } else {
-        0
-    };
-    DISPLAY_OS_HZ.store(clamped, Ordering::Relaxed);
+    let hz = if (24.0..=480.0).contains(&hz) { hz } else { 0.0 };
+    DISPLAY_OS_HZ_BITS.store(hz.to_bits(), Ordering::Relaxed);
+    if hz > 0.0 {
+        DISPLAY_PERIOD.store((1e9_f64 / f64::from(hz)).round() as u64, Ordering::Relaxed);
+    }
 }
 
 /// Tell frame pacing whether VSync is on.
@@ -515,9 +529,14 @@ pub fn note_presented(media_seconds: f64) {
         .zip(h.shown.iter().skip(1))
         .map(|(a, b)| b.saturating_sub(*a))
         .collect();
-    let os_hz = DISPLAY_OS_HZ.load(Ordering::Relaxed);
-    let min_gap = if os_hz > 0 {
-        (1_000_000_000u64 / (u64::from(os_hz) + 4)).max(3_500_000)
+    let os_hz = f32::from_bits(DISPLAY_OS_HZ_BITS.load(Ordering::Relaxed));
+    let nominal = if os_hz > 0.0 {
+        (1e9_f64 / f64::from(os_hz)).round() as u64
+    } else {
+        0
+    };
+    let min_gap = if nominal > 0 {
+        nominal / 2
     } else {
         3_500_000
     };
@@ -530,13 +549,29 @@ pub fn note_presented(media_seconds: f64) {
         return;
     }
     usable.sort_unstable();
-    let coarse = usable[usable.len() / 2];
-    // Whole refreshes in the span (a frame replaced in the queue shows up as a gap near 0).
-    let refreshes: u64 = gaps.iter().map(|&g| (g + coarse / 2) / coarse).sum();
+    // With the monitor's nominal rate known, count every gap in whole refreshes against that
+    // period: a 33 ms or 50 ms gap is two or three missed refreshes, not a 30/20 Hz display.
+    // Without it, use the low quartile (frames dropped shouldn't redefine the refresh rate).
+    let coarse = if nominal > 0 {
+        nominal
+    } else {
+        usable[usable.len() / 4].max(4_000_000)
+    };
+    let refreshes: u64 = gaps
+        .iter()
+        .map(|&g| ((g + coarse / 2) / coarse).max(0))
+        .sum();
     let span = h.shown.back().copied().unwrap_or(0) - h.shown.front().copied().unwrap_or(0);
     let period = if refreshes >= 16 { span / refreshes } else { coarse };
-    // Only a period near the coarse one (a long pause inside the span would skew it).
-    let period = if period.abs_diff(coarse) * 50 < coarse { period } else { coarse };
+    // Refine with the presentation timestamps only when the result stays very close to the
+    // monitor's nominal period (wake-up jitter or a long pause must not pull the lock rate
+    // below the display's true rate and cause periodic 32 ms slips).
+    let tolerance = if nominal > 0 { 400 } else { 50 };
+    let period = if period.abs_diff(coarse) * tolerance < coarse {
+        period
+    } else {
+        coarse
+    };
     DISPLAY_PERIOD.store(period, Ordering::Relaxed);
 }
 
@@ -626,8 +661,10 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64, u64)> {
     // The display refresh a whole number of frames per refresh (120 on 60 Hz):
     // pace at the game's rate on the refresh grid, subdividing the refresh,
     // instead of rounding the frame up to a whole refresh (which capped 120
-    // at the display's 60 and made the lock never engage).
-    let per_refresh = (refresh + frame - 1) / frame.max(1);
+    // at the display's 60 and made the lock never engage). Round to the nearest
+    // whole number: ceil() turns 2x8.333 ms into 3 when the refresh period is one
+    // nanosecond over 16.666 ms, making the lock flap between modes every frame.
+    let per_refresh = ((refresh + frame / 2) / frame.max(1)).max(1);
     // (grid quantum per frame, ideal step per frame)
     let (quantum, ideal) = if per_refresh > 1 && frame * per_refresh == refresh {
         (frame, frame)
@@ -900,13 +937,21 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
         if prev_ns > 0 && now_ns > prev_ns {
             let dt = (now_ns - prev_ns) as f32 / 1_000_000_000.0;
             let inst_fps = (1.0 / dt).clamp(10.0, UNLIMITED_CAP as f32);
-            let old = f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed));
-            let ema = old + (inst_fps - old) * 0.1;
+            // The first real interval replaces the placeholder (60) outright; later intervals
+            // smooth, so an unlimited run does not spend its first frames ramping up from 60.
+            static SAMPLES: AtomicU64 = AtomicU64::new(0);
+            let ema = if SAMPLES.fetch_add(1, Ordering::Relaxed) == 0 {
+                inst_fps
+            } else {
+                let old = f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed));
+                old + (inst_fps - old) * 0.15
+            };
             MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
         }
         if crate::video::trace_video() && crate::video::movie_playing(now_ns) {
             eprintln!("[frame] t={:.4}", now_ns as f64 / 1e9);
         }
+        trace_clock(mem, now_ns);
         let word = |i: u32| mem.read_u32(param + 4 * i).unwrap_or(0);
         note_frame_vblanks();
         let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -925,6 +970,44 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
         }
     }
     0
+}
+
+/// `DIVAX_TRACE_CLOCK=1`: once a second, what the timing engine is doing — target and effective
+/// guest frame rate, measured present rate, the refresh rate the games are told, and words at
+/// `DIVAX_TRACE_WORDS=0xADDR,...` (for tracing a game's own frame-rate fields).
+fn trace_clock(mem: &GuestMemory, now_ns: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_CLOCK").is_some()) {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now_ns.saturating_sub(last) < 1_000_000_000 {
+        return;
+    }
+    LAST.store(now_ns, Ordering::Relaxed);
+    let fps = effective_fps(now_ns);
+    let measured = f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed));
+    let mut words = String::new();
+    if let Some(spec) = std::env::var_os("DIVAX_TRACE_WORDS") {
+        for item in spec.to_str().unwrap_or("").split(',') {
+            let t = item.trim().trim_start_matches("0x");
+            if let Ok(addr) = u32::from_str_radix(t, 16)
+                && let Some(v) = mem.read_u32(addr)
+            {
+                words.push_str(&format!(" {addr:#x}={v:#x}({})", f32::from_bits(v)));
+            }
+        }
+    }
+    eprintln!(
+        "[clock] t={:.2} target={} effective={} measured={:.1} refresh={:.1} vpf={}{words}",
+        now_ns as f64 / 1e9,
+        target_fps(),
+        fps,
+        measured,
+        refresh_rate_hz(),
+        vblanks_per_frame(),
+    );
 }
 
 pub(crate) fn frames_shown() -> u64 {
@@ -1232,6 +1315,7 @@ mod press_tests {
         assert_eq!(display_lock(now + 300_000_000, 60), None);
         set_vsync(false);
         DISPLAY_PERIOD.store(0, Ordering::Relaxed);
+        DISPLAY_OS_HZ_BITS.store(0, Ordering::Relaxed);
     }
 
     #[test]

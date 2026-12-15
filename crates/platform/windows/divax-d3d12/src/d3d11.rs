@@ -1912,8 +1912,9 @@ impl Renderer11 {
 
     fn show_shaders(&mut self) -> Result<&ShowShaders, String> {
         if self.show.is_none() {
-            let vcode = self.compile(wgsl::SHOW, "vshow", naga::ShaderStage::Vertex)?;
-            let fcode = self.compile(wgsl::SHOW, "fshow", naga::ShaderStage::Fragment)?;
+            let show = wgsl::show_shader();
+            let vcode = self.compile(&show, "vshow", naga::ShaderStage::Vertex)?;
+            let fcode = self.compile(&show, "fshow", naga::ShaderStage::Fragment)?;
             let blend = self.blend_state(None)?;
             let raster = self.raster_state(0)?;
             let depth = self.depth_state(None)?;

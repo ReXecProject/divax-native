@@ -170,9 +170,12 @@ pub fn request_live_min(min: u32) {
 }
 
 /// Give a renderer frames with bounded backpressure so fast guest loops do not overflow the
-/// queue or force `render_gpu` to drop offscreen draw frames.
+/// queue or force `render_gpu` to drop offscreen draw frames. One frame may wait while the
+/// renderer draws the one it holds; deeper queues made the renderer draw several frames behind
+/// for every presented frame at high frame rates, halving the presented rate and causing the
+/// scale to pump.
 pub fn enable_live() -> Receiver<LiveFrame> {
-    let (send, receive) = std::sync::mpsc::sync_channel(2);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
     capture().live = Some(send);
     receive
 }
@@ -886,17 +889,22 @@ pub(crate) fn draw(mem: &GuestMemory, call: DrawCall) {
     }
 }
 
+/// `DIVAX_STRIP_DOF=1`: drop the guest depth-of-field chain as a diagnostic aid. Depth of field
+/// is part of the picture in all three titles and is kept by default.
+fn maybe_strip_dof(frame: &mut divax_engine::stream::Frame) {
+    static STRIP: OnceLock<bool> = OnceLock::new();
+    if *STRIP.get_or_init(|| std::env::var_os("DIVAX_STRIP_DOF").is_some_and(|v| v != "0")) {
+        strip_dof(frame);
+    }
+}
+
 /// Remove the guest depth-of-field chain, when the frame has one: a run of
 /// single-draw downsample scenes feeding from the main scene, then a composite
 /// scene mixing the sharp main scene with the last blur. The blur and composite
 /// scenes are dropped and every texture they fed is rebound to the sharp main
 /// scene, so the picture stays sharp on every backend (the composite blits
-/// simply mix the sharp texture with itself). `DIVAX_KEEP_DOF=1` restores it.
+/// simply mix the sharp texture with itself).
 fn strip_dof(frame: &mut divax_engine::stream::Frame) {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("DIVAX_KEEP_DOF").is_some_and(|v| v != "0")) {
-        return;
-    }
     let area = |s: &divax_engine::stream::Scene| u64::from(s.color.width) * u64::from(s.color.height);
     for m in 0..frame.scenes.len() {
         let main_data = frame.scenes[m].color.data;
@@ -969,7 +977,8 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
     {
         eprintln!("[gxm] cannot dump frame {index}: {e}");
     }
-    strip_dof(&mut frame);
+    // Depth of field is kept; stripping it is an opt-in diagnostic (`DIVAX_STRIP_DOF=1`).
+    maybe_strip_dof(&mut frame);
     let pending_live = if let Some(recording) = c.recording.take() {
         let cap = &mut *c;
         let kept_bytes = &mut cap.kept_bytes;

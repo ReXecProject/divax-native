@@ -66,6 +66,7 @@ pub fn command(
     let mut table = functions.to_vec();
     table.extend(divax_native::functions_for(
         active_game().spec().has_native_overrides,
+        active_game().spec().title_id,
     ));
     let _ = FUNCTIONS.set(table.leak());
     match args.first().map(String::as_str) {
@@ -124,8 +125,9 @@ fn help() {
          \n\
          SET UP AND INSTALL:\n\
          \x20   setup                            Get the developer tools, Rust, the runtime and its crates\n\
-         \x20   install --assets <folder> [--jobs <n>] [--pgo]\n\
+         \x20   install --assets <folder> [--install-dir <folder>] [--jobs <n>] [--pgo]\n\
          \x20                                    Recompile, build and pre-cache a decrypted game folder\n\
+         \x20                                    (--install-dir installs into a custom folder/disk)\n\
          \x20   install --rebuild                Recompile and rebuild the installed game\n\
          \x20   install --android [--jobs <n>]  Build the installed game as a signed arm64 APK\n\
          \x20                                    (the NDK is downloaded and set up as needed)\n\
@@ -579,7 +581,7 @@ fn doctor() -> ExitCode {
     println!("  settings file    {}", paths.config.display());
     println!("  display          {}", display.describe());
     println!(
-        "  resolution       native window / monitor, dynamic in songs for 60 FPS"
+        "  resolution       native window / monitor, dynamic for a 60 FPS target in every game"
     );
     println!(
         "  song frame rate  {} fps, vsync {}",
@@ -1539,21 +1541,6 @@ fn run_guest(args: &[String]) -> ExitCode {
         .fps
         .or_else(|| std::env::var("DIVAX_FPS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or(saved.graphics.target_fps);
-    let target_fps = match active_game() {
-        GameId::DivaF if target_fps == 0 || target_fps > 60 => {
-            eprintln!(
-                "[display] Project DIVA F: capping guest rate to 60 FPS (character tick accumulator freezes above 60 FPS)"
-            );
-            60
-        }
-        GameId::DivaF2nd if target_fps == 0 => {
-            eprintln!(
-                "[display] Project DIVA F 2nd: using locked 120 FPS for unlimited mode (cached refresh rate)"
-            );
-            120
-        }
-        _ => target_fps,
-    };
     divax_boot::devices::set_target_fps(target_fps);
     let vsync = options
         .vsync
@@ -1640,6 +1627,11 @@ pub fn shader_seed() -> &'static str {
 pub fn shader_cache_dir() -> Option<PathBuf> {
     if std::env::var_os("DIVAX_SHADER_CACHE").is_some_and(|v| v == "0") {
         return None;
+    }
+    if let Some(dir) = std::env::var_os("DIVAX_SHADER_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
     }
     Some(divax_core::game::Layout::for_game(&Paths::resolve(), active_game()).shaders)
 }

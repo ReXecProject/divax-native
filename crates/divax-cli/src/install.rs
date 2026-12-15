@@ -13,6 +13,7 @@
 //! Progress goes to stdout as `@stage <i> <name>`, `@progress <i> <0..1> <text>`, then `@done` or
 //! `@error <text>`; everything else on stdout and stderr is a log line.
 
+use divax_core::library;
 use divax_core::sfo::{self, AppInfo};
 use divax_core::Paths;
 use divax_core::game::{self, GameId, Installed, Layout};
@@ -36,6 +37,9 @@ pub struct Request {
     pub pgo: bool,
     /// Target game (`--game divax|divaf2nd`). Read from the folder's `param.sfo` when omitted.
     pub game: Option<GameId>,
+    /// Folder to install into (the game goes in `<install_dir>/<TITLE_ID>`); `None` uses the
+    /// configured library folder or its default.
+    pub install_dir: Option<PathBuf>,
 }
 
 fn stage(i: usize) {
@@ -73,22 +77,45 @@ fn toolchain(paths: &Paths) -> Result<Toolchain, String> {
 pub fn install(request: &Request) -> Result<(), String> {
     let paths = Paths::resolve();
     paths.ensure().map_err(|e| e.to_string())?;
+    let settings = divax_core::Settings::load(&paths.config).unwrap_or_default();
     if request.rebuild {
         let game = request.game.unwrap_or(GameId::DivaX);
-        let layout = Layout::for_game(&paths, game);
+        let layout = match &request.install_dir {
+            Some(dir) => Layout::for_game_in(&paths, game, dir),
+            None => library::find_installed(&paths, &settings, game)
+                .map(|i| i.layout)
+                .unwrap_or_else(|| {
+                    Layout::for_game_in(
+                        &paths,
+                        game,
+                        &library::install_root(&paths, &settings.library),
+                    )
+                }),
+        };
         return rebuild(request, &layout);
     }
-    install_from_folder(request, &paths)
+    let root = match &request.install_dir {
+        Some(dir) => dir.clone(),
+        None => library::install_root(&paths, &settings.library),
+    };
+    install_from_folder(request, &paths, &root)
 }
 
 /// Install from a folder of decrypted game files: the only source DivaX takes.
-fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
+fn install_from_folder(request: &Request, paths: &Paths, install_root: &Path) -> Result<(), String> {
     let started = Instant::now();
     stage(0);
     let source = &request.assets;
     if !source.is_dir() {
         return Err(format!("{} is not a folder.", source.display()));
     }
+    // Make sure the chosen location (for example on an external disk) exists and is writable.
+    std::fs::create_dir_all(install_root)
+        .map_err(|e| format!("{}: {e}", install_root.display()))?;
+    let probe = install_root.join(".divax-write-test");
+    std::fs::write(&probe, b"")
+        .map_err(|e| format!("Cannot write to install location {}: {e}", install_root.display()))?;
+    let _ = std::fs::remove_file(&probe);
 
     // The application tree is the folder itself or its `app0/`.
     let app0_src = if source.join("app0/sce_sys").is_dir() {
@@ -123,7 +150,7 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
         Some(expected) => expected,
         None => detected,
     };
-    let layout = Layout::for_game(paths, game);
+    let layout = Layout::for_game_in(paths, game, install_root);
 
     // The code: `exec/eboot.elf` beside the application, or an `eboot.elf` next to `sce_sys`.
     let elf_dir = [source.clone(), source.join("exec")]
@@ -161,15 +188,18 @@ fn install_from_folder(request: &Request, paths: &Paths) -> Result<(), String> {
         .into());
     }
     let need = (3u64 << 30) + (1u64 << 30);
-    if let Some(free) = free_space(&paths.library)
+    if let Some(free) = free_space(install_root)
         && free < need
     {
         return Err(format!(
-            "Not enough disk space: {:.1} GiB free, {:.1} GiB needed.",
+            "Not enough disk space in {}: {:.1} GiB free, {:.1} GiB needed.",
+            install_root.display(),
             gib(free),
             gib(need)
         ));
     }
+    println!("Installing to {}", layout.root.display());
+    println!("@install-dir {}", install_root.display());
     progress(0, 1.0, &format!("{title} · v{version}"));
 
     for dir in [
@@ -294,6 +324,7 @@ fn shader_cache(layout: &Layout) -> Result<(), String> {
         .arg(&layout.app0)
         .arg("--modules")
         .arg(layout.modules())
+        .env("DIVAX_SHADER_CACHE_DIR", &layout.shaders)
         .current_dir(&layout.root)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -565,6 +596,7 @@ fn profile_workload(layout: &Layout) {
         .arg(&layout.app0)
         .arg("--modules")
         .arg(layout.modules())
+        .env("DIVAX_SHADER_CACHE_DIR", &layout.shaders)
         .current_dir(&layout.root)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -660,7 +692,8 @@ fn default_jobs() -> u32 {
     free.min(by_memory).max(1)
 }
 
-/// `divaxctl install --assets <decrypted folder> [--game divax|divaf2nd] [--jobs N] [--rebuild]`.
+/// `divaxctl install --assets <decrypted folder> [--game divax|divaf2nd] [--jobs N]
+/// [--install-dir <folder>] [--rebuild]`.
 pub fn command(args: &[String]) -> std::process::ExitCode {
     let value = |flag: &str| {
         args.iter()
@@ -668,7 +701,8 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let settings = divax_core::Settings::load(&Paths::resolve().config).unwrap_or_default();
+    let paths = Paths::resolve();
+    let mut settings = divax_core::Settings::load(&paths.config).unwrap_or_default();
     let game = match value("--game") {
         Some(raw) => match GameId::parse(&raw) {
             Some(g) => Some(g),
@@ -688,6 +722,26 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
         println!("@error --assets <folder> is required (or --rebuild)");
         return std::process::ExitCode::from(2);
     }
+    let install_dir = value("--install-dir")
+        .or_else(|| value("--dest"))
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| library::expand_tilde(&v));
+    let install_dir = install_dir.map(|dir| {
+        if dir.is_absolute() {
+            dir
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&dir))
+                .unwrap_or(dir)
+        }
+    });
+    if let Some(dir) = &install_dir
+        && !rebuild
+    {
+        // Remember the chosen location so the launcher installs there next time too.
+        settings.library.install_dir = dir.display().to_string();
+        let _ = settings.save(&paths.config);
+    }
     let jobs = value("--jobs")
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(default_jobs);
@@ -697,6 +751,7 @@ pub fn command(args: &[String]) -> std::process::ExitCode {
         rebuild,
         pgo,
         game: if rebuild { Some(fallback_game) } else { game },
+        install_dir,
     };
     match install(&request) {
         Ok(()) => {

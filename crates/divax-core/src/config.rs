@@ -39,8 +39,9 @@ pub struct GraphicsSettings {
     /// Render resolution as `WIDTHxHEIGHT` (one of [`crate::resolution::choices`]); empty: the
     /// window's, which is the monitor's own in full screen.
     pub resolution: String,
-    /// During songs, lower the internal resolution while the GPU cannot hold the frame rate,
-    /// and raise it back once it can. Always on in the Android and Xbox One builds.
+    /// Lower the internal resolution whenever frames cannot hold the 60 FPS target (in all
+    /// supported games, menus and songs), and raise it back once there is headroom. Always on
+    /// in the Android and Xbox One builds.
     pub dynamic_resolution: bool,
 }
 
@@ -66,7 +67,7 @@ impl Default for GraphicsSettings {
             fps_overlay: false,
             fullscreen: false,
             resolution: String::new(),
-            dynamic_resolution: crate::resolution::DYNAMIC_ALWAYS,
+            dynamic_resolution: false,
         }
     }
 }
@@ -195,6 +196,9 @@ pub struct LibrarySettings {
     pub ignored_dirs: Vec<String>,
     /// Active game selected in the launcher.
     pub selected_game: GameId,
+    /// Folder new installations go into (for example a folder on an external disk); empty means
+    /// `Game/` in the data folder.
+    pub install_dir: String,
 }
 
 /// A settings file that exists but cannot be read or parsed.

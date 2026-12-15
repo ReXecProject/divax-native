@@ -86,7 +86,9 @@ const MASTER: u32 = 0x5ce6_0002;
 const SYSTEM: u32 = 0x5ce6_0000;
 
 const RATE: u32 = 48_000;
-const GRANULARITY: usize = 512;
+/// Frames mixed per update: 2.67 ms at 48 kHz, small enough that the output ring stays at a few
+/// milliseconds instead of a whole 10 ms quanta ahead of the device.
+const GRANULARITY: usize = 128;
 
 /// Whether the mixer plays on the host's sound device (a window's run), or only keeps time.
 static AUDIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -259,10 +261,7 @@ impl Voice {
             let take = wanted.min(b.bytes - self.position);
             let at = b.data.wrapping_add(self.position);
             match m.slice(at, take) {
-                Some(bytes) => {
-                    let bytes = bytes.to_vec();
-                    self.decode(&bytes);
-                }
+                Some(bytes) => self.decode(bytes),
                 None => self.decode(&vec![0; take as usize]),
             }
             self.position += take;
@@ -323,18 +322,27 @@ fn mixer() -> MutexGuard<'static, Mixer> {
 
 /// One update: `GRANULARITY` frames of every playing voice, mixed; the engine's fill functions
 /// are called on the way, without the mixer's lock (they take the voice's mutex, as the game's
-/// own threads do before they take the mixer's).
-fn update(c: &mut Cpu, m: &mut GuestMemory, out: &mut Vec<[f32; 2]>) {
+/// own threads do before they take the mixer's). `playing` is a reusable scratch list, so the
+/// real-time sound thread does not allocate each quantum.
+fn update(
+    c: &mut Cpu,
+    m: &mut GuestMemory,
+    out: &mut Vec<[f32; 2]>,
+    playing: &mut Vec<u32>,
+) {
     out.clear();
     out.resize(GRANULARITY, [0.0f32; 2]);
-    let mut playing: Vec<u32> = mixer()
-        .voices
-        .iter()
-        .filter(|(_, v)| v.playing)
-        .map(|(a, _)| *a)
-        .collect();
+    {
+        let x = mixer();
+        playing.clear();
+        for (address, v) in x.voices.iter() {
+            if v.playing {
+                playing.push(*address);
+            }
+        }
+    }
     playing.sort_unstable();
-    for address in playing {
+    for &address in playing.iter() {
         loop {
             let mut x = mixer();
             let Some(v) = x.voices.get_mut(&address) else {
@@ -395,7 +403,9 @@ fn refill(c: &mut Cpu, m: &mut GuestMemory, voice: u32, b: Buffer) {
 
 #[inline(always)]
 fn mix_sample(s: f32) -> i16 {
-    (s.clamp(-1.0, 1.0) * 32767.0) as i16
+    // Round to the nearest step, ties to even (matching the SIMD `cvtps` path). Truncation adds
+    // crossover distortion at low levels, heard as a gritty hiss on quiet passages.
+    (s.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -418,7 +428,7 @@ unsafe fn mix_f32_to_i16_avx2(flat: &[f32], out: &mut Vec<i16>) -> usize {
             let ord = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
             let clean = _mm256_and_ps(v, ord);
             let clamped = _mm256_min_ps(_mm256_max_ps(clean, neg_one), pos_one);
-            let i32v = _mm256_cvttps_epi32(_mm256_mul_ps(clamped, scale));
+            let i32v = _mm256_cvtps_epi32(_mm256_mul_ps(clamped, scale));
             let lo = _mm256_castsi256_si128(i32v);
             let hi = _mm256_extracti128_si256::<1>(i32v);
             let packed = _mm_packs_epi32(lo, hi);
@@ -451,7 +461,7 @@ unsafe fn mix_f32_to_i16_sse41(flat: &[f32], out: &mut Vec<i16>) -> usize {
             let ord = _mm_cmpeq_ps(v, v);
             let clean = _mm_and_ps(v, ord);
             let clamped = _mm_min_ps(_mm_max_ps(clean, neg_one), pos_one);
-            let i32v = _mm_cvttps_epi32(_mm_mul_ps(clamped, scale));
+            let i32v = _mm_cvtps_epi32(_mm_mul_ps(clamped, scale));
             let packed = _mm_packs_epi32(i32v, i32v);
             _mm_storel_epi64(dst.add(i).cast::<__m128i>(), packed);
         }
@@ -517,10 +527,10 @@ fn output(samples: &[[f32; 2]], pcm: &mut Vec<i16>) {
     drop(x);
     mix_mod_audio(pcm, 2);
     out.push(pcm);
-    // One hardware cycle plus ~5 ms queued, never less than ~12.5 ms. The device wakes this
-    // thread each time it takes a cycle, so the next update starts as soon as there is room.
-    let target = (out.cycle() + RATE as usize / 200)
-        .max(RATE as usize / 80)
+    // Keep two hardware periods queued (about 4 ms on the direct ALSA path): enough slack that
+    // the device never runs dry, low enough that input and picture stay in step with the sound.
+    let target = (out.cycle() * 2)
+        .max(RATE as usize / 250)
         .max(GRANULARITY);
     out.wait_until_queued(target, Duration::from_millis(500));
 }
@@ -1175,21 +1185,22 @@ pub unsafe fn g_8138de8a(c: &mut Cpu, m: &mut GuestMemory) {
         c.r[0] = 0;
         return;
     }
-    // Real time, as Core Audio's own threads: an update every 10.7 ms, a few ms of work, done
-    // well within the 12.5 ms that are queued ahead.
+    // Real time, as Core Audio's own threads: an update every 2.67 ms, a fraction of a millisecond
+    // of work, done well within the few milliseconds that are queued ahead.
     let quantum = Duration::from_micros(GRANULARITY as u64 * 1_000_000 / u64::from(RATE));
     divax_audio::realtime_thread(quantum, Duration::from_millis(3), quantum);
     let traced = divax_audio::trace::on();
     // Reused every quantum: the mix and its i16 conversion allocate nothing in steady state.
     let mut mixed = Vec::new();
     let mut pcm = Vec::new();
+    let mut playing = Vec::new();
     loop {
         if m.read_u8(system + SYS_QUIT).unwrap_or(0) != 0 {
             let _ = m.write_u8(system + SYS_QUIT, 0);
             break;
         }
         let started = traced.then(Instant::now);
-        update(c, m, &mut mixed);
+        update(c, m, &mut mixed, &mut playing);
         if let Some(started) = started {
             divax_audio::trace::worked(started.elapsed().as_micros() as u64);
         }

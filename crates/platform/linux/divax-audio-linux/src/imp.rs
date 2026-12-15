@@ -1,5 +1,6 @@
-//! Linux: ALSA's default device, which PipeWire and PulseAudio serve too (through their ALSA
-//! plugins), so one backend covers every desktop.
+//! Linux: ALSA's hardware playback device first (`hw:CARD,DEV`), bypassing every userspace sound
+//! server and resampler for the lowest possible latency; falls back to ALSA's `default` device
+//! (PipeWire/PulseAudio) when no hardware PCM can be opened.
 //!
 //! `libasound.so.2` is loaded when the stream opens (`dlopen`), so building DivaX needs no ALSA
 //! headers and a machine without it just runs silent. ALSA is written to, not pulled from, so
@@ -19,9 +20,10 @@ type Frames = c_ulong;
 const STREAM_PLAYBACK: c_int = 0;
 const FORMAT_S16_LE: c_int = 2;
 const ACCESS_RW_INTERLEAVED: c_int = 3;
-/// What the device should hold at most: short enough to follow the game, long enough not to run
-/// dry when a period is late.
-const LATENCY_US: c_uint = 30_000;
+/// What the device should hold at most: about four 1 ms hardware periods, short enough for
+/// gameplay audio to stay in step with the picture while still absorbing wake-up jitter.
+/// `DIVAX_AUDIO_LATENCY_US` overrides it.
+const LATENCY_US: c_uint = 4_000;
 
 /// The ALSA calls DivaX makes.
 struct Alsa {
@@ -100,6 +102,89 @@ struct Handle(Pcm);
 // SAFETY: the handle is used by one thread at a time: made here, then only the device thread.
 unsafe impl Send for Handle {}
 
+/// Playback devices to try, lowest-level and lowest-latency first. The analog hardware PCM comes
+/// before `default` (PipeWire/PulseAudio), and HDMI outputs are skipped unless nothing else exists.
+/// `DIVAX_ALSA_DEVICE` / `DIVAX_AUDIO_DEVICE` names one device explicitly.
+fn candidates() -> Vec<(String, bool)> {
+    for key in ["DIVAX_ALSA_DEVICE", "DIVAX_AUDIO_DEVICE"] {
+        if let Ok(name) = std::env::var(key)
+            && !name.trim().is_empty()
+        {
+            let name = name.trim().to_string();
+            let hardware = name.starts_with("hw:") || name.starts_with("plughw:");
+            return vec![(name, hardware)];
+        }
+    }
+    let mut analog = Vec::new();
+    let mut other = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/asound/pcm") {
+        for line in text.lines() {
+            // `00-00: ALC233 Analog : ALC233 Analog : playback 1 : capture 1`
+            if !line.contains("playback") {
+                continue;
+            }
+            let Some((ids, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let Some((card, dev)) = ids.trim().split_once('-') else {
+                continue;
+            };
+            if card.parse::<u32>().is_err() || dev.parse::<u32>().is_err() {
+                continue;
+            }
+            let name = format!("hw:{},{}", card.trim(), dev.trim());
+            let label = rest.to_ascii_lowercase();
+            if label.contains("hdmi") || label.contains("displayport") {
+                other.push((name, true));
+            } else if label.contains("analog")
+                || label.contains("speaker")
+                || label.contains("headphone")
+                || label.contains("line")
+            {
+                analog.push((name, true));
+            } else {
+                other.push((name, true));
+            }
+        }
+    }
+    // Prefer the analog hardware PCM, then the system default (PipeWire/PulseAudio). Other
+    // hardware PCMs (HDMI/DisplayPort) are only tried directly when no analog output exists, so
+    // a busy analog device never silently moves the game's sound to a monitor.
+    if analog.is_empty() {
+        let mut out = other;
+        out.push(("default".into(), false));
+        out
+    } else {
+        analog.push(("default".into(), false));
+        analog
+    }
+}
+
+fn latency_us() -> c_uint {
+    std::env::var("DIVAX_AUDIO_LATENCY_US")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| (500..=100_000).contains(v))
+        .unwrap_or(LATENCY_US)
+}
+
+/// Ask a userspace sound server (when `default` is fallen back to) for a small quantum too.
+fn request_soft_low_latency() {
+    // SAFETY: called before the ALSA plugin opens its stream; only sets environment strings.
+    unsafe {
+        if std::env::var_os("PIPEWIRE_LATENCY").is_none() {
+            libc::setenv(c"PIPEWIRE_LATENCY".as_ptr(), c"128/48000".as_ptr(), 0);
+        }
+        if std::env::var_os("PIPEWIRE_ALSA").is_none() {
+            libc::setenv(
+                c"PIPEWIRE_ALSA".as_ptr(),
+                c"{ node.latency=128/48000 alsa.buffer-bytes=2048 }".as_ptr(),
+                0,
+            );
+        }
+    }
+}
+
 impl Device {
     pub fn start(
         fill: FillFn,
@@ -108,34 +193,62 @@ impl Device {
         channels: usize,
     ) -> Option<Self> {
         let alsa = alsa()?;
-        let mut pcm: Pcm = std::ptr::null_mut();
-        // SAFETY: opens the default playback device into `pcm`.
-        let status = unsafe { (alsa.open)(&mut pcm, c"default".as_ptr(), STREAM_PLAYBACK, 0) };
-        if status < 0 || pcm.is_null() {
-            eprintln!("[audio] no sound device: {}", error(alsa, status));
-            return None;
-        }
-        // SAFETY: a live handle; on failure it is closed and not used again.
-        let (buffer, period) = unsafe {
-            let status = (alsa.set_params)(
-                pcm,
-                FORMAT_S16_LE,
-                ACCESS_RW_INTERLEAVED,
-                channels as c_uint,
-                rate,
-                1, // let ALSA resample if the device does not take `rate`
-                LATENCY_US,
-            );
-            let (mut buffer, mut period) = (0, 0);
-            if status < 0 || (alsa.get_params)(pcm, &mut buffer, &mut period) < 0 {
-                eprintln!("[audio] the sound device refused the format: {}", error(alsa, status));
-                (alsa.close)(pcm);
-                return None;
+        let latency = latency_us();
+        let mut opened = None;
+        for (device, hardware) in candidates() {
+            if device == "default" {
+                request_soft_low_latency();
             }
-            (buffer as usize, (period as usize).max(64))
+            let mut pcm: Pcm = std::ptr::null_mut();
+            let name = std::ffi::CString::new(device.clone()).ok()?;
+            // SAFETY: opens the named playback device into `pcm`.
+            let status = unsafe { (alsa.open)(&mut pcm, name.as_ptr(), STREAM_PLAYBACK, 0) };
+            if status < 0 || pcm.is_null() {
+                if std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
+                    eprintln!("[audio] ALSA {device}: {}", error(alsa, status));
+                }
+                continue;
+            }
+            // Hardware devices get the exact format (no ALSA resampling); fallbacks may resample.
+            // SAFETY: a live handle; on failure it is closed and not used again.
+            let status = unsafe {
+                (alsa.set_params)(
+                    pcm,
+                    FORMAT_S16_LE,
+                    ACCESS_RW_INTERLEAVED,
+                    channels as c_uint,
+                    rate,
+                    u32::from(!hardware) as c_int,
+                    latency,
+                )
+            };
+            let (mut buffer, mut period) = (0, 0);
+            if status < 0 || unsafe { (alsa.get_params)(pcm, &mut buffer, &mut period) } < 0 {
+                if std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
+                    eprintln!(
+                        "[audio] ALSA {device} refused {rate} Hz × {channels}: {}",
+                        error(alsa, status)
+                    );
+                }
+                // SAFETY: the open handle was not configured and is not used again.
+                unsafe { (alsa.close)(pcm) };
+                continue;
+            }
+            if buffer == 0 || period == 0 {
+                unsafe { (alsa.close)(pcm) };
+                continue;
+            }
+            opened = Some((device, pcm, buffer as usize, (period as usize).max(16)));
+            break;
+        }
+        let Some((device, pcm, buffer, period)) = opened else {
+            eprintln!("[audio] no sound device could be opened");
+            return None;
         };
         if std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
-            eprintln!("[audio] ALSA: {rate} Hz, {channels} channels, period {period}, buffer {buffer} frames");
+            eprintln!(
+                "[audio] ALSA {device}: {rate} Hz, {channels} channels, period {period}, buffer {buffer} frames"
+            );
         }
         let shared = Arc::new(Shared {
             cycle: AtomicUsize::new(period),
@@ -151,6 +264,9 @@ impl Device {
                 let shared = shared.clone();
                 move || {
                     let handle = handle;
+                    if let Some(cpu) = audio_core() {
+                        pin_cpu(cpu);
+                    }
                     let period_time = Duration::from_secs_f64(period as f64 / f64::from(rate));
                     realtime_thread(period_time, period_time / 4, period_time / 2);
                     run(alsa, handle.0, &fill, &queued, channels, period, rate, &shared);
@@ -261,6 +377,52 @@ fn run(
     // Let a waiting producer go.
     *shared.writes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     shared.wake.notify_all();
+}
+
+/// The physical core reserved for audio: the one before the last (the last belongs to the render
+/// thread). Mirrors `divax-platform-linux`'s core order so the two never pick different CPUs.
+fn audio_core() -> Option<usize> {
+    let mut seen: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let Some(cpu) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix("cpu"))
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let topo = entry.path().join("topology");
+            let core = std::fs::read_to_string(topo.join("core_id")).unwrap_or_default();
+            let pkg =
+                std::fs::read_to_string(topo.join("physical_package_id")).unwrap_or_default();
+            seen.entry((pkg.trim().to_string(), core.trim().to_string()))
+                .and_modify(|cur| *cur = (*cur).min(cpu))
+                .or_insert(cpu);
+        }
+    }
+    let mut cores: Vec<usize> = seen.into_values().collect();
+    cores.sort_unstable();
+    if cores.is_empty() {
+        return None;
+    }
+    Some(if cores.len() >= 2 {
+        cores[cores.len() - 2]
+    } else {
+        cores[0]
+    })
+}
+
+fn pin_cpu(cpu: usize) {
+    // SAFETY: sets only the calling thread's affinity mask (pid 0 = self).
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
 }
 
 /// `SCHED_FIFO` when the system allows it (a real-time limit, or rtkit-style grants), else the

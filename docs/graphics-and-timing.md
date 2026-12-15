@@ -31,13 +31,18 @@ game would, with no integer `1×`/`2×` presets:
 - **Native scene buffers:** a surface the game draws its scene into below the screen's size
   (720 × 408 for 960 × 544, as many Vita games do) is drawn at the output's size rather than
   enlarged afterwards (Vulkan; `DIVAX_GAME_RESOLUTION=1` keeps the game's sizes).
+- **Anti-aliasing:** the present pass runs FXAA-style edge anti-aliasing by default on every
+  backend (`DIVAX_FXAA=0` turns it off), so edges stay clean in all three games at any render
+  resolution without changing the game's own multisample requests.
+- **Depth of field:** all three titles keep the guest depth-of-field chain (downsample/blur and
+  composite passes) by default; `DIVAX_STRIP_DOF=1` remains as a diagnostic switch that drops
+  it for comparison.
 - **Dynamic resolution** (launcher switch; `--dynamic-resolution on|off`,
-  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): off by default on desktop, always
-  on in the Android and Xbox One builds. Only song gameplay adapts. It steps down when the GPU
-  stays over ~92 % of the 60 FPS budget, straight to the scale the pixel model gives. A step
-  down that did not make the GPU at least 12 % faster (a frame bound by draws or fixed work, not
-  pixels) is undone, and the scale stays put for 30 s. It steps back up as soon as the measured
-  or predicted time fits ~80 % of the budget. Menus never drop resolution.
+  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **off by default on every
+  platform**; the internal resolution stays at the chosen resolution during play unless the
+  player explicitly enables it. When enabled it follows the configured FPS target (60, 120 or
+  unlimited), stepping down when the measured render work or frame interval cannot hold the
+  target and climbing back with headroom, without oscillating between scales.
 - **Scale changes keep surfaces:** each surface is redrawn into its new size (Vulkan), so a
   layer the game draws only when it changes survives.
 
@@ -58,9 +63,17 @@ reported to the game follows the measured rate):
   (1 for a 60 FPS game, 2 for a 30 FPS one; `devices::vblanks_per_frame`). A vblank then lasts
   `1 / (fps × that)` and the refresh rate the game is told is `fps × that`, so a 60 FPS game is
   not run at 120 by a setting of 60. A setting of **30** always means the native Vita clock.
+- **Native timing hooks:** each title has a pair of engine accessors for its frame rate (`fps`)
+  and frame-time scale (`60 / fps`). The guest cached those once at startup from
+  `sceDisplayGetRefreshRate() × 0.5`, which is exact only at a fixed console refresh; at unlimited
+  the actual cadence varies with the host. The native layer now answers both accessors from the
+  timing engine on every call (`crates/divax-native/src/timing.rs`), so per-frame accumulators —
+  animations, physics and the character tick counters — advance in real time at 60, 120 and
+  unlimited. All three titles support 120 FPS and unlimited without a speed-up.
+- **Unlimited** paces at up to 480 guest frames/s as the host can render and reports the measured
+  cadence; fixed 60/120 targets report their exact rate. Movies are frame-spaced by
+  `align_movie_frame` so a 29.97 FPS picture keeps its speed at any target.
 - **Songs** follow the music's clock regardless of menu state.
-- **Movies** keep their speed at any rate: `align_movie_frame` spaces the frames of each
-  29.97 FPS picture so exactly one frame per picture opens the player's >16.667 ms gate.
 - **Known artefact:** a 30 FPS game run at 60 steps its animations by half frames. DIVA X's
   difficulty plate over a song blinks out for one frame every 16 frames this way; at 30 FPS it
   does not.
@@ -68,7 +81,7 @@ reported to the game follows the measured rate):
 
 ## Sound & movies
 
-- **Audio:** `divax_native::sound` (plus native `sceNgs`/`sceAudioOut` HLE across the trilogy) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA/PipeWire, WASAPI, AAudio).
+- **Audio:** `divax_native::sound` (plus native `sceNgs`/`sceAudioOut` HLE across the trilogy) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA hardware, WASAPI, AAudio). On Linux the backend opens the analog hardware PCM (`hw:CARD,DEV`) directly with no userspace server or resampler and a ~4 ms hardware buffer, falling back to `default` (PipeWire/PulseAudio) only when hardware cannot be opened; the mixer runs a 128-frame (2.67 ms) quantum so end-to-end audio latency stays in the low tens of milliseconds without underruns. `DIVAX_ALSA_DEVICE`, `DIVAX_AUDIO_DEVICE` and `DIVAX_AUDIO_LATENCY_US` override device selection and buffer latency.
 - **Video:** `sceAvcdec` routes H.264 Annex B streams to VideoToolbox (macOS), bundled H.264-only LGPL `libavcodec` (Linux), Media Foundation `CLSID_MSH264DecoderMFT` (Windows / Xbox One), or `AMediaCodec` (Android), reordering B-frames into display order (`avc_order`). On Vulkan, NV12/I420 frames go up as their planes and are converted to RGB8 by a full-screen pass on the GPU (BT.601/BT.709 studio swing), so no frame takes a CPU pass over its pixels.
 
   Hardware H.264 decode is used when the FFmpeg in use has the hwaccel: the H.264 decoder's hardware configurations are tried in order (VA-API, which covers Intel and AMD through their Mesa/Intel drivers and NVIDIA through nvidia-vaapi-driver; then NVDEC for NVIDIA's own driver; then Quick Sync), the first whose device comes up is used and `get_format` asks for its frames; a decoder that refuses the stream falls back to the CPU automatically (`DIVAX_HW_VIDEO=0` forces the CPU). DivaX's bundled libavcodec is software-only, so a build with `--enable-vaapi` placed in `DIVAX_FFMPEG_DIR` or the game's `lib/ffmpeg-hw` folder is preferred over the system one. The system's FFmpeg is opened by full path from the system library folders: by name, `dlopen` would search the program's `RUNPATH` (`$ORIGIN/lib`) first and find the bundled software-only pair instead (the Linux AppImage builds that pair into `usr/lib/ffmpeg-hw` whenever libva's headers are present, and falls back to its software pair where the driver cannot load it).

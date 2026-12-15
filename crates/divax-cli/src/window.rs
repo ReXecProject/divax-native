@@ -81,7 +81,8 @@ pub struct WindowOptions {
     pub mouse_touch: bool,
     /// Render at this resolution, whatever the window's size (scaled to it when shown).
     pub render_size: Option<(u32, u32)>,
-    /// Lower the internal resolution during songs to hold the frame rate.
+    /// Lower the internal resolution when frames cannot hold 60 FPS, and raise it back with
+    /// headroom. Applies to every supported game.
     pub dynamic_resolution: bool,
 }
 
@@ -213,14 +214,57 @@ enum Backend {
     Gpu(Sender<Target>),
 }
 
+/// The monitor's refresh rate in Hz: winit's monitor metadata when it has one; on Linux also
+/// `xrandr --current`, since some Wayland sessions report no refresh rate through winit. Frame
+/// pacing uses this nominal period so dropped frames never teach it a false 30/20 Hz display.
+#[cfg(not(target_vendor = "uwp"))]
+fn monitor_refresh_hz(window: &Window) -> Option<f32> {
+    if let Some(mhz) = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        && mhz > 0
+    {
+        return Some(mhz as f32 / 1000.0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("xrandr")
+            .arg("--current")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if !(line.starts_with(' ') || line.starts_with('\t')) {
+                continue;
+            }
+            let mut tokens = line.split_whitespace();
+            let Some(mode) = tokens.next() else {
+                continue;
+            };
+            if !mode.contains('x') {
+                continue;
+            }
+            for token in tokens {
+                if token.contains('*')
+                    && let Ok(hz) = token.trim_end_matches(['*', '+']).parse::<f32>()
+                    && (24.0..=480.0).contains(&hz)
+                {
+                    return Some(hz);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(not(target_vendor = "uwp"))]
 impl Backend {
     fn screen(&self, window: &Rc<Window>) -> Result<Screen, String> {
-        if let Some(mhz) = window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-        {
-            divax_boot::devices::set_display_hz(mhz as f32 / 1000.0);
+        if let Some(hz) = monitor_refresh_hz(window) {
+            divax_boot::devices::set_display_hz(hz);
         }
         match self {
             Backend::Software(context) => Surface::new(context, window.clone())
@@ -383,6 +427,7 @@ impl ApplicationHandler<Event> for App {
         let mut attributes = Window::default_attributes()
             .with_title(crate::active_game().spec().short_title)
             .with_inner_size(winit::dpi::PhysicalSize::new(width, height))
+            .with_resizable(false)
             .with_window_icon(game_icon());
         if self.fullscreen {
             attributes =
@@ -553,44 +598,44 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-/// Song-gameplay dynamic resolution, the way consoles do it: the GPU's frame time is held
-/// inside the frame budget with some room, the native scale is the rule and a lower one the
-/// exception, and every change is checked against what it bought.
+/// Dynamic resolution, the way consoles do it: keep every supported game at a 60 FPS target
+/// whenever dynamic resolution is on. The native scale is the rule and a lower one the
+/// exception; menus and gameplay both adapt, so a heavy scene does not drop below 60 FPS.
 ///
-/// - Down only when the GPU stays over budget, straight to the scale the pixel model gives.
-/// - Up again as soon as the measured or predicted time at the higher scale fits, not after a
-///   fixed wait at a fixed low time.
-/// - A step down that did not make the GPU faster (a frame bound by draws, shaders or fixed
-///   work rather than pixels) is undone, and the scale stays native for a while: a lower
-///   resolution there only blurs the picture.
+/// - Down as soon as the measured render work (GPU/CPU) or the actual interval between frames
+///   stays over the 60 FPS budget, straight to the scale the pixel model gives.
+/// - Up only after a higher scale has been predicted to fit with comfortable headroom for a
+///   while, so scenes do not oscillate between sharpness and frame drops.
 #[derive(Default)]
 struct Pacer {
+    /// Smoothed render work (GPU/CPU) per frame.
     average: f32,
+    /// Smoothed interval between frames handed over by the game (real pacing/FPS).
+    frame_average: f32,
     frames: u32,
     started: Option<Instant>,
     slow_since: Option<Instant>,
     fast_since: Option<Instant>,
-    /// Measured GPU time per quarter-step scale, and when.
+    /// Measured work per quarter-step scale, and when.
     seen: BTreeMap<u32, (f32, Instant)>,
-    /// A step down being judged: the scale it came from and the time there.
-    probe: Option<(u32, f32)>,
-    /// No steps down before this: the last one bought nothing.
-    hold_until: Option<Instant>,
 }
 
 impl Pacer {
-    /// The frame's budget at 60 FPS, and the share of it the GPU should use.
+    /// The frame's budget at 60 FPS, and the share of it the renderer should aim for.
     const BUDGET: f32 = 1.0 / 60.0;
-    /// Over this share for a while: step down.
+    /// Render work over this share of the budget for a while: step down.
     const HIGH: f32 = 0.92;
-    /// Aim of a step, and the most a step up may be predicted to take.
-    const AIM: f32 = 0.80;
-    /// A step down must save at least this share of the GPU time to stay.
-    const MIN_GAIN: f32 = 0.12;
+    /// Actual frame interval over this share: frames are being dropped (FPS < 60).
+    const GAP_HIGH: f32 = 1.10;
+    /// Aim of a step down: keep the picture as sharp as the 60 FPS budget allows.
+    const AIM: f32 = 0.85;
+    /// The most a step up may be predicted to take: leave headroom for heavier scenes while
+    /// still climbing back to the quality scale when there is room.
+    const UP: f32 = 0.86;
     /// What a measured scale stays good for: scenes change.
-    const MEMORY: Duration = Duration::from_secs(20);
-    /// After a step that bought nothing.
-    const HOLD: Duration = Duration::from_secs(30);
+    const MEMORY: Duration = Duration::from_secs(60);
+    /// Headroom required before stepping back up (longer than a scene transition).
+    const UP_HOLD: Duration = Duration::from_millis(1800);
 
     fn budget() -> f32 {
         static ENV_MS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -604,8 +649,12 @@ impl Pacer {
         if let Some(ms) = env {
             return ms;
         }
+        // Follow the configured target: 60 FPS at 60 (a floor of 60), 120 FPS at 120 and in
+        // unlimited mode (at least 120, capped by the game). This prevents the scale from
+        // climbing at 120 FPS to a size that breaks the 120 FPS cadence and then dropping
+        // back every couple of seconds.
         match divax_boot::devices::target_fps() {
-            120 | 0 => 1.0 / 120.0,
+            0 | 120 => 1.0 / 120.0,
             fps if fps > 60 => 1.0 / fps as f32,
             _ => Self::BUDGET,
         }
@@ -614,77 +663,87 @@ impl Pacer {
     /// Settle again after a change: the time is judged afresh at the new scale.
     fn restart(&mut self) {
         self.average = 0.0;
+        self.frame_average = 0.0;
         self.frames = 0;
         self.started = None;
         self.slow_since = None;
         self.fast_since = None;
     }
 
-    /// Predicted GPU time at `to` from `seconds` at `from`: measured if fresh, else by pixels.
+    /// Predicted render work at `to` from `seconds` at `from`: the measured time at `to` when
+    /// fresh (never less than the pixel model), else the pixel model.
     fn predict(&self, seconds: f32, from: u32, to: u32, now: Instant) -> f32 {
+        let pixels = seconds * (to as f32 / from as f32).powi(2);
         match self.seen.get(&to) {
-            Some(&(t, at)) if now - at < Self::MEMORY => t,
-            _ => seconds * (to as f32 / from as f32).powi(2),
+            Some(&(t, at)) if now - at < Self::MEMORY => t.max(pixels),
+            _ => pixels,
         }
     }
 
     /// The quarter-step render scale to change to, if any (`MIN_SCALE_Q..=ceiling_q`).
-    fn step_q(&mut self, seconds: f32, scale_q: u32, ceiling_q: u32) -> Option<u32> {
+    /// `seconds`: measured render work; `frame_seconds`: interval between frames (0 if unknown).
+    fn step_q(
+        &mut self,
+        seconds: f32,
+        frame_seconds: f32,
+        scale_q: u32,
+        ceiling_q: u32,
+    ) -> Option<u32> {
         let min = divax_core::resolution::MIN_SCALE_Q;
         let budget = Self::budget();
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
         self.frames += 1;
+        let alpha = if self.frames < 4 {
+            0.5
+        } else if self.frames < 12 {
+            0.25
+        } else {
+            0.15
+        };
         // One wild frame (a scene load, a stall) must not move the average by more
-        // than a sustained overload would: cap its say at twice the budget.
-        let seconds = seconds.min(budget * 2.0);
-        self.average += (seconds - self.average) * if self.frames < 10 { 0.35 } else { 0.08 };
+        // than a sustained overload would: cap its say at three times the budget.
+        let seconds = seconds.min(budget * 3.0);
+        self.average += (seconds - self.average) * alpha;
+        if frame_seconds > 0.0 {
+            let gap = frame_seconds.min(budget * 4.0);
+            self.frame_average += (gap - self.frame_average) * alpha;
+        }
         // Shader compilation, scene loads and the change itself spike: judge once settled.
-        if self.frames < 30 || now - started < Duration::from_millis(700) {
+        if self.frames < 6 || now - started < Duration::from_millis(250) {
             return None;
         }
         let average = self.average;
+        let frame_average = self.frame_average;
         self.seen.insert(scale_q, (average, now));
-        // A step down is judged once: kept only if it made the GPU clearly faster.
-        if let Some((from, before)) = self.probe.take()
-            && average > before * (1.0 - Self::MIN_GAIN)
-        {
-            eprintln!(
-                "[window] dynamic resolution: {} saved nothing ({:.1} ms → {:.1} ms): \
-                 the GPU is not bound by pixels here, back to {}",
-                divax_core::resolution::format_scale_q(scale_q),
-                before * 1000.0,
-                average * 1000.0,
-                divax_core::resolution::format_scale_q(from),
-            );
-            self.hold_until = Some(now + Self::HOLD);
-            self.restart();
-            return Some(from);
-        }
-        let slow = average > budget * Self::HIGH;
+        let work_slow = average > budget * Self::HIGH;
+        let frame_slow = frame_average > budget * Self::GAP_HIGH;
+        let slow = work_slow || frame_slow;
         self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
-        let patience = if average > budget * 1.3 { 0.25 } else { 0.6 };
-        let held = self.hold_until.is_some_and(|t| now < t);
-        if !held
-            && scale_q > min
+        let patience = if average > budget * 1.15 || frame_average > budget * 1.25 {
+            0.12
+        } else {
+            0.25
+        };
+        if scale_q > min
             && self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
         {
-            // Time follows pixels, scale squared: straight to the scale aimed for.
-            let factor = (budget * Self::AIM / average).sqrt();
+            // Time follows pixels, scale squared: straight to the scale aimed for. When only
+            // the frame interval is over budget (render work itself is fast), step down one
+            // quarter-step at a time rather than jumping to the minimum.
+            let basis = average.max(if frame_slow { budget * Self::HIGH } else { 0.0 });
+            let factor = (budget * Self::AIM / basis).sqrt();
             let next = ((scale_q as f32 * factor) as u32).clamp(min, scale_q - 1);
-            self.probe = Some((scale_q, average));
             self.restart();
             return Some(next);
         }
-        // Up: one quarter-step at a time, once the time has fitted for a moment.
-        // Jumping several steps at once overshoots on the next heavier scene and
-        // the scale pumps back down within seconds (visible breathing); a single
-        // step every 1.5 s of headroom is what consoles do.
+        // Up: one quarter-step at a time, once the higher scale is predicted to stay
+        // comfortably inside the budget for a sustained moment.
         let up = (scale_q + 1..=ceiling_q)
-            .find(|&q| self.predict(average, scale_q, q, now) <= budget * Self::AIM);
+            .find(|&q| self.predict(average, scale_q, q, now) <= budget * Self::UP);
         self.fast_since = if up.is_some() { self.fast_since.or(Some(now)) } else { None };
         if let Some(next) = up
-            && self.fast_since.is_some_and(|t| now - t >= Duration::from_millis(1500))
+            && self.fast_since.is_some_and(|t| now - t >= Self::UP_HOLD)
         {
             self.restart();
             return Some(next);
@@ -921,6 +980,7 @@ pub fn render_gpu(
     }
     let mut pacer = Pacer::default();
     let mut last_made: Option<Instant> = None;
+    let mut last_frame_made: Option<Instant> = None;
     // Keep 2 requested frames ahead so the guest records frame N+1 while frame N renders,
     // preventing alternating dropped frames (~30.1 fps) and swapchain flicker.
     divax_boot::capture::request_live_min(2);
@@ -941,6 +1001,10 @@ pub fn render_gpu(
         while let Ok(newer) = frames.try_recv() {
             behind.push(std::mem::replace(&mut live, newer));
         }
+        let frame_seconds = last_frame_made
+            .map(|last| live.made.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.0);
+        last_frame_made = Some(live.made);
         let undrawn = behind
             .len()
             .saturating_sub(max_behind(renderer.gpu_seconds()));
@@ -995,17 +1059,16 @@ pub fn render_gpu(
             if let (Target::Size(width, height), Some(layer)) = (told, &layer) {
                 if width > 0 && height > 0 {
                     layer.resize(width, height);
-                    ceiling_q = chosen_q.unwrap_or_else(|| {
+                    let new_ceiling = chosen_q.unwrap_or_else(|| {
                         divax_core::resolution::native_scale_q(width, height)
                     });
-                    let in_song_now =
-                        divax_rt::system::song_playing() && !divax_boot::video::playing();
-                    // Follow the window in both directions outside a song, and
-                    // clamp down inside one: a bigger window with the old
-                    // scale renders small and upscales (blurry), which is the
-                    // bug this guards against.
-                    if !in_song_now || renderer.scale_q() > ceiling_q {
-                        renderer.set_scale_q(ceiling_q);
+                    if new_ceiling != ceiling_q {
+                        ceiling_q = new_ceiling;
+                        // Dynamic resolution keeps a lower scale it already uses and lets the
+                        // pacer climb again; without it the window size is followed directly.
+                        if renderer.scale_q() > ceiling_q || !options.dynamic_resolution {
+                            renderer.set_scale_q(ceiling_q);
+                        }
                         pacer = Pacer::default();
                     }
                 }
@@ -1113,14 +1176,13 @@ pub fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Menus, character select, transitions and movies stay at the output resolution (the
-        // window's, or the one chosen). With dynamic resolution on (always on Android and Xbox
-        // One, a setting elsewhere), song gameplay lowers the internal scale while the GPU
-        // cannot hold the frame rate and climbs back once there is headroom again.
+        // Dynamic resolution, when on (always on Android and Xbox One, a setting elsewhere),
+        // adapts in every scene of every supported game. It holds a 60 FPS target by lowering
+        // the internal scale while the measured work or the actual interval between frames
+        // stays over budget, and climbs back once the higher scale has headroom.
         let movie = divax_boot::video::playing();
         let in_song = divax_rt::system::song_playing() && !movie;
-        // Dynamic resolution, when on, works only there.
-        if !(in_song && options.dynamic_resolution) {
+        if !options.dynamic_resolution {
             if renderer.scale_q() != ceiling_q {
                 eprintln!(
                     "[window] native resolution restored: {} → {}",
@@ -1136,20 +1198,21 @@ pub fn render_gpu(
             // frames only, both timers restarted from now.
             pacer.slow_since = None;
             pacer.fast_since = None;
-        } else if let Some((next_q, gpu)) = {
-            // The scale is what the GPU pays for: judged on its time when there is one.
-            let gpu = pacer.average;
-            pacer
-                .step_q(renderer.gpu_seconds().unwrap_or(seconds), renderer.scale_q(), ceiling_q)
-                .map(|q| (q, gpu))
-        } {
-            eprintln!(
-                "[window] gameplay dynamic resolution: {} → {} (GPU {:.1} ms)",
-                divax_core::resolution::format_scale_q(renderer.scale_q()),
-                divax_core::resolution::format_scale_q(next_q),
-                gpu * 1000.0,
-            );
-            renderer.set_scale_q(next_q);
+        } else {
+            let work = pacer.average;
+            let gap = pacer.frame_average;
+            if let Some(next_q) =
+                pacer.step_q(work_secs, frame_seconds, renderer.scale_q(), ceiling_q)
+            {
+                eprintln!(
+                    "[window] dynamic resolution: {} → {} (work {:.1} ms, frame {:.1} ms)",
+                    divax_core::resolution::format_scale_q(renderer.scale_q()),
+                    divax_core::resolution::format_scale_q(next_q),
+                    work * 1000.0,
+                    gap * 1000.0,
+                );
+                renderer.set_scale_q(next_q);
+            }
         }
         send(Shown {
             frame: index,

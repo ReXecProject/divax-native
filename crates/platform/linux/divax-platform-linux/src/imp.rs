@@ -69,17 +69,29 @@ pub fn physical_cores() -> &'static [usize] {
     })
 }
 
-/// Place a guest thread on its own physical core (by `index`, around the cores)
+/// Place a guest thread on its own physical core (by `index`, around the guest cores)
 /// with the frame thread's priority: a guest main thread migrating between
 /// cores, or sharing execution units with a busy sibling, paces its frames
 /// unevenly in a way the host's 60 FPS lock then faithfully reproduces.
+///
+/// The last physical core is reserved for the render thread and the one before it for the audio
+/// device/sound threads, so guest work never preempts frame presentation or the mixer.
 pub fn guest_thread(index: usize) {
     frame_thread_priority();
-    pin_to(index);
+    let cores = physical_cores();
+    if cores.is_empty() {
+        return;
+    }
+    let guest = if cores.len() > 2 {
+        &cores[..cores.len() - 2]
+    } else {
+        &cores[..1]
+    };
+    pin_cpu(guest[index % guest.len()]);
 }
 
-/// Pin the calling thread to a physical core (see `physical_cores`);
-/// `usize::MAX` selects the last one.
+/// Pin the calling thread to a physical core (see `physical_cores`); `usize::MAX` selects the
+/// last core (render), `usize::MAX - 1` the second-to-last (audio).
 pub fn pin_to(index: usize) {
     let cores = physical_cores();
     if cores.is_empty() {
@@ -87,9 +99,15 @@ pub fn pin_to(index: usize) {
     }
     let cpu = if index == usize::MAX {
         *cores.last().expect("checked above")
+    } else if index == usize::MAX - 1 {
+        cores[cores.len().saturating_sub(2)]
     } else {
         cores[index % cores.len()]
     };
+    pin_cpu(cpu);
+}
+
+fn pin_cpu(cpu: usize) {
     // SAFETY: sets only the calling thread's affinity mask (pid 0 = self).
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

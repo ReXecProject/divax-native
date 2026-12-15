@@ -57,6 +57,7 @@ pub mod sound;
 pub mod sync;
 pub mod syslib;
 pub mod system;
+pub mod timing;
 pub mod transfer;
 pub mod ult;
 
@@ -95,17 +96,23 @@ pub fn functions() -> impl Iterator<Item = (u32, GuestFn)> {
     slices.iter().flat_map(|s| s.iter().copied())
 }
 
-/// Every replaced engine function when `has_native_overrides` is set for the target game.
-pub fn functions_for(has_native_overrides: bool) -> Vec<(u32, GuestFn)> {
-    if !has_native_overrides {
-        return Vec::new();
+/// Every replaced engine function for a game: the full native engine on Project DIVA X, and the
+/// timing accessors on every title (their frozen guest FPS step would otherwise drift at
+/// unlimited frame rates).
+pub fn functions_for(has_native_overrides: bool, title_id: &str) -> Vec<(u32, GuestFn)> {
+    let mut out = Vec::new();
+    if has_native_overrides {
+        out.extend(SUBSYSTEMS.iter().flat_map(|s| s.iter().copied()));
     }
-    SUBSYSTEMS.iter().flat_map(|s| s.iter().copied()).collect()
+    out.extend(timing::engine_for(title_id).iter().copied());
+    out
 }
 
 /// The guest addresses the recompiler must leave out for this build.
 pub fn replaced() -> impl Iterator<Item = u32> {
-    functions().map(|(address, _)| address)
+    functions()
+        .map(|(address, _)| address)
+        .chain(timing::engine_for("PCSB01007").iter().map(|(a, _)| *a))
 }
 
 /// Resolve a standard PS Vita import name to its native HLE function (game-independent).
@@ -114,12 +121,15 @@ pub fn resolve_import(name: &str) -> Option<GuestFn> {
 }
 
 /// The guest addresses the recompiler must leave out for a specific game.
-pub fn replaced_for(has_native_overrides: bool) -> Vec<u32> {
-    if !has_native_overrides {
-        return Vec::new();
+pub fn replaced_for(has_native_overrides: bool, title_id: &str) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    if has_native_overrides {
+        out.extend(
+            SUBSYSTEMS
+                .iter()
+                .flat_map(|s| s.iter().map(|(address, _)| *address)),
+        );
     }
-    SUBSYSTEMS
-        .iter()
-        .flat_map(|s| s.iter().map(|(address, _)| *address))
-        .collect()
+    out.extend(timing::engine_for(title_id).iter().map(|(address, _)| *address));
+    out
 }

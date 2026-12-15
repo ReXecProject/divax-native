@@ -4,9 +4,9 @@
 //! scale that fits the current output surface, so menus and transitions are drawn at the native
 //! window resolution (or the monitor's when full screen) instead of an arbitrary 1×/2× step.
 //!
-//! During song gameplay only, the window may lower that scale when frames do not fit a 60 FPS
-//! budget, and raises it back when there is headroom. Menus, character select and movies always
-//! stay at the native scale.
+//! When dynamic resolution is on, the window may lower that scale whenever frames do not fit the
+//! 60 FPS budget (in every supported game, in menus and song gameplay alike), and raises it back
+//! when there is headroom.
 
 use crate::display::DisplayInfo;
 
@@ -36,7 +36,9 @@ pub fn native_scale_q(width: u32, height: u32) -> u32 {
 }
 
 /// Whether this build always adapts its resolution (Android, Xbox One): no setting turns it off.
-pub const DYNAMIC_ALWAYS: bool = cfg!(any(target_os = "android", target_vendor = "uwp"));
+/// Dynamic resolution is an explicit opt-in on every platform: the image stays at the chosen
+/// resolution in-game unless the player turns it on.
+pub const DYNAMIC_ALWAYS: bool = false;
 
 /// Render resolutions offered for a monitor of `width` × `height`: the common 16:9 sizes it can
 /// show, from the PS Vita's own up, and the monitor's own size last.

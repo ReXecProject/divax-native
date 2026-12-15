@@ -10,6 +10,7 @@
 
 use divax_core::bindings::{self, ACTIONS, PadFamily};
 use divax_core::game::{self, GAMES, GameId, Installed, Layout};
+use divax_core::library::{self, Install, LibraryScan};
 use divax_core::toolchain::{self, SETUP_STEPS};
 use divax_core::{GamepadLayout, Paths, Settings};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
@@ -37,6 +38,8 @@ struct Launcher {
     paths: Paths,
     settings: Mutex<Settings>,
     shared: Mutex<Shared>,
+    /// Installed games in configured folders and on connected disks.
+    scan: Mutex<LibraryScan>,
     /// The binding waiting for a press: action id, and 1 keyboard or 2 gamepad (0: none).
     capture: Mutex<(String, i32)>,
     /// The first connected controller: its name and family.
@@ -51,8 +54,20 @@ impl Launcher {
         self.settings.lock().unwrap().library.selected_game
     }
 
+    fn install(&self, game: GameId) -> Option<Install> {
+        self.scan.lock().unwrap().installed(game).cloned()
+    }
+
     fn layout(&self, game: GameId) -> Layout {
-        Layout::for_game(&self.paths, game)
+        if let Some(install) = self.install(game) {
+            return install.layout;
+        }
+        let settings = self.settings.lock().unwrap();
+        Layout::for_game_in(
+            &self.paths,
+            game,
+            &library::install_root(&self.paths, &settings.library),
+        )
     }
 }
 
@@ -92,10 +107,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = UNPACKED.set(unpacked);
     }
     let settings = Settings::load(&paths.config).unwrap_or_default();
+    let scan = library::scan(&paths, &settings.library);
     let launcher = Arc::new(Launcher {
         paths,
         settings: Mutex::new(settings),
         shared: Mutex::new(Shared::default()),
+        scan: Mutex::new(scan),
         capture: Mutex::new((String::new(), 0)),
         pad: Mutex::new(None),
         assets: Mutex::new([String::new(), String::new(), String::new()]),
@@ -122,7 +139,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_stages(stage_model(None, None));
     let any_installed = GAMES
         .iter()
-        .any(|g| Installed::load(&launcher.layout(g.id)).is_some());
+        .any(|g| launcher.install(g.id).is_some());
     if !any_installed {
         ui.set_page(1);
     }
@@ -167,6 +184,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     capture_keys(&ui, &launcher);
     watch_controllers(ui.as_weak(), launcher.clone());
+    watch_disks(ui.as_weak(), launcher.clone());
 
     ui.on_nav({
         let weak = ui.as_weak();
@@ -213,6 +231,69 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Err(e) = settings.save(&launcher.paths.config) {
                 toast(&ui, format!("Could not save the settings: {e}"));
             }
+        }
+    });
+    // ── Install location ─────────────────────────────────────────────────────────────────────────
+    ui.on_pick_install_dir({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            let Some(folder) = desktop::choose_folder("Choose where games are installed") else {
+                return;
+            };
+            let path = folder.display().to_string();
+            update_setting(&launcher, |s| s.library.install_dir = path.clone());
+            rescan_library(&launcher);
+            refresh_library(&ui, &launcher);
+            toast(&ui, format!("New installs go to {path}"));
+        }
+    });
+    ui.on_reset_install_dir({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            update_setting(&launcher, |s| s.library.install_dir.clear());
+            rescan_library(&launcher);
+            refresh_library(&ui, &launcher);
+            toast(&ui, "New installs go to the default data folder.".into());
+        }
+    });
+    ui.on_use_disk_install({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move |disk_path| {
+            let ui = weak.unwrap();
+            let base = PathBuf::from(disk_path.as_str());
+            let dir = if base.file_name().is_some_and(|n| n == "DivaX") {
+                base
+            } else {
+                base.join("DivaX")
+            };
+            let path = dir.display().to_string();
+            update_setting(&launcher, |s| s.library.install_dir = path.clone());
+            rescan_library(&launcher);
+            refresh_library(&ui, &launcher);
+            toast(&ui, format!("New installs go to {path}"));
+        }
+    });
+    ui.on_play_external({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move |slug, root| {
+            let Some(game) = GameId::parse(slug.as_str()) else {
+                return;
+            };
+            let ui = weak.unwrap();
+            let layout = Layout::for_root(&launcher.paths, game, PathBuf::from(root.as_str()));
+            if Installed::load(&layout).is_none() {
+                toast(&ui, "The game is no longer available on that disk.".into());
+                rescan_library(&launcher);
+                refresh_library(&ui, &launcher);
+                return;
+            }
+            play_layout(&ui, &launcher, game, layout);
         }
     });
     // ── Files ────────────────────────────────────────────────────────────────────────────────────
@@ -483,11 +564,13 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let ui = weak.unwrap();
             let game = launcher.selected_game();
+            let layout = launcher.layout(game);
             ui.set_confirm_uninstall(false);
-            match game::uninstall_game(&launcher.paths, game, ui.get_remove_saves()) {
+            match game::uninstall_layout(&launcher.paths, &layout, ui.get_remove_saves()) {
                 Ok(()) => toast(&ui, format!("{} was uninstalled.", game.spec().title)),
                 Err(e) => toast(&ui, format!("Could not uninstall: {e}")),
             }
+            rescan_library(&launcher);
             refresh_library(&ui, &launcher);
         }
     });
@@ -836,18 +919,27 @@ fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
 fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
     let selected = launcher.selected_game();
     let spec = selected.spec();
+    let scan = launcher.scan.lock().unwrap().clone();
     let entries: Vec<GameEntry> = GAMES
         .iter()
         .map(|g| {
-            let layout = launcher.layout(g.id);
-            let installed = Installed::load(&layout);
-            let details = match &installed {
+            let installed = scan.installed(g.id);
+            let details = match installed {
                 Some(i) => format!(
-                    "{} · {} · v{} · installed {}",
-                    if i.title.is_empty() { g.title } else { &i.title },
-                    i.title_id,
-                    i.version,
-                    game::format_time(i.installed_at)
+                    "{} · {} · v{} · installed {}{}",
+                    if i.installed.title.is_empty() {
+                        g.title
+                    } else {
+                        &i.installed.title
+                    },
+                    i.installed.title_id,
+                    i.installed.version,
+                    game::format_time(i.installed.installed_at),
+                    if i.external {
+                        format!(" · {}", i.location_label())
+                    } else {
+                        String::new()
+                    }
                 ),
                 None => format!("European release: {}, v{}", g.title_id, g.required_version),
             };
@@ -872,17 +964,28 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
         .into(),
     );
 
-    let layout = launcher.layout(selected);
-    let installed = Installed::load(&layout);
-    ui.set_installed(installed.is_some());
+    let selected_install = scan.installed(selected).cloned();
+    let layout = selected_install
+        .as_ref()
+        .map(|i| i.layout.clone())
+        .unwrap_or_else(|| {
+            let settings = launcher.settings.lock().unwrap();
+            Layout::for_game_in(
+                &launcher.paths,
+                selected,
+                &library::install_root(&launcher.paths, &settings.library),
+            )
+        });
+    ui.set_installed(selected_install.is_some());
     ui.set_android_apk_path(SharedString::new());
     ui.set_xbone_msix_path(SharedString::new());
     ui.set_windows_bundle_path(SharedString::new());
-    if let Some(i) = installed {
+    if let Some(install) = selected_install {
+        let i = &install.installed;
         ui.set_game_title(spec.short_title.into());
         ui.set_game_details(
             format!(
-                "{} · {} · v{} · installed {}",
+                "{} · {} · v{} · installed {}{} · {}",
                 if i.title.is_empty() {
                     spec.title
                 } else {
@@ -890,7 +993,13 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
                 },
                 i.title_id,
                 i.version,
-                game::format_time(i.installed_at)
+                game::format_time(i.installed_at),
+                if install.external {
+                    format!(" · {}", install.location_label())
+                } else {
+                    String::new()
+                },
+                home_relative(&install.layout.root),
             )
             .into(),
         );
@@ -919,6 +1028,96 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
         .map(|b| b.label().into())
         .collect();
     ui.set_backups(ModelRc::new(VecModel::from(backups)));
+
+    let disks: Vec<DiskEntry> = scan
+        .volumes
+        .iter()
+        .map(|v| DiskEntry {
+            name: v.name.clone().into(),
+            path: v.root.display().to_string().into(),
+            connected: true,
+            games_count: v.games.len() as i32,
+        })
+        .collect();
+    ui.set_disks(ModelRc::new(VecModel::from(disks)));
+
+    let mut external: Vec<ExternalGame> = Vec::new();
+    for volume in &scan.volumes {
+        for install in &volume.games {
+            let i = &install.installed;
+            external.push(ExternalGame {
+                game: install.game.spec().slug.into(),
+                title: install.game.spec().title.into(),
+                title_id: i.title_id.clone().into(),
+                disk: volume.name.clone().into(),
+                details: format!(
+                    "{} · v{} · on {} · installed {}",
+                    if i.title.is_empty() {
+                        install.game.spec().title
+                    } else {
+                        &i.title
+                    },
+                    i.version,
+                    volume.name,
+                    game::format_time(i.installed_at),
+                )
+                .into(),
+                location: install.layout.root.display().to_string().into(),
+            });
+        }
+    }
+    ui.set_external_games(ModelRc::new(VecModel::from(external)));
+
+    refresh_install_dir(ui, launcher);
+}
+
+/// Re-scan configured folders and connected disks, updating the launcher's cache.
+fn rescan_library(launcher: &Launcher) {
+    let library_settings = launcher.settings.lock().unwrap().library.clone();
+    let scan = library::scan(&launcher.paths, &library_settings);
+    *launcher.scan.lock().unwrap() = scan;
+}
+
+/// Update the Install page's install-location widgets.
+fn refresh_install_dir(ui: &MainWindow, launcher: &Launcher) {
+    let (root, custom) = {
+        let settings = launcher.settings.lock().unwrap();
+        (
+            library::install_root(&launcher.paths, &settings.library),
+            !settings.library.install_dir.trim().is_empty(),
+        )
+    };
+    ui.set_install_dir_path(home_relative(&root).into());
+    ui.set_install_dir_custom(custom);
+}
+
+/// Watch for disks being connected or removed and refresh the library when that happens.
+fn watch_disks(weak: Weak<MainWindow>, launcher: Arc<Launcher>) {
+    let _ = std::thread::Builder::new()
+        .name("disks".into())
+        .spawn(move || {
+            let mut before = library::mounted_volumes();
+            loop {
+                std::thread::sleep(Duration::from_millis(1500));
+                let now = library::mounted_volumes();
+                if now == before {
+                    continue;
+                }
+                before = now;
+                let library_settings = launcher.settings.lock().unwrap().library.clone();
+                let scan = library::scan(&launcher.paths, &library_settings);
+                let changed = {
+                    let mut current = launcher.scan.lock().unwrap();
+                    let changed = *current != scan;
+                    *current = scan;
+                    changed
+                };
+                if changed {
+                    let launcher = launcher.clone();
+                    post(&weak, move |ui| refresh_library(ui, &launcher));
+                }
+            }
+        });
 }
 
 /// `path` with the home folder written as `~`, for display.
@@ -1194,6 +1393,26 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
         };
         command.args(["--assets", assets.as_str()]);
     }
+    // Where the game lives (or goes): the configured install folder, or the detected external
+    // location for an existing installation.
+    if !android && !xbone && !windows {
+        let install_root = if rebuild {
+            launcher
+                .install(game)
+                .map(|i| {
+                    i.layout
+                        .root
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(i.layout.root)
+                })
+                .unwrap_or_else(|| library::install_root(&launcher.paths, &s.library))
+        } else {
+            library::install_root(&launcher.paths, &s.library)
+        };
+        let dir = install_root.display().to_string();
+        command.args(["--install-dir", dir.as_str()]);
+    }
     // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
     command.env("PATH", toolchain::search_path(None));
     // Its own process group, so cancelling stops cargo too (Unix); on Windows, no console window.
@@ -1345,6 +1564,9 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
             }))
         };
         let launcher2 = launcher.clone();
+        if error.is_none() {
+            rescan_library(&launcher2);
+        }
         post(&weak, move |ui| {
             ui.set_installing(false);
             match &error {
@@ -1410,9 +1632,18 @@ fn post(weak: &Weak<MainWindow>, f: impl FnOnce(&MainWindow) + Send + 'static) {
 
 fn play(ui: &MainWindow, launcher: &Arc<Launcher>) {
     let game = launcher.selected_game();
-    let layout = launcher.layout(game);
+    let Some(install) = launcher.install(game) else {
+        toast(ui, format!("{} is not installed.", game.spec().title));
+        refresh_library(ui, launcher);
+        return;
+    };
+    play_layout(ui, launcher, game, install.layout);
+}
+
+fn play_layout(ui: &MainWindow, launcher: &Arc<Launcher>, game: GameId, layout: Layout) {
     if Installed::load(&layout).is_none() {
         toast(ui, format!("{} is not installed.", game.spec().title));
+        rescan_library(launcher);
         refresh_library(ui, launcher);
         return;
     }
@@ -1426,6 +1657,7 @@ fn play(ui: &MainWindow, launcher: &Arc<Launcher>) {
         .arg("--modules")
         .arg(layout.modules())
         .arg("--window")
+        .env("DIVAX_SHADER_CACHE_DIR", &layout.shaders)
         .current_dir(&layout.root);
     // The game is a console program (it can be run from a terminal): from here, no console.
     process::hide_console(&mut command);

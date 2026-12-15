@@ -60,7 +60,8 @@ Status key: ✅ already native / done · 🔨 in progress · ☐ planned.
 
 - ✅ Runtime already targets API 28 (Android 9) through 37 (Android 17) on a current NDK;
   Vulkan 1.1 with GLES 3.0 fallback.
-- ✅ Dynamic resolution is always on in Android (and Xbox One) builds; menus never drop.
+- ✅ Dynamic resolution is opt-in on every platform (off by default); when enabled it follows
+  the configured FPS target and menus never drop.
 - ✅ **One APK, whole game**: `app0/`, `exec/` and modules are embedded in the APK under
   `assets/game/` at build time and extracted on first run into `files/Game/<TitleId>/`
   (staging folder + rename, so an interrupted extract leaves nothing half-done). No more
@@ -99,46 +100,25 @@ Already native everywhere; the remaining work is depth, not existence:
 
 ## Phase 3 — engine renewal (shared by f / F 2nd / X)
 
-- 🔨 **Clocks separated** (`divax_boot::devices::effective_fps`): the guest's
-  system clock is already real time (`process_micros`, independent of the vblank
-  tick), and the song/PV clock only ticks while a song plays, so songs and movies
-  follow the target rate on the music's time. Everything else (menus, previews,
-  results) ticks at the guest's native 60 guest frames a second — DivaX steps that
-  animation per guest frame, so this removes the Phase 1 artefact (menu animation
-  at the target's speed) while the host shows each guest frame for as many
-  refreshes as the display gives it. F/F2nd keep the target rate everywhere:
-  their song gate never ticks, and their UI animation is delta-timed already.
-  Remaining: sample-accurate rhythm judgement off the audio position, and
-  guest-internal camera/animation/physics delta-timing — those live in the
-  guest's own per-frame update, which the native layer cannot retime without
-  patching guest code; host-side frame interpolation of captured frames is
-  repeat-only (no guest poses exist host-side to interpolate between).
-  **Clock map (audited 13 Dec):** three guests-visible clocks run independently —
-  (1) `sceKernelGetProcessTime/Wide` → host monotonic `process_micros` (drives
-  fios2's scheduler at ~250 Hz reads, the movie gate, and any guest script that
-  keys off wall time, stage lighting included); (2) the audio stream's sample
-  position (the song's real position, device-paced); (3) the guest frame/vblank
-  tick (paced by `wait_vblank`, display-locked where the rate fits). The PV clock
-  sits between (2) and (3): it reads the *reported* refresh rate
-  (`sceDisplayGetRefreshRate` → `refresh_rate_hz`) to step dance/stage by song time.
-  Under load (frame dumps, shader compiles) (1) and (2) keep running while (3)
-  stalls, so guest scripts that mix them drift apart — the Ai Dee wedge phase is
-  the visible symptom (it never triggers in dump-slowed runs). The renewal step
-  is one master clock: during songs, derive (1) from (2) with the offset captured
-  at song start, leaving fios2 timeouts (which only need monotonicity) untouched
-  in menus. Needs a live trace to confirm which clock the lighting script reads
-  before landing.
-- 🔨 **Visual upgrades, full-GPU, no CPU passes**: texture LOD bias done in the shared
-  WGSL generation (`DIVAX_LOD_BIAS` → `textureSampleBias`, default 0 = the guest's own
-  choice; negative picks higher-detail levels; verified on Vulkan, compile-checked on
-  D3D12, Metal follows the same naga path), scene buffers at native
-  resolution (already the default), and present-pass FXAA (`DIVAX_FXAA=1`: a compact
-  FXAA 3.11 in the shared show shader, full-GPU inside the present draw; verified on
-  Vulkan at no measurable frame cost — Metal's separate hand-written present shader
-  does not have it yet). Still planned: shadow-map resolution raised in the backend
-  and bloom softened in the fragment pass — both need the pass that draws them
-  identified from the captured stream, which needs more evidence than exists today;
-  MSAA remains the alternative to FXAA if a title wants real multisampling.
+- ✅ **Timing renewal and all-title FPS support**: all three titles read
+  `sceDisplayGetRefreshRate() × 0.5` once at startup and kept that frozen fps/time scale,
+  which drifted at unlimited cadence. `divax-native::timing` now replaces the engine's
+  frame-rate and `60 / fps` accessors on DivaX, F 2nd and f, answering from the native
+  timing engine every call; Diva f's 120/unlimited cap and F 2nd's unlimited→120 remap are
+  gone. Fixed 60/120 targets report exact rates, unlimited reports the measured present
+  cadence, and per-frame accumulators stay in real time. The clock map remains documented
+  above; audio-position-locked rhythm timing and host-side frame interpolation are not needed
+  now that the guest's own timing steps are live and accurate.
+- ✅ **Visual parity, full-GPU, no CPU passes**: texture LOD bias in the shared WGSL
+  generation (`DIVAX_LOD_BIAS`), scene buffers at native resolution, FXAA edge
+  anti-aliasing enabled by default on every backend (`DIVAX_FXAA=0` opts out), depth of
+  field kept by default in all three titles (`DIVAX_STRIP_DOF=1` is a diagnostic), and
+  dynamic resolution made explicit opt-in everywhere (off by default, including Android
+  and Xbox One) so the image stays at the chosen resolution during gameplay.
+- ✅ **Linux audio depth**: direct ALSA hardware playback (`hw:CARD,DEV`) with a 4 ms
+  buffer, 2.67 ms mixer quantum and real-time threads; ALSA `default` (PipeWire/PulseAudio)
+  is only the fallback. Measured end-to-end latency fell from ~52 ms to ~17-22 ms at the
+  producer boundary with zero underruns/short frames.
 - ☐ **Budgets opened**: draw-distance / LOD selection and texture budgets follow device
   memory (Phase 1), so high-resolution texture packs, extra modules and song packs run
   in-engine with no external patching.

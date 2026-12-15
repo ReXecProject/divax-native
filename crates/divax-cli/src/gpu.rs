@@ -362,7 +362,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
     let mut failed: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     let started = std::time::Instant::now();
-    for v in cache.variants(crate::SHADER_SEED) {
+    for v in cache.variants(crate::shader_seed()) {
         let vertex_key = format!("v{:016x}{:?}", v.vertex.hash, v.vertex.attributes);
         if seen.insert(vertex_key) {
             match parse(v.vertex.hash) {

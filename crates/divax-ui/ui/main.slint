@@ -22,6 +22,24 @@ export struct GameEntry {
     details: string,
 }
 
+// A connected external disk found by the launcher.
+export struct DiskEntry {
+    name: string,
+    path: string,
+    connected: bool,
+    games-count: int,
+}
+
+// A game detected on a connected disk, ready to play from its folder.
+export struct ExternalGame {
+    game: string,
+    title: string,
+    title-id: string,
+    disk: string,
+    details: string,
+    location: string,
+}
+
 // One Vita control and what plays it.
 export struct BindingRow {
     id: string,
@@ -463,8 +481,18 @@ export component MainWindow inherits Window {
     in property <string> save-path;
     in-out property <bool> confirm-uninstall;
     in-out property <bool> remove-saves;
+    // Connected disks and games found on them.
+    in property <[DiskEntry]> disks;
+    in property <[ExternalGame]> external-games;
+    callback play-external(string, string);
 
     // Install
+    // Where new games are installed (default data folder or a custom folder/disk).
+    in property <string> install-dir-path;
+    in property <bool> install-dir-custom;
+    callback pick-install-dir();
+    callback reset-install-dir();
+    callback use-disk-install(string);
     // The decrypted game folder to import.
     in property <string> assets-path;
     in property <string> assets-message;
@@ -682,6 +710,99 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
+                    if root.page == 0 && root.disks.length > 0: Section {
+                        title: "Connected disks";
+                        subtitle: "External disks are scanned for installed DivaX games. Games found on them can be started directly.";
+                        for d in root.disks: Rectangle {
+                            border-radius: 10px;
+                            background: Theme.bg;
+                            border-width: 1px;
+                            border-color: d.games-count > 0 ? Theme.accent.with-alpha(0.45) : Theme.line;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                StatusDot {
+                                    y: 5px;
+                                    state: d.connected ? 1 : 0;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: d.name;
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            font-weight: 650;
+                                            vertical-alignment: center;
+                                        }
+                                        Badge { text: d.connected ? "Connected" : "Disconnected"; }
+                                        if d.games-count > 0: Badge { text: d.games-count + " game(s)"; }
+                                    }
+                                    Text {
+                                        text: d.path;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.page == 0 && root.external-games.length > 0: Section {
+                        title: "Games on connected disks";
+                        subtitle: "Detected from the folder on the disk — press Play to open it right away.";
+                        for g in root.external-games: Rectangle {
+                            border-radius: 10px;
+                            background: Theme.bg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: g.title;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 650;
+                                            vertical-alignment: center;
+                                        }
+                                        Badge { text: g.title-id; }
+                                        Badge { text: "External disk"; }
+                                    }
+                                    Text {
+                                        text: g.details;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: g.location;
+                                        color: Theme.faint;
+                                        font-size: 11.5px;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Action {
+                                        text: root.running ? "Running…" : "▶  Play";
+                                        primary: true;
+                                        enabled: !root.running && !root.installing;
+                                        min-width: 120px;
+                                        height: 38px;
+                                        clicked => { root.play-external(g.game, g.location); }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if root.page == 0 && !root.installed: Section {
                         title: root.selected-game-title + " is not installed yet";
                         subtitle: "Choose the decrypted game folder. DivaX turns it into a native " + (root.platform == "macOS" ? "Mac" : root.platform) + " program.";
@@ -889,6 +1010,86 @@ export component MainWindow inherits Window {
                                 mouse-cursor: pointer;
                                 enabled: !root.installing && !root.running;
                                 clicked => { root.select-game(i); }
+                            }
+                        }
+                    }
+                    if root.page == 1: Section {
+                        title: "Install location";
+                        subtitle: "Where new games are installed. Choose a folder on a connected disk to install there and carry the games with the disk.";
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Theme.bg;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 4px;
+                                Text {
+                                    text: root.install-dir-path;
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.install-dir-custom
+                                        ? "Custom location — games go to <folder>/<TitleId>"
+                                        : "Default data folder — games go to <data folder>/Game/<TitleId>";
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action {
+                                text: "Change folder…";
+                                enabled: !root.installing;
+                                clicked => { root.pick-install-dir(); }
+                            }
+                            if root.install-dir-custom: Action {
+                                text: "Use default";
+                                enabled: !root.installing;
+                                clicked => { root.reset-install-dir(); }
+                            }
+                        }
+                        if root.disks.length > 0: VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Connected disks";
+                                color: Theme.faint;
+                                font-size: 11px;
+                            }
+                            for d in root.disks: HorizontalLayout {
+                                spacing: 10px;
+                                height: 34px;
+                                StatusDot {
+                                    y: 5px;
+                                    state: d.connected ? 1 : 0;
+                                }
+                                Text {
+                                    text: d.name;
+                                    color: Theme.text;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: d.path;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Action {
+                                    text: "Install on this disk";
+                                    height: 30px;
+                                    enabled: !root.installing;
+                                    clicked => { root.use-disk-install(d.path); }
+                                }
                             }
                         }
                     }
@@ -1158,7 +1359,7 @@ export component MainWindow inherits Window {
                         if root.dynamic-resolution-shown: Divider { }
                         if root.dynamic-resolution-shown: SwitchRow {
                             label: "Dynamic resolution";
-                            hint: "During songs, lowers the internal resolution while the GPU cannot hold the frame rate, and raises it back when it can. Off: always the resolution above.";
+                            hint: "Optional: lowers the render resolution when the configured FPS target cannot be held and raises it back once the game runs comfortably. Off: always the resolution above.";
                             checked <=> root.dynamic-resolution;
                             toggled => { root.settings-changed(); }
                         }

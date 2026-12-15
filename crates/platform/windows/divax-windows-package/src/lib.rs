@@ -244,14 +244,15 @@ fn install(args: &[String]) -> Result<PathBuf, String> {
     };
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let paths = Paths::resolve();
+    let settings = divax_core::Settings::load(&paths.config).unwrap_or_default();
     let game = match value("--game") {
         Some(raw) => GameId::parse(&raw)
             .ok_or_else(|| format!("Unknown game '{raw}' (expected divax, divaf2nd, or divaf)."))?,
-        None => divax_core::Settings::load(&paths.config)
-            .map(|s| s.library.selected_game)
-            .unwrap_or(GameId::DivaX),
+        None => settings.library.selected_game,
     };
-    let layout = Layout::for_game(&paths, game);
+    let layout = divax_core::library::find_installed(&paths, &settings, game)
+        .map(|i| i.layout)
+        .unwrap_or_else(|| Layout::for_game(&paths, game));
     if !layout.eboot().is_file() || !layout.app0.is_dir() {
         return Err(format!(
             "Install {} on this computer first, then build it for Windows.",

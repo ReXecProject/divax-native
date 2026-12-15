@@ -372,6 +372,7 @@ pub fn boot_with(
     divax_native::gfx::install(&gxm::FRONTEND);
     divax_native::kernel::install(&divax_native::kernel::Platform {
         refresh_rate: devices::refresh_rate_hz,
+        frame_rate: devices::game_frame_rate,
         ctrl_read: devices::ctrl_read,
         touch_read: devices::touch_read,
         wait_vblank: devices::wait_vblank,

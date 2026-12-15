@@ -9,6 +9,7 @@ pub mod bindings;
 pub mod config;
 pub mod display;
 pub mod game;
+pub mod library;
 pub mod paths;
 pub mod resolution;
 pub mod sfo;

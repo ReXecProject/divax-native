@@ -251,10 +251,19 @@ impl Layout {
         Self::for_game(paths, GameId::DivaX)
     }
 
-    /// Layout for a specific supported game.
+    /// Layout for a specific supported game in the default library.
     pub fn for_game(paths: &Paths, game: GameId) -> Self {
+        Self::for_game_in(paths, game, &paths.library)
+    }
+
+    /// Layout for a specific game inside a custom install root (`<library_root>/<TITLE_ID>`).
+    pub fn for_game_in(paths: &Paths, game: GameId, library_root: &Path) -> Self {
+        Self::for_root(paths, game, library_root.join(game.spec().title_id))
+    }
+
+    /// Layout for a game whose installation folder is already known (`.../<TITLE_ID>`).
+    pub fn for_root(paths: &Paths, game: GameId, root: PathBuf) -> Self {
         let title_id = game.spec().title_id;
-        let root = paths.library.join(title_id);
         Self {
             game,
             raw: root.join("raw"),
@@ -551,14 +560,18 @@ pub fn restore_saves(paths: &Paths, backup: &Backup, keep: u32) -> io::Result<()
 
 /// Remove a game's installation. Saves and their backups stay unless `saves` is set.
 pub fn uninstall_game(paths: &Paths, game: GameId, saves: bool) -> io::Result<()> {
-    let layout = Layout::for_game(paths, game);
+    uninstall_layout(paths, &Layout::for_game(paths, game), saves)
+}
+
+/// Remove an installation at a known layout (which may be on a custom or external folder).
+pub fn uninstall_layout(paths: &Paths, layout: &Layout, saves: bool) -> io::Result<()> {
     for dir in [&layout.root, &layout.workspace] {
         if dir.exists() {
             fs::remove_dir_all(dir)?;
         }
     }
     if saves {
-        for dir in [save_dir_for(paths, game), backup_root(paths, game)] {
+        for dir in [save_dir_for(paths, layout.game), backup_root(paths, layout.game)] {
             if dir.exists() {
                 fs::remove_dir_all(dir)?;
             }

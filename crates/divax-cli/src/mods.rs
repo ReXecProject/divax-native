@@ -34,9 +34,17 @@ pub fn init(paths: &Paths, settings: &ModsSettings) {
             last_tick: Instant::now(),
         })
     });
+    let has_mods = HOST.get().is_some_and(|host| {
+        let guard = host.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.manager.entries().is_empty() || !guard.manager.songs().is_empty()
+    });
 
     divax_boot::set_vfs_hooks(resolve_vfs, patch_vfs);
-    divax_native::set_mod_audio_hook(mix_audio);
+    // Only touch the audio mixer hook when a mod can actually contribute audio. With no mods
+    // the real-time sound thread does pure native mixing, without taking the host lock.
+    if has_mods {
+        divax_native::set_mod_audio_hook(mix_audio);
+    }
     divax_native::set_cross_save_hook(open_custom_songs);
     crate::window::set_overlay_hook(render_overlay);
 }
@@ -62,7 +70,11 @@ fn mix_audio(pcm: &mut [i16], channels: usize) {
     let Some(host) = HOST.get() else {
         return;
     };
-    let mut guard = host.lock().unwrap_or_else(|e| e.into_inner());
+    // Never block the real-time sound thread behind overlay/VFS work: if the host lock is busy,
+    // skip this tiny slice of mod audio instead of stalling the game's sound.
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
     guard.manager.mix_audio_i16(pcm, channels);
 }
 

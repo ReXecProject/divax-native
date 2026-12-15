@@ -80,6 +80,16 @@ fn next_guest_slot() -> usize {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The engine's sound thread entry (`0x8138de8a`): place it on the audio core reserved by the
+/// platform so it runs every update on time whatever the guest threads are doing.
+fn pin_guest_thread(entry: u32) {
+    if (entry & !1) == 0x8138_de8a {
+        crate::platform::pin_to(usize::MAX - 1);
+    } else {
+        crate::platform::guest_thread(next_guest_slot());
+    }
+}
+
 pub(crate) fn spawn_guest(
     name: String,
     id: u32,
@@ -99,7 +109,7 @@ pub(crate) fn spawn_guest(
         .name(name.clone())
         .stack_size(64 << 20)
         .spawn(move || {
-            crate::platform::guest_thread(next_guest_slot());
+            pin_guest_thread(entry);
             init_thread_tls(
                 &mut new,
                 &mut thread_mem,
@@ -257,7 +267,7 @@ pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_p
         .name(format!("guest {name}"))
         .stack_size(64 << 20)
         .spawn(move || {
-            crate::platform::guest_thread(next_guest_slot());
+            pin_guest_thread(entry);
             divax_rt::system::set_thread_id(uid);
             init_thread_tls(&mut new, &mut thread_mem, uid, (base, base + size));
             let status = match exec::run(&mut new, &mut thread_mem, entry) {

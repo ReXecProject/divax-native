@@ -3207,7 +3207,7 @@ fragment float4 fshow(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
   float lb = luma(b);
   return float4((lb < lmin || lb > lmax) ? a : b, 1.0f);
 }";
-        let fxaa = std::env::var_os("DIVAX_FXAA").is_some_and(|v| v != "0");
+        let fxaa = std::env::var_os("DIVAX_FXAA").is_none_or(|v| v != "0");
         let src = if fxaa { SOURCE_FXAA } else { SOURCE };
         let d = MTLRenderPipelineDescriptor::new();
         let (vertex, fragment) = (

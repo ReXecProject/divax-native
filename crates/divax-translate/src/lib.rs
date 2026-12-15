@@ -217,9 +217,10 @@ fn put(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn write(all: &mut Vec<Function>, out: &Path, game: GameId) -> std::io::Result<usize> {
     // Engine functions with a native replacement are linked from `divax-native` instead.
-    let replaced: HashSet<u32> = divax_native::replaced_for(game.spec().has_native_overrides)
-        .into_iter()
-        .collect();
+    let replaced: HashSet<u32> =
+        divax_native::replaced_for(game.spec().has_native_overrides, game.spec().title_id)
+            .into_iter()
+            .collect();
     all.retain(|f| !replaced.contains(&f.address));
     all.sort_by_key(|f| f.address);
     let total: usize = all.iter().map(|f| f.size).sum();
