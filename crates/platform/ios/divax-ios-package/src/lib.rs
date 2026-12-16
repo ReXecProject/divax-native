@@ -76,6 +76,20 @@ pub fn find_ios_sdk() -> Result<PathBuf, String> {
     )
 }
 
+fn find_sdk_tool(name: &str, fallback: &str) -> PathBuf {
+    if let Ok(out) = Command::new("xcrun")
+        .args(["--sdk", "iphoneos", "--find", name])
+        .output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
 fn ensure_target(tc: &Toolchain) -> Result<(), String> {
     let sysroot_out = tc
         .rustc()
@@ -86,12 +100,20 @@ fn ensure_target(tc: &Toolchain) -> Result<(), String> {
     if sysroot.join("lib/rustlib").join(TARGET_TRIPLE).join("lib").is_dir() {
         return Ok(());
     }
-    let rustup = tc.cargo.with_file_name("rustup");
-    if !rustup.is_file() {
-        return Err(format!("Rust target {TARGET_TRIPLE} is missing; run `rustup target add {TARGET_TRIPLE}`."));
-    }
+    let rustup = [
+        tc.cargo.with_file_name("rustup"),
+        PathBuf::from("rustup"),
+    ]
+    .into_iter()
+    .find(|p| p.as_os_str() == "rustup" || p.is_file())
+    .ok_or_else(|| format!("Rust target {TARGET_TRIPLE} is missing; run `rustup target add {TARGET_TRIPLE}`."))?;
     progress(0.10, "installing Rust aarch64-apple-ios target");
-    let status = Command::new(&rustup)
+    let mut cmd = Command::new(&rustup);
+    for (key, value) in &tc.env {
+        cmd.env(key, value);
+    }
+    cmd.env("PATH", toolchain::search_path(tc.cargo.parent()));
+    let status = cmd
         .args(["target", "add", TARGET_TRIPLE])
         .status()
         .map_err(|e| format!("Could not run rustup: {e}"))?;
@@ -111,6 +133,21 @@ pub(crate) fn ensure_ios_member(layout: &Layout, paths: &Paths) -> Result<(), St
     let ios_main = ws.join("divax-ios/src/main.rs");
     if !cargo_toml.is_file() {
         return Err("Game workspace Cargo.toml is missing; run `divaxctl install --rebuild` first.".into());
+    }
+    let runtime = toolchain::runtime_source(paths);
+    let ws_lock = ws.join("Cargo.lock");
+    if let Some(ref rt) = runtime {
+        let rt_lock = rt.join("Cargo.lock");
+        if rt_lock.is_file() {
+            let needs_refresh = !ws_lock.is_file()
+                || std::fs::read_to_string(&ws_lock)
+                    .map(|s| !s.contains("divax-ios-game"))
+                    .unwrap_or(true);
+            if needs_refresh {
+                std::fs::copy(&rt_lock, &ws_lock)
+                    .map_err(|e| format!("Cannot update Cargo.lock for iOS: {e}"))?;
+            }
+        }
     }
     if ios_manifest.is_file() && ios_main.is_file() {
         return Ok(());
@@ -133,7 +170,7 @@ pub(crate) fn ensure_ios_member(layout: &Layout, paths: &Paths) -> Result<(), St
         .map(|(_, rest)| rest.split("[target.").next().unwrap_or(rest))
         .ok_or("Unexpected divax/Cargo.toml structure")?
         .trim_end();
-    let crates_root = toolchain::runtime_source(paths)
+    let crates_root = runtime
         .map(|r| r.join("crates"))
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."));
     let ios_game_path = crates_root.join("platform/ios/divax-ios-game");
@@ -186,8 +223,9 @@ fn build_binary(tc: &Toolchain, layout: &Layout, sdk: &Path, jobs: u32) -> Resul
     let manifest = layout.workspace.join("Cargo.toml");
     let settings =
         toolchain::BuildSettings::new(&paths, tc, toolchain::runtime_source(&paths).as_deref());
-    let clang = PathBuf::from("/usr/bin/clang");
-    let ar = PathBuf::from("/usr/bin/ar");
+    let clang = find_sdk_tool("clang", "/usr/bin/clang");
+    let clangxx = find_sdk_tool("clang++", "/usr/bin/clang++");
+    let ar = find_sdk_tool("ar", "/usr/bin/ar");
     let rustflags = format!(
         "-C link-arg=-arch -C link-arg=arm64 -C link-arg=-isysroot -C link-arg={} -C link-arg=-miphoneos-version-min={MIN_IOS_VERSION}",
         sdk.display()
@@ -199,16 +237,12 @@ fn build_binary(tc: &Toolchain, layout: &Layout, sdk: &Path, jobs: u32) -> Resul
     let mut command = tc.cargo();
     command.arg("build");
     command.args(&settings.args);
+    command.args(["--release", "-p", "divax-ios-app", "--target", TARGET_TRIPLE]);
+    if !settings.args.is_empty() {
+        command.arg("--offline");
+    }
     command
-        .args([
-            "--release",
-            "--offline",
-            "-p",
-            "divax-ios-app",
-            "--target",
-            TARGET_TRIPLE,
-            "-j",
-        ])
+        .arg("-j")
         .arg(jobs.max(1).to_string())
         .arg("--manifest-path")
         .arg(&manifest)
@@ -216,7 +250,7 @@ fn build_binary(tc: &Toolchain, layout: &Layout, sdk: &Path, jobs: u32) -> Resul
         .env("SDKROOT", sdk)
         .env("CARGO_TARGET_AARCH64_APPLE_IOS_LINKER", &clang)
         .env("CC_aarch64_apple_ios", &clang)
-        .env("CXX_aarch64_apple_ios", "/usr/bin/clang++")
+        .env("CXX_aarch64_apple_ios", &clangxx)
         .env("AR_aarch64_apple_ios", &ar)
         .env("CFLAGS_aarch64_apple_ios", &cflags)
         .env("CXXFLAGS_aarch64_apple_ios", &cflags)
