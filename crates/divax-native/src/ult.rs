@@ -65,8 +65,21 @@ fn lock() -> MutexGuard<'static, Ult> {
 fn wait(mut ready: impl FnMut(&mut Ult) -> bool) -> MutexGuard<'static, Ult> {
     let cv = &ult().1;
     let mut guard = lock();
+    let started = std::time::Instant::now();
+    let mut reported = false;
     while !ready(&mut guard) {
-        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        let (next, timed) = cv
+            .wait_timeout(guard, std::time::Duration::from_secs(3))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if timed.timed_out() && !reported && started.elapsed() >= std::time::Duration::from_secs(3)
+        {
+            reported = true;
+            eprintln!(
+                "[native] {} has waited 3 s: Ult condition/queue",
+                std::thread::current().name().unwrap_or("?")
+            );
+        }
     }
     guard
 }

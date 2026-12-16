@@ -115,13 +115,23 @@ fn display_shown() -> &'static Condvar {
 }
 
 /// Block until `done` holds for the GXM state.
-fn wait_display(done: impl Fn(&Gxm) -> bool) {
+fn wait_display(what: &str, done: impl Fn(&Gxm) -> bool) {
     let mut g = gxm();
+    let started = std::time::Instant::now();
+    let mut reported = false;
     while !done(&g) {
         g = display_shown()
             .wait_timeout(g, std::time::Duration::from_millis(50))
             .unwrap_or_else(|e| e.into_inner())
             .0;
+        if !reported && started.elapsed() >= std::time::Duration::from_secs(3) {
+            reported = true;
+            eprintln!(
+                "[native] {} has waited 3 s: {}",
+                std::thread::current().name().unwrap_or("?"),
+                what
+            );
+        }
     }
 }
 
@@ -1203,7 +1213,7 @@ pub(crate) fn present(mem: &mut GuestMemory, old: u32, new: u32, data: u32) -> u
     }
     // Wait for a free slot, as the firmware does.
     let max_pending = params.display_queue_max_pending.max(1);
-    wait_display(|g| g.display_pending < max_pending);
+    wait_display("GXM display queue slot", |g| g.display_pending < max_pending);
     let size = params.display_queue_callback_data_size;
     {
         let index = {
@@ -1262,7 +1272,7 @@ pub(crate) fn display_entry_done() {
 
 /// Wait until every queued frame is on screen.
 pub(crate) fn display_finish() {
-    wait_display(|g| g.display_pending == 0);
+    wait_display("GXM display finish", |g| g.display_pending == 0);
 }
 
 #[cfg(test)]

@@ -201,6 +201,99 @@ fn probe_vm() {
     }
 }
 
+/// Every 5 s, log each host thread's name and PC (relative to the main image) so
+/// a stalled guest shows where its threads are. Symbols stay in the built binary.
+#[cfg(target_os = "ios")]
+fn spawn_pc_sampler() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_err() {
+        return;
+    }
+    #[repr(C)]
+    struct ArmThreadState64 {
+        x: [u64; 29],
+        fp: u64,
+        lr: u64,
+        sp: u64,
+        pc: u64,
+        cpsr: u32,
+        pad: u32,
+    }
+    unsafe extern "C" {
+        fn thread_get_state(thread: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ios-sampler".into())
+        .spawn(|| {
+            let task = unsafe { libc::mach_task_self() };
+            let slide = unsafe { libc::_dyld_get_image_vmaddr_slide(0) } as u64;
+            boot_log(&format!("[threads] main image slide 0x{slide:x}"));
+            std::thread::sleep(Duration::from_secs(4));
+            loop {
+                let mut threads: *mut u32 = std::ptr::null_mut();
+                let mut count: u32 = 0;
+                // SAFETY: task_threads hands back an array of port rights that are released below.
+                let kr = unsafe { libc::task_threads(task, &mut threads, &mut count) };
+                if kr == 0 && !threads.is_null() {
+                    let mut line = String::new();
+                    for i in 0..count as usize {
+                        let port = unsafe { *threads.add(i) };
+                        let mut namebuf = [0 as c_char; 64];
+                        let pt = unsafe { libc::pthread_from_mach_thread_np(port) };
+                        let name = if pt != 0
+                            && unsafe {
+                                libc::pthread_getname_np(pt, namebuf.as_mut_ptr(), namebuf.len())
+                            } == 0
+                        {
+                            unsafe { CStr::from_ptr(namebuf.as_ptr()) }
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            format!("#{port}")
+                        };
+                        let short: String = name.chars().take(18).collect();
+                        let mut st = ArmThreadState64 {
+                            x: [0; 29],
+                            fp: 0,
+                            lr: 0,
+                            sp: 0,
+                            pc: 0,
+                            cpsr: 0,
+                            pad: 0,
+                        };
+                        let mut scount =
+                            (std::mem::size_of::<ArmThreadState64>() / 4) as u32;
+                        let ok = unsafe {
+                            thread_get_state(
+                                port,
+                                6,
+                                (&raw mut st).cast::<u32>(),
+                                &mut scount,
+                            )
+                        } == 0;
+                        if ok {
+                            // Static address in the main image: runtime PC minus slide.
+                            let off = st.pc.wrapping_sub(slide);
+                            line.push_str(&format!("{short}=0x{off:x} "));
+                        }
+                        unsafe { mach_port_deallocate(task, port) };
+                    }
+                    // SAFETY: the array task_threads allocated for this call.
+                    unsafe {
+                        libc::vm_deallocate(
+                            task,
+                            threads as usize,
+                            count as usize * std::mem::size_of::<u32>(),
+                        );
+                    }
+                    boot_log(&format!("[threads] {line}"));
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+}
+
 /// The last `limit` bytes' worth of lines from the log, for the error banner.
 fn log_tail(limit: usize) -> String {
     let text = std::fs::read_to_string(documents_dir().join("ios-boot.log")).unwrap_or_default();
@@ -893,6 +986,7 @@ unsafe extern "C" fn app_did_finish_launching(
             window::wait_for_shaders();
             boot_log("starting guest boot");
             probe_vm();
+            spawn_pc_sampler();
             let code = guest_fn();
             if code == 0 {
                 boot_log("the game exited normally (0)");

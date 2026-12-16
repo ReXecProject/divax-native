@@ -171,24 +171,34 @@ fn wait_until(
     };
     let (_, cv) = kernel();
     let mut guard = lock();
+    let started = Instant::now();
+    let mut reported = false;
     loop {
         if ready(&mut guard) {
             return Ok(guard);
         }
-        match deadline {
-            None => guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner()),
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    drop(guard);
-                    let _ = mem.write_u32(timeout, 0);
-                    return Err(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-                }
-                guard = cv
-                    .wait_timeout(guard, deadline - now)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
+        let now = Instant::now();
+        if let Some(deadline) = deadline
+            && now >= deadline
+        {
+            drop(guard);
+            let _ = mem.write_u32(timeout, 0);
+            return Err(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        }
+        let wait = match deadline {
+            Some(deadline) => (deadline - now).min(Duration::from_millis(200)),
+            None => Duration::from_millis(200),
+        };
+        guard = cv
+            .wait_timeout(guard, wait)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        if !reported && started.elapsed() >= Duration::from_secs(3) {
+            reported = true;
+            eprintln!(
+                "[native] {} has waited 3 s: kernel wait (thread/sema)",
+                std::thread::current().name().unwrap_or("?")
+            );
         }
     }
 }

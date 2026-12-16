@@ -218,9 +218,9 @@ fn wait<'a, T>(
     what: &dyn Fn(&T) -> String,
     mut ready: impl FnMut(&mut T) -> bool,
 ) -> (MutexGuard<'a, T>, bool) {
-    // Idle workers sit in condition waits for as long as there is no work: only a mutex held
-    // for seconds is worth a line.
-    let report = std::any::type_name::<T>().ends_with("MutexState");
+    // Report any wait stuck for seconds (mutexes, conds and semaphores): a boot that
+    // stalls gets its blocker named in the log.
+    let report = true;
     let mut reported = false;
     let started = Instant::now();
     loop {
