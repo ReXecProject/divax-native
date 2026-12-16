@@ -21,8 +21,8 @@ use crate::heap::Heap;
 /// base, letting the engine's pools take what high-resolution packs ask for.
 /// On small machines it stays the size it always was.
 pub const START: u32 = 0x9000_0000;
-/// The range never grows past here: below the main stack at `0xE000_0000`.
-const SIZE_CEIL: u32 = 0x4FF0_0000;
+/// The range never grows past here: below the main stack at `0xD000_0000`.
+const SIZE_CEIL: u32 = 0x3FF0_0000;
 /// And never shrinks below the original range.
 const SIZE_FLOOR: u32 = 0x2F00_0000;
 

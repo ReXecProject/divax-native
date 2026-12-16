@@ -7,7 +7,7 @@
 //! one bounds-checked copy each.
 //!
 //! Bound at the shifted addresses the module is placed at (SceLibc is first in
-//! `divax_boot::module_layout`, at `0xE000_0000`): the recompiler leaves these addresses out of
+//! `divax_boot::module_layout`, at `0xD000_0000`): the recompiler leaves these addresses out of
 //! the generated crates through [`crate::replaced_for`], and direct calls link here by symbol.
 
 use divax_rt::{Cpu, GuestMemory, exec::GuestFn};
@@ -219,17 +219,17 @@ fn strncpy(c: &mut Cpu, m: &mut GuestMemory) {
     }
 }
 
-/// The shifted guest addresses (SceLibc at `0xE000_0000`) this module replaces.
+/// The shifted guest addresses (SceLibc at `0xD000_0000`) this module replaces.
 pub static LIBC: &[(u32, GuestFn)] = &[
-    (0xe001_3f00, g_e0013f00),
-    (0xe001_3f78, g_e0013f78),
-    (0xe001_4010, g_e0014010),
-    (0xe001_40dc, g_e00140dc),
-    (0xe001_418c, g_e001418c),
-    (0xe001_4244, g_e0014244),
-    (0xe001_429e, g_e001429e),
-    (0xe001_42b0, g_e00142b0),
-    (0xe001_42f0, g_e00142f0),
+    (0xd001_3f00, g_d0013f00),
+    (0xd001_3f78, g_d0013f78),
+    (0xd001_4010, g_d0014010),
+    (0xd001_40dc, g_d00140dc),
+    (0xd001_418c, g_d001418c),
+    (0xd001_4244, g_d0014244),
+    (0xd001_429e, g_d001429e),
+    (0xd001_42b0, g_d00142b0),
+    (0xd001_42f0, g_d00142f0),
 ];
 
 macro_rules! entry {
@@ -241,15 +241,15 @@ macro_rules! entry {
     };
 }
 
-entry!(g_e0013f00, memcpy);
-entry!(g_e0013f78, memmove);
-entry!(g_e0014010, memset);
-entry!(g_e00140dc, memchr);
-entry!(g_e001418c, strlen);
-entry!(g_e0014244, memcmp);
-entry!(g_e001429e, strcmp);
-entry!(g_e00142b0, strcpy);
-entry!(g_e00142f0, strncpy);
+entry!(g_d0013f00, memcpy);
+entry!(g_d0013f78, memmove);
+entry!(g_d0014010, memset);
+entry!(g_d00140dc, memchr);
+entry!(g_d001418c, strlen);
+entry!(g_d0014244, memcmp);
+entry!(g_d001429e, strcmp);
+entry!(g_d00142b0, strcpy);
+entry!(g_d00142f0, strncpy);
 
 #[cfg(test)]
 mod tests {
@@ -273,28 +273,28 @@ mod tests {
         m.write_bytes(0x1000, b"hello\x00world").unwrap();
         m.write_bytes(0x2000, &[9u8; 32]).unwrap();
         // memcpy / memmove / memset return dst.
-        assert_eq!(call(g_e0013f00, &mut m, [0x2000, 0x1000, 6]), 0x2000);
+        assert_eq!(call(g_d0013f00, &mut m, [0x2000, 0x1000, 6]), 0x2000);
         assert_eq!(&bytes(&m, 0x2000, 6), b"hello\x00");
-        assert_eq!(call(g_e0014010, &mut m, [0x2004, 0xEE, 3]), 0x2004);
+        assert_eq!(call(g_d0014010, &mut m, [0x2004, 0xEE, 3]), 0x2004);
         assert_eq!(&bytes(&m, 0x2000, 8), &[b'h', b'e', b'l', b'l', 0xEE, 0xEE, 0xEE, 9]);
-        assert_eq!(call(g_e0013f78, &mut m, [0x2000, 0x2004, 4]), 0x2000);
+        assert_eq!(call(g_d0013f78, &mut m, [0x2000, 0x2004, 4]), 0x2000);
         assert_eq!(&bytes(&m, 0x2000, 4), &[0xEE, 0xEE, 0xEE, 9]);
         // memchr finds and misses.
-        assert_eq!(call(g_e00140dc, &mut m, [0x1000, b'e' as u32, 6]), 0x1001);
-        assert_eq!(call(g_e00140dc, &mut m, [0x1000, b'z' as u32, 6]), 0);
+        assert_eq!(call(g_d00140dc, &mut m, [0x1000, b'e' as u32, 6]), 0x1001);
+        assert_eq!(call(g_d00140dc, &mut m, [0x1000, b'z' as u32, 6]), 0);
         // memcmp / strcmp / strlen over the fixture string.
         m.write_bytes(0x3000, b"abc").unwrap();
         m.write_bytes(0x3100, b"abd").unwrap();
-        assert_eq!(call(g_e0014244, &mut m, [0x3000, 0x3100, 3]) as i32, -1);
-        assert_eq!(call(g_e0014244, &mut m, [0x3000, 0x3000, 3]), 0);
-        assert_eq!(call(g_e001418c, &mut m, [0x1000, 0, 0]), 5);
-        assert_eq!(call(g_e001429e, &mut m, [0x3000, 0x3100, 0]) as i32, -1);
-        assert_eq!(call(g_e001429e, &mut m, [0x3000, 0x3000, 0]), 0);
+        assert_eq!(call(g_d0014244, &mut m, [0x3000, 0x3100, 3]) as i32, -1);
+        assert_eq!(call(g_d0014244, &mut m, [0x3000, 0x3000, 3]), 0);
+        assert_eq!(call(g_d001418c, &mut m, [0x1000, 0, 0]), 5);
+        assert_eq!(call(g_d001429e, &mut m, [0x3000, 0x3100, 0]) as i32, -1);
+        assert_eq!(call(g_d001429e, &mut m, [0x3000, 0x3000, 0]), 0);
         // strcpy copies through the NUL; strncpy pads with zeros.
-        assert_eq!(call(g_e00142b0, &mut m, [0x4000, 0x1000, 0]), 0x4000);
+        assert_eq!(call(g_d00142b0, &mut m, [0x4000, 0x1000, 0]), 0x4000);
         assert_eq!(&bytes(&m, 0x4000, 6), b"hello\x00");
         m.write_bytes(0x4000, &[7u8; 10]).unwrap();
-        assert_eq!(call(g_e00142f0, &mut m, [0x4000, 0x1000, 8]), 0x4000);
+        assert_eq!(call(g_d00142f0, &mut m, [0x4000, 0x1000, 8]), 0x4000);
         assert_eq!(&bytes(&m, 0x4000, 8), b"hello\x00\x00\x00");
     }
 }

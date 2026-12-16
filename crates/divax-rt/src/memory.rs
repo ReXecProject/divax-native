@@ -93,10 +93,12 @@ impl GuestMemory {
 
     #[cfg(target_os = "ios")]
     fn new_ios_compact() -> Option<Self> {
-        // Without `extended-virtual-addressing` (2 GB iPhone 7, sideloaded profiles), a 4 GiB mmap
-        // fails with ENOMEM. PS Vita userland addresses live strictly in `[0x8000_0000 .. 0xE200_0000)`.
+        // Without `extended-virtual-addressing` (2 GB iPhone 7, sideloaded profiles), the
+        // usable address space is fragmented and the upper free range is only 1.375 GiB
+        // (10 GiB .. 11.375 GiB). With the module base and stack at 0xD000_0000, PS Vita
+        // userland addresses live in `[0x8000_0000 .. 0xD020_0000)` (~1.25 GiB), which fits.
         const UPPER_BASE: usize = 0x8000_0000;
-        for span in [0x7000_0000usize, 0x6400_0000, 0x6200_0000] {
+        for span in [0x5400_0000usize, 0x5200_0000, 0x5100_0000, 0x5040_0000] {
             if let Ok(mem) = Self::new_upper_window(UPPER_BASE, span) {
                 eprintln!(
                     "[memory] iOS compact guest map: 0x{:08x}..0x{:08x} ({} MiB)",

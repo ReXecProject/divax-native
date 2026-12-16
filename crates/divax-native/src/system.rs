@@ -291,19 +291,19 @@ pub fn np_no_restriction(c: &mut Cpu, m: &mut GuestMemory) {
 /// The engine's (eboot) and its libraries' (libc, libfios2) links bound here.
 pub static ENGINE: &[(u32, GuestFn)] = &[
     // libc
-    (0xe003_c33c, stdin),
-    (0xe003_c34c, stdout),
-    (0xe003_c36c, stderr),
-    (0xe003_c2dc, process_param),
-    (0xe003_c23c, module_info),
-    (0xe003_c19c, register_thread_event_handler),
-    (0xe003_c24c, crate::sync::create_lw_mutex),
-    (0xe003_c17c, crate::sync::lock_lw_mutex),
-    (0xe003_c1dc, crate::sync::unlock_lw_mutex),
-    (0xe003_c18c, crate::sync::create_lw_cond),
+    (0xd003_c33c, stdin),
+    (0xd003_c34c, stdout),
+    (0xd003_c36c, stderr),
+    (0xd003_c2dc, process_param),
+    (0xd003_c23c, module_info),
+    (0xd003_c19c, register_thread_event_handler),
+    (0xd003_c24c, crate::sync::create_lw_mutex),
+    (0xd003_c17c, crate::sync::lock_lw_mutex),
+    (0xd003_c1dc, crate::sync::unlock_lw_mutex),
+    (0xd003_c18c, crate::sync::create_lw_cond),
     // libfios2
-    (0xe012_3e88, process_id),
-    (0xe012_3ad8, overlay_list),
+    (0xd012_3e88, process_id),
+    (0xd012_3ad8, overlay_list),
     // memory
     (0x8144_93e0, memset),
     (0x8144_9410, memmove),
