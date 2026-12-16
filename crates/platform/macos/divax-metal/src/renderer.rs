@@ -2088,13 +2088,14 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
 
         let total_jobs = vertex_jobs.len() + fragment_jobs.len();
         if total_jobs > 0 {
+            let max_threads = if cfg!(target_os = "ios") { 2 } else { 12 };
             let threads = std::env::var("DIVAX_WARM_THREADS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or_else(|| {
                     std::thread::available_parallelism()
                         .map_or(1, |k| k.get())
-                        .clamp(1, 12)
+                        .clamp(1, max_threads)
                 })
                 .max(1);
             type MslSlot = Mutex<Option<Result<Function, String>>>;
@@ -2139,6 +2140,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                 }
             });
 
+            let compile_total = (vertex_jobs.len() + fragment_jobs.len()).max(1);
+            let mut compile_done = 0usize;
             for ((key, _, _), made) in vertex_jobs.into_iter().zip(v_results) {
                 if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
                     let compiled = autoreleasepool(|_| {
@@ -2149,6 +2152,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                     });
                     self.vertex.insert(key, compiled);
                 }
+                compile_done += 1;
+                progress(self, shown(0.1 + 0.1 * (compile_done as f64 / compile_total as f64)), n);
             }
             for ((key, _), made) in fragment_jobs.into_iter().zip(f_results) {
                 if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
@@ -2160,6 +2165,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                     });
                     self.fragment.insert(key, compiled);
                 }
+                compile_done += 1;
+                progress(self, shown(0.1 + 0.1 * (compile_done as f64 / compile_total as f64)), n);
             }
         } else {
             progress(self, shown(0.2), n);

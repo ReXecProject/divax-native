@@ -37,6 +37,9 @@ pub fn keep_released_pages() {
 pub struct GuestMemory {
     base: *mut u8,
     size: usize,
+    min_addr: usize,
+    mapped_base: *mut u8,
+    mapped_len: usize,
     /// Whether this value frees the block on drop; views share another value's block.
     owned: bool,
 }
@@ -52,12 +55,59 @@ impl GuestMemory {
         let size = size.max(PAGE).next_multiple_of(PAGE);
         // One page more than asked for: an access at the very end of a full guest space then stays
         // inside the allocation without a check.
-        let base = map(size + BASE_ALIGN)?;
+        match map(size + BASE_ALIGN) {
+            Ok(base) => Ok(Self {
+                base,
+                size,
+                min_addr: 0,
+                mapped_base: base,
+                mapped_len: size + BASE_ALIGN,
+                owned: true,
+            }),
+            Err(err) => {
+                #[cfg(target_os = "ios")]
+                if size == Self::FULL_SIZE
+                    && let Some(compact) = Self::new_ios_compact()
+                {
+                    return Ok(compact);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn new_upper_window(upper_base: usize, span: usize) -> io::Result<Self> {
+        let span = span.max(PAGE).next_multiple_of(BASE_ALIGN);
+        let mapped_len = span + BASE_ALIGN;
+        let mapped_base = map(mapped_len)?;
         Ok(Self {
-            base,
-            size,
+            base: mapped_base.wrapping_sub(upper_base),
+            size: upper_base + span,
+            min_addr: upper_base,
+            mapped_base,
+            mapped_len,
             owned: true,
         })
+    }
+
+    #[cfg(target_os = "ios")]
+    fn new_ios_compact() -> Option<Self> {
+        // Without `extended-virtual-addressing` (2 GB iPhone 7, sideloaded profiles), a 4 GiB mmap
+        // fails with ENOMEM. PS Vita userland addresses live strictly in `[0x8000_0000 .. 0xE200_0000)`.
+        const UPPER_BASE: usize = 0x8000_0000;
+        for span in [0x7000_0000usize, 0x6400_0000, 0x6200_0000] {
+            if let Ok(mem) = Self::new_upper_window(UPPER_BASE, span) {
+                eprintln!(
+                    "[memory] iOS compact guest map: 0x{:08x}..0x{:08x} ({} MiB)",
+                    UPPER_BASE,
+                    UPPER_BASE + span,
+                    span >> 20
+                );
+                return Some(mem);
+            }
+        }
+        None
     }
 
     /// Give the whole host pages inside `[addr, addr + len)` back to the system: they stop
@@ -89,10 +139,10 @@ impl GuestMemory {
 
     /// The whole host pages inside `[addr, addr + len)`.
     fn inner_pages(&self, addr: u32, len: u32) -> Option<(*mut u8, usize)> {
-        let start = (addr as usize).next_multiple_of(BASE_ALIGN);
+        let start = (addr as usize).max(self.min_addr).next_multiple_of(BASE_ALIGN);
         let end = (addr as usize + len as usize).min(self.size) & !(BASE_ALIGN - 1);
-        // SAFETY: start < end <= size, inside the block.
-        (end > start).then(|| (unsafe { self.base.add(start) }, end - start))
+        // SAFETY: start < end <= size, inside the mapped window.
+        (end > start).then(|| (self.base.wrapping_add(start), end - start))
     }
 
     /// Another handle on the same block, for a second guest thread. It never frees the block;
@@ -102,6 +152,9 @@ impl GuestMemory {
         Self {
             base: self.base,
             size: self.size,
+            min_addr: self.min_addr,
+            mapped_base: self.mapped_base,
+            mapped_len: self.mapped_len,
             owned: false,
         }
     }
@@ -121,7 +174,7 @@ impl GuestMemory {
 
     /// Whether `[addr, addr + len)` lies inside the block.
     pub fn contains(&self, addr: u32, len: u32) -> bool {
-        (addr as u64) + (len as u64) <= self.size as u64
+        (addr as usize) >= self.min_addr && (addr as u64) + (len as u64) <= self.size as u64
     }
 
     /// Host pointer for a guest address. Callers must keep `addr + access_len` inside the block
@@ -131,7 +184,7 @@ impl GuestMemory {
     /// `addr` must be in bounds for the access the caller performs.
     #[inline(always)]
     pub unsafe fn at(&self, addr: u32) -> *mut u8 {
-        unsafe { self.base.add(addr as usize) }
+        self.base.wrapping_add(addr as usize)
     }
 
     fn check(&self, addr: u32, len: u32) -> Option<*mut u8> {
@@ -322,8 +375,8 @@ impl Drop for GuestMemory {
         if !self.owned {
             return;
         }
-        // Safety: base came from `map` with this length and is unmapped exactly once.
-        unsafe { unmap(self.base, self.size + BASE_ALIGN) };
+        // Safety: mapped_base came from `map` with `mapped_len` and is unmapped exactly once.
+        unsafe { unmap(self.mapped_base, self.mapped_len) };
     }
 }
 
@@ -659,5 +712,16 @@ mod tests {
             }
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn upper_half_window_reads_and_writes_above_2gib() {
+        let mut mem = GuestMemory::new_upper_window(0x8000_0000, 0x10_0000).unwrap();
+        assert!(!mem.contains(0x1000, 4));
+        assert!(mem.contains(0x8000_0000, 4));
+        assert!(mem.contains(0x800F_FFFC, 4));
+        assert!(!mem.contains(0x8010_0000, 4));
+        mem.write_u32(0x8000_1234, 0xCAFE_BABE).unwrap();
+        assert_eq!(mem.read_u32(0x8000_1234), Some(0xCAFE_BABE));
     }
 }

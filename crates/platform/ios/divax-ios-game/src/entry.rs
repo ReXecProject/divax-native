@@ -12,6 +12,7 @@ use raw_window_handle::{
     RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WindowHandle,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::mpsc::Sender;
@@ -28,9 +29,110 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
 static OVERLAY: Mutex<Option<std::sync::Arc<divax_gpu::Overlay>>> = Mutex::new(None);
 static LAUNCH: Mutex<Option<LaunchArgs>> = Mutex::new(None);
 static RUNTIME: OnceLock<Mutex<TouchRuntime>> = OnceLock::new();
+static SHADER_SEED_DIRS: OnceLock<(Option<PathBuf>, PathBuf)> = OnceLock::new();
+
+fn boot_log(msg: &str) {
+    eprintln!("[ios] {msg}");
+    let log_path = documents_dir().join("ios-boot.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(file, "{msg}");
+        let _ = file.flush();
+    }
+}
+
+extern "C" fn show_error_on_main(ctx: *mut c_void) {
+    // SAFETY: `ctx` was allocated via `Box::into_raw(Box::new(String))`.
+    let msg = unsafe { *Box::from_raw(ctx.cast::<String>()) };
+    unsafe {
+        let win: *mut AnyObject = RUNTIME
+            .get()
+            .and_then(|rt| rt.lock().ok().map(|g| g.window))
+            .filter(|w| !w.is_null())
+            .unwrap_or_else(|| {
+                let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+                    return std::ptr::null_mut();
+                };
+                let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+                if app.is_null() {
+                    return std::ptr::null_mut();
+                }
+                msg_send![app, keyWindow]
+            });
+        if win.is_null() {
+            return;
+        }
+        let vc: *mut AnyObject = msg_send![win, rootViewController];
+        if vc.is_null() {
+            return;
+        }
+        let root_view: *mut AnyObject = msg_send![vc, view];
+        if root_view.is_null() {
+            return;
+        }
+        let bounds: CGRect = msg_send![root_view, bounds];
+        let Some(label_cls) = AnyClass::get(c"UILabel") else {
+            return;
+        };
+        let Some(color_cls) = AnyClass::get(c"UIColor") else {
+            return;
+        };
+        let label: *mut AnyObject = msg_send![label_cls, alloc];
+        let inset = CGRect::new(
+            objc2_core_foundation::CGPoint::new(bounds.origin.x + 24.0, bounds.origin.y + 24.0),
+            objc2_core_foundation::CGSize::new(
+                (bounds.size.width - 48.0).max(120.0),
+                (bounds.size.height - 48.0).max(80.0),
+            ),
+        );
+        let label: *mut AnyObject = msg_send![label, initWithFrame: inset];
+        let bg: *mut AnyObject = msg_send![
+            color_cls,
+            colorWithRed: 0.45f64,
+            green: 0.06f64,
+            blue: 0.06f64,
+            alpha: 0.92f64
+        ];
+        let white: *mut AnyObject = msg_send![color_cls, whiteColor];
+        let text = NSString::from_str(&format!("{msg}\n\nLog: Files > On My iPhone > DivaX > ios-boot.log"));
+        let _: () = msg_send![label, setBackgroundColor: bg];
+        let _: () = msg_send![label, setTextColor: white];
+        let _: () = msg_send![label, setNumberOfLines: 0isize];
+        let _: () = msg_send![label, setTextAlignment: 1isize];
+        let _: () = msg_send![label, setLineBreakMode: 0isize];
+        let _: () = msg_send![label, setText: &*text];
+        let _: () = msg_send![root_view, addSubview: label];
+        let _: () = msg_send![root_view, bringSubviewToFront: label];
+        let _: () = msg_send![label, release];
+    }
+}
+
+fn show_error_on_screen(msg: String) {
+    boot_log(&format!("UI error banner: {msg}"));
+    let boxed = Box::into_raw(Box::new(msg));
+    // SAFETY: GCD main queue copies work on main thread; `show_error_on_main` frees `boxed`.
+    unsafe {
+        dispatch_async_f(&_dispatch_main_q as *const c_void, boxed.cast(), show_error_on_main);
+    }
+}
 
 struct LaunchArgs {
     options: WindowOptions,
@@ -297,16 +399,19 @@ fn run_uikit(
             guest,
         });
     }
+    boot_log("starting UIApplicationMain");
     let delegate_name = NSString::from_str("DivaAppDelegate");
-    // SAFETY: invoked on the iOS main thread to start UIKit's run loop.
+    let argv = [c"DivaX".as_ptr(), std::ptr::null()];
+    // SAFETY: invoked on the iOS main thread with valid C argv to start UIKit's run loop.
     let code = unsafe {
         UIApplicationMain(
-            0,
-            std::ptr::null(),
+            1,
+            argv.as_ptr(),
             std::ptr::null(),
             (&*delegate_name as *const NSString).cast(),
         )
     };
+    boot_log(&format!("UIApplicationMain returned {code}"));
     std::process::exit(code);
 }
 
@@ -361,7 +466,10 @@ fn register_classes() {
         // DivaAppDelegate : UIResponder
         let ui_resp = AnyClass::get(c"UIResponder").expect("UIResponder missing");
         let mut app = ClassBuilder::new(c"DivaAppDelegate", ui_resp).expect("DivaAppDelegate");
+        app.add_ivar::<*mut AnyObject>(c"_window");
         unsafe {
+            app.add_method(sel!(window), app_window as unsafe extern "C" fn(_, _) -> _);
+            app.add_method(sel!(setWindow:), app_set_window as unsafe extern "C" fn(_, _, _));
             app.add_method(
                 sel!(application:didFinishLaunchingWithOptions:),
                 app_did_finish_launching as unsafe extern "C" fn(_, _, _, _) -> _,
@@ -377,6 +485,38 @@ fn register_classes() {
         }
         app.register();
     });
+}
+
+unsafe extern "C" fn app_window(this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+    let Some(cls) = AnyClass::get(c"DivaAppDelegate") else {
+        return std::ptr::null_mut();
+    };
+    let Some(ivar) = cls.instance_variable(c"_window") else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `_window` was declared as `*mut AnyObject` in `register_classes`.
+    unsafe { *ivar.load::<*mut AnyObject>(this) }
+}
+
+unsafe extern "C" fn app_set_window(this: &AnyObject, _cmd: Sel, win: *mut AnyObject) {
+    let Some(cls) = AnyClass::get(c"DivaAppDelegate") else {
+        return;
+    };
+    let Some(ivar) = cls.instance_variable(c"_window") else {
+        return;
+    };
+    // SAFETY: `_window` was declared as `*mut AnyObject`; UIKit calls this on the main thread.
+    unsafe {
+        let slot = ivar.load_ptr::<*mut AnyObject>(this);
+        let old = *slot;
+        if !win.is_null() {
+            let _: *mut AnyObject = msg_send![win, retain];
+        }
+        *slot = win;
+        if !old.is_null() {
+            let _: () = msg_send![old, release];
+        }
+    }
 }
 
 unsafe extern "C" fn metal_layer_class(_cls: &AnyClass, _cmd: Sel) -> *const AnyClass {
@@ -397,6 +537,10 @@ unsafe extern "C" fn vc_all_edges(_this: &AnyObject, _cmd: Sel) -> usize {
 }
 
 unsafe extern "C" fn view_layout_subviews(this: &AnyObject, _cmd: Sel) {
+    if let Some(ui_view) = AnyClass::get(c"UIView") {
+        // SAFETY: `this` is a `DivaMetalView` subclass of `UIView`.
+        let _: () = unsafe { msg_send![super(this, ui_view), layoutSubviews] };
+    }
     let bounds: CGRect = unsafe { msg_send![this, bounds] };
     let scale: f64 = unsafe { msg_send![this, contentScaleFactor] };
     let scale = if scale > 0.0 { scale } else { 1.0 };
@@ -462,14 +606,19 @@ unsafe extern "C" fn app_did_become_active(_this: &AnyObject, _cmd: Sel, _app: *
 }
 
 unsafe extern "C" fn app_did_finish_launching(
-    _this: &AnyObject,
+    this: &AnyObject,
     _cmd: Sel,
     _app: *mut AnyObject,
     _opts: *mut AnyObject,
 ) -> Bool {
+    boot_log("didFinishLaunchingWithOptions");
+    if let Some((_w, _h, hz)) = divax_platform::display::primary() {
+        divax_boot::devices::set_display_hz(hz);
+    }
     divax_gpu::stay_awake();
     divax_native::sound::set_audible(true);
     let Some(launch) = LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        boot_log("no LaunchArgs available");
         return Bool::YES;
     };
     divax_cli::gamepad::spawn(
@@ -494,6 +643,7 @@ unsafe extern "C" fn app_did_finish_launching(
         let win_cls = AnyClass::get(c"UIWindow").expect("UIWindow");
         let win: *mut AnyObject = msg_send![win_cls, alloc];
         let win: *mut AnyObject = msg_send![win, initWithFrame: bounds];
+        let _: () = msg_send![this, setWindow: win];
 
         let view_cls = AnyClass::get(c"DivaMetalView").expect("DivaMetalView");
         let view: *mut AnyObject = msg_send![view_cls, alloc];
@@ -512,18 +662,27 @@ unsafe extern "C" fn app_did_finish_launching(
         let _: () = msg_send![win, makeKeyAndVisible];
         let _: () = msg_send![vc, release];
         let _: () = msg_send![view, release];
+        let _: () = msg_send![win, release];
 
         let w = (bounds.size.width * scale).round().max(1.0) as u32;
         let h = (bounds.size.height * scale).round().max(1.0) as u32;
         (view, win, w, h)
     };
+    boot_log(&format!("UIWindow visible ({width_px}x{height_px} px)"));
 
     if let Some(nn) = NonNull::new(view_ptr.cast::<c_void>()) {
         let surface = UiViewSurface(nn);
-        if let Ok(layer) = unsafe { divax_gpu::attach(&surface) } {
-            layer.resize(width_px, height_px);
-            let _ = tell.send(Target::Size(width_px, height_px));
-            let _ = tell.send(Target::Layer(layer));
+        match unsafe { divax_gpu::attach(&surface) } {
+            Ok(layer) => {
+                boot_log("divax_gpu::attach ok (CAMetalLayer)");
+                layer.resize(width_px, height_px);
+                let _ = tell.send(Target::Size(width_px, height_px));
+                let _ = tell.send(Target::Layer(layer));
+            }
+            Err(e) => {
+                boot_log(&format!("divax_gpu::attach failed: {e}"));
+                show_error_on_screen(format!("Metal GPU attach failed: {e}"));
+            }
         }
     }
 
@@ -547,11 +706,19 @@ unsafe extern "C" fn app_did_finish_launching(
     let _ = std::thread::Builder::new()
         .name("divax-render".into())
         .spawn(move || {
+            if let Some((Some(bundled_shaders), shader_cache)) = SHADER_SEED_DIRS.get()
+                && bundled_shaders.is_dir()
+            {
+                boot_log("seeding bundled shaders into Caches");
+                copy_dir_missing(bundled_shaders, shader_cache);
+                boot_log("bundled shaders seeded");
+            }
+            boot_log("starting window::render_gpu");
             let send = move |s| {
                 let _ = shown_tx.send(s);
             };
             if let Err(e) = window::render_gpu(&frames, &target, send, None, render_options) {
-                eprintln!("[ios] cannot render with Metal: {e}");
+                show_error_on_screen(format!("Cannot render with Metal: {e}"));
             }
             window::shaders_ready();
         });
@@ -560,10 +727,18 @@ unsafe extern "C" fn app_did_finish_launching(
     let _ = std::thread::Builder::new()
         .name("divax-guest-boot".into())
         .spawn(move || {
+            boot_log("waiting for Metal shaders");
             window::wait_for_shaders();
+            boot_log("starting guest boot");
             let code = guest_fn();
-            eprintln!("[ios] the game ended ({code})");
-            std::process::exit(i32::from(code));
+            if code == 0 {
+                boot_log("the game exited normally (0)");
+                std::process::exit(0);
+            } else {
+                show_error_on_screen(format!(
+                    "The game stopped during startup (exit code {code}).\n\nPossibly memory allocation (4 GiB vs compact VM) or missing assets."
+                ));
+            }
         });
 
     Bool::YES
@@ -573,13 +748,26 @@ pub fn main_with_game(
     game: divax_core::GameId,
     functions: &'static [(u32, divax_rt::exec::GuestFn)],
 ) {
+    let data = documents_dir();
+    let _ = std::fs::create_dir_all(&data);
+    let _ = std::fs::remove_file(data.join("ios-boot.log"));
+    boot_log(&format!("main_with_game({})", game.spec().slug));
+
+    std::panic::set_hook(Box::new(|info| {
+        if info
+            .payload()
+            .downcast_ref::<divax_rt::exec::Stop>()
+            .is_none()
+        {
+            show_error_on_screen(format!("Fatal panic: {info}"));
+        }
+    }));
+
     divax_cli::set_active_game(game);
     divax_cli::window::set_overlay_hook(overlay);
     divax_cli::window::set_loading_hook(loading_picture);
     divax_cli::window::set_window_runner(run_uikit);
 
-    let data = documents_dir();
-    let _ = std::fs::create_dir_all(&data);
     read_env(&data.join("env.txt"));
     // SAFETY: called once on main thread before background threads spawn.
     unsafe { std::env::set_var("DIVAX_DATA_DIR", &data) };
@@ -591,10 +779,6 @@ pub fn main_with_game(
     // SAFETY: as above.
     unsafe { std::env::set_var("DIVAX_SHADER_CACHE_DIR", &shader_cache) };
 
-    if let Some((_w, _h, hz)) = divax_platform::display::primary() {
-        divax_boot::devices::set_display_hz(hz);
-    }
-
     // Prefer game assets bundled inside `<App>.app/game/`, falling back to `Documents/DivaX/Game/<ID>`.
     let bundled = bundle_dir().map(|b| b.join("game"));
     let docs_game = data.join("Game").join(title_id);
@@ -604,20 +788,15 @@ pub fn main_with_game(
         .cloned()
         .unwrap_or(docs_game);
 
-    // Seed pre-compiled / pre-warmed shader cache from `.app/game/shaders/` on first launch.
-    if let Some(ref b) = bundled {
-        let bundled_shaders = b.join("shaders");
-        if bundled_shaders.is_dir() {
-            copy_dir_missing(&bundled_shaders, &shader_cache);
-        }
-    }
+    let _ = SHADER_SEED_DIRS.set((bundled.map(|b| b.join("shaders")), shader_cache));
 
     if !game_dir.join("exec/eboot.elf").is_file() {
-        eprintln!(
-            "[ios] missing game files in {} (re-package IPA without --no-data)",
+        boot_log(&format!(
+            "missing game files in {} (re-package IPA without --no-data)",
             game_dir.display()
-        );
+        ));
     }
+    boot_log(&format!("game_dir = {}", game_dir.display()));
     let _ = std::env::set_current_dir(&game_dir);
     let s = |p: &str| game_dir.join(p).display().to_string();
     let args = vec![
@@ -631,5 +810,5 @@ pub fn main_with_game(
         "--window".into(),
     ];
     let code = divax_cli::command(functions, args);
-    eprintln!("[ios] ended ({code:?})");
+    boot_log(&format!("divax_cli::command returned {code:?}"));
 }

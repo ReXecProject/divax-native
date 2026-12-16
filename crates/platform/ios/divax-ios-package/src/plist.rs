@@ -73,6 +73,8 @@ pub fn info_plist(info: &Info<'_>) -> Vec<u8> {
 	<true/>
 	<key>UIStatusBarHidden</key>
 	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>UIFileSharingEnabled</key>

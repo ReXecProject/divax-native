@@ -434,6 +434,10 @@ fn install(args: &[String]) -> Result<(), String> {
                 &format!("{app_prefix}/game/shaders"),
             )?;
         }
+        // Never ship host macOS Metal binary archives inside iOS IPAs (only portable GXP & variant lists).
+        disk_files.retain(|(name, _, _)| {
+            !(name.starts_with(&format!("{app_prefix}/game/shaders/metal-archive-")) && name.ends_with(".bin"))
+        });
         disk_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         if let Some(ref id_str) = sign_identity {

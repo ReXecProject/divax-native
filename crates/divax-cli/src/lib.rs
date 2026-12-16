@@ -1708,21 +1708,37 @@ fn precache(args: &[String]) -> ExitCode {
 /// Boot on a thread of its own, report how it ended, and give the process's exit code.
 fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
     let started = std::time::Instant::now();
-    let worker = std::thread::Builder::new()
-        .name("guest-main".into())
-        .stack_size(if cfg!(any(target_vendor = "uwp", target_os = "ios")) {
-            32 << 20
-        } else {
-            256 << 20
-        })
-        .spawn(move || {
-            // The game's main loop and the threads it starts stay on the fast cores.
-            #[cfg(target_os = "android")]
-            android::pin_to_fast_cores();
-            let functions = FUNCTIONS.get().copied().unwrap_or(&[]);
-            divax_boot::boot_with(&path, functions, &config)
-        })
-        .expect("thread");
+    let stack = if cfg!(target_os = "ios") {
+        8 << 20
+    } else if cfg!(target_vendor = "uwp") {
+        32 << 20
+    } else {
+        256 << 20
+    };
+    let path2 = path.clone();
+    let config2 = config.clone();
+    let spawn = |bytes: usize, p: PathBuf, cfg: divax_boot::Config| {
+        std::thread::Builder::new()
+            .name("guest-main".into())
+            .stack_size(bytes)
+            .spawn(move || {
+                // The game's main loop and the threads it starts stay on the fast cores.
+                #[cfg(target_os = "android")]
+                android::pin_to_fast_cores();
+                let functions = FUNCTIONS.get().copied().unwrap_or(&[]);
+                divax_boot::boot_with(&p, functions, &cfg)
+            })
+    };
+    let worker = match spawn(stack, path, config) {
+        Ok(w) => w,
+        Err(first_err) => match spawn(4 << 20, path2, config2) {
+            Ok(w) => w,
+            Err(second_err) => {
+                eprintln!("[boot] cannot spawn guest-main thread ({first_err}; fallback {second_err})");
+                return 1;
+            }
+        },
+    };
     let result = worker.join();
     let elapsed = started.elapsed().as_secs_f32();
     match result {
