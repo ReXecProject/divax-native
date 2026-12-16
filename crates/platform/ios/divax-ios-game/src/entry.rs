@@ -107,6 +107,100 @@ fn start_log_capture(log_path: PathBuf) {
         });
 }
 
+/// Diagnostic for the guest memory map: available address-space gaps and the
+/// largest anonymous mapping iOS allows at this point (written to ios-boot.log).
+#[cfg(target_os = "ios")]
+fn probe_vm() {
+    #[repr(C)]
+    struct VmBasicInfo64 {
+        protection: i32,
+        max_protection: i32,
+        inheritance: i32,
+        shared: i32,
+        reserved: i32,
+        offset: u64,
+        behavior: i32,
+        user_wired_count: u16,
+        _pad: u16,
+    }
+    unsafe extern "C" {
+        fn mach_vm_region(
+            task: u32,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut VmBasicInfo64,
+            info_count: *mut u32,
+            object_name: *mut u32,
+        ) -> i32;
+    }
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut prev_end = 0x1_0000_0000u64;
+    let mut addr = prev_end;
+    let task = unsafe { libc::mach_task_self_ };
+    loop {
+        let mut a = addr;
+        let mut size = 0u64;
+        let mut info: VmBasicInfo64 = unsafe { std::mem::zeroed() };
+        let mut count = (std::mem::size_of::<VmBasicInfo64>() / 4) as u32;
+        let mut object = 0u32;
+        let kr = unsafe {
+            mach_vm_region(task, &mut a, &mut size, 9, &mut info, &mut count, &mut object)
+        };
+        if kr != 0 {
+            break;
+        }
+        if size == 0 {
+            break;
+        }
+        // A gap before this region: only report gaps >= 64 MiB.
+        if a > prev_end && a - prev_end >= (64 << 20) {
+            gaps.push((prev_end, a - prev_end));
+        }
+        boot_log(&format!(
+            "[vm] region 0x{a:09x}..0x{:09x} ({} MiB) prot {:#x}",
+            a + size,
+            size >> 20,
+            info.protection
+        ));
+        prev_end = a + size;
+        addr = prev_end;
+        if addr >= 0x3_0000_0000 {
+            break;
+        }
+    }
+    gaps.sort_by_key(|g| std::cmp::Reverse(g.1));
+    for (start, len) in gaps.iter().take(6) {
+        boot_log(&format!(
+            "[vm] gap 0x{start:09x}..0x{:09x} ({} MiB)",
+            start + len,
+            len >> 20
+        ));
+    }
+    for mb in [1280u64, 1024, 768, 640, 512, 384, 256, 128, 64, 32, 16, 8, 4] {
+        let len = (mb << 20) as usize;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            boot_log(&format!(
+                "[vm] mmap {mb} MiB: failed errno {}",
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            ));
+        } else {
+            boot_log(&format!("[vm] mmap {mb} MiB: ok at 0x{:x}", p as usize));
+            unsafe { libc::munmap(p, len) };
+        }
+    }
+}
+
 /// The last `limit` bytes' worth of lines from the log, for the error banner.
 fn log_tail(limit: usize) -> String {
     let text = std::fs::read_to_string(documents_dir().join("ios-boot.log")).unwrap_or_default();
@@ -798,6 +892,7 @@ unsafe extern "C" fn app_did_finish_launching(
             boot_log("waiting for Metal shaders");
             window::wait_for_shaders();
             boot_log("starting guest boot");
+            probe_vm();
             let code = guest_fn();
             if code == 0 {
                 boot_log("the game exited normally (0)");
