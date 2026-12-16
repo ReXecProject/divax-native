@@ -44,7 +44,6 @@ static RUNTIME: OnceLock<Mutex<TouchRuntime>> = OnceLock::new();
 static SHADER_SEED_DIRS: OnceLock<(Option<PathBuf>, PathBuf)> = OnceLock::new();
 
 fn boot_log(msg: &str) {
-    eprintln!("[ios] {msg}");
     let log_path = documents_dir().join("ios-boot.log");
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -57,6 +56,75 @@ fn boot_log(msg: &str) {
         let _ = writeln!(file, "{msg}");
         let _ = file.flush();
     }
+}
+
+/// Send fd 1 and fd 2 into `ios-boot.log`: on iOS launched from the home
+/// screen there is no console, so a boot error printed to stderr was lost.
+fn start_log_capture(log_path: PathBuf) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_err() {
+        return;
+    }
+    let mut fds = [0i32; 2];
+    // SAFETY: plain pipe + dup2 on this process's standard descriptors.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        libc::dup2(fds[1], 1);
+        libc::dup2(fds[1], 2);
+        libc::close(fds[1]);
+    }
+    let _ = std::thread::Builder::new()
+        .name("ios-log".into())
+        .spawn(move || {
+            use std::io::{BufRead, BufReader};
+            use std::os::fd::FromRawFd;
+            // SAFETY: fds[0] is the read end of the pipe just created; owned here.
+            let file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+            let mut reader = BufReader::new(file);
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_end_matches(['\r', '\n']);
+                if text.is_empty() {
+                    continue;
+                }
+                if let Ok(file) = out.as_mut() {
+                    let _ = writeln!(file, "{text}");
+                    let _ = file.flush();
+                }
+            }
+        });
+}
+
+/// The last `limit` bytes' worth of lines from the log, for the error banner.
+fn log_tail(limit: usize) -> String {
+    let text = std::fs::read_to_string(documents_dir().join("ios-boot.log")).unwrap_or_default();
+    let mut out = String::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with("UI error banner:"))
+        .rev()
+    {
+        if out.len() + line.len() + 1 > limit {
+            break;
+        }
+        if !out.is_empty() {
+            out.insert(0, '\n');
+        }
+        out.insert_str(0, line);
+    }
+    out
 }
 
 extern "C" fn show_error_on_main(ctx: *mut c_void) {
@@ -735,8 +803,16 @@ unsafe extern "C" fn app_did_finish_launching(
                 boot_log("the game exited normally (0)");
                 std::process::exit(0);
             } else {
+                // Let the log reader thread drain the last error lines into the file.
+                std::thread::sleep(Duration::from_millis(150));
+                let tail = log_tail(1400);
+                let detail = if tail.is_empty() {
+                    "No output was captured.".to_string()
+                } else {
+                    format!("Last output:\n{tail}")
+                };
                 show_error_on_screen(format!(
-                    "The game stopped during startup (exit code {code}).\n\nPossibly memory allocation (4 GiB vs compact VM) or missing assets."
+                    "The game stopped during startup (exit code {code}).\n\n{detail}"
                 ));
             }
         });
@@ -751,6 +827,7 @@ pub fn main_with_game(
     let data = documents_dir();
     let _ = std::fs::create_dir_all(&data);
     let _ = std::fs::remove_file(data.join("ios-boot.log"));
+    start_log_capture(data.join("ios-boot.log"));
     boot_log(&format!("main_with_game({})", game.spec().slug));
 
     std::panic::set_hook(Box::new(|info| {
