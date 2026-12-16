@@ -6,7 +6,19 @@
 use crate::stream::Texture;
 
 /// Base formats (top byte).
+pub const U8: u32 = 0x00;
+pub const S8: u32 = 0x01;
+pub const U4X4: u32 = 0x02;
+pub const U1U5X3: u32 = 0x04;
+pub const U5U6U5: u32 = 0x05;
+pub const U8X2: u32 = 0x07;
+pub const S8X2: u32 = 0x08;
+pub const U16: u32 = 0x09;
+pub const F16: u32 = 0x0B;
 pub const U8X4: u32 = 0x0C;
+pub const S8X4: u32 = 0x0D;
+pub const F16X2: u32 = 0x11;
+pub const F32: u32 = 0x12;
 pub const F16X4: u32 = 0x1B;
 pub const U8X3: u32 = 0x98;
 pub const UBC1: u32 = 0x85;
@@ -19,7 +31,9 @@ pub const YUV420P3: u32 = 0x91;
 pub const SWIZZLED: u32 = 0;
 pub const CUBE: u32 = 2;
 pub const LINEAR: u32 = 3;
+pub const TILED: u32 = 4;
 pub const SWIZZLED_ARBITRARY: u32 = 5;
+pub const LINEAR_STRIDED: u32 = 6;
 pub const CUBE_ARBITRARY: u32 = 7;
 
 impl Texture {
@@ -31,6 +45,11 @@ impl Texture {
     fn swizzled(&self) -> bool {
         self.is_cube() || matches!(self.texture_type, SWIZZLED | SWIZZLED_ARBITRARY)
     }
+}
+
+/// Whether `t` may validly alias a GXM render-target color surface (never cube, BC, or YUV).
+pub fn can_be_color_surface(t: &Texture) -> bool {
+    !t.is_cube() && !matches!(t.format >> 24, UBC1 | UBC2 | UBC3 | YUV420P2 | YUV420P3)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +80,10 @@ fn block_bytes(base: u32) -> Option<u32> {
 
 fn texel_bytes(base: u32) -> Option<u32> {
     match base {
+        U8 | S8 => Some(1),
+        U4X4 | U1U5X3 | U5U6U5 | U8X2 | S8X2 | U16 | F16 => Some(2),
         U8X3 => Some(3),
-        U8X4 => Some(4),
+        U8X4 | S8X4 | F16X2 | F32 => Some(4),
         F16X4 => Some(8),
         _ => None,
     }
@@ -114,6 +135,33 @@ pub fn mip_chain(t: &Texture, min_side: u32) -> Result<Vec<(Texture, u32)>, Erro
     Ok(levels)
 }
 
+/// Bytes to capture for `t`: top level plus its swizzled mip chain when `mip_count > 1`.
+pub fn capture_size(t: &Texture) -> Result<u32, Error> {
+    let top = top_level_size(t)?;
+    if t.is_cube() || t.mip_count <= 1 || matches!(t.format >> 24, YUV420P2 | YUV420P3) {
+        return Ok(top);
+    }
+    let min_side = if block_bytes(t.format >> 24).is_some()
+        && ((t.format >> 12) & 7) == 0
+        && t.width >= 4
+        && t.height >= 4
+        && t.width.is_multiple_of(4)
+        && t.height.is_multiple_of(4)
+    {
+        4
+    } else {
+        1
+    };
+    let chain = mip_chain(t, min_side)?;
+    if let Some((last, offset)) = chain.last()
+        && chain.len() > 1
+        && let Ok(last_len) = level_size(last, last.width, last.height)
+    {
+        return Ok(offset + last_len);
+    }
+    Ok(top)
+}
+
 /// Bytes of one image of the given size in a texture's layout.
 fn level_size(t: &Texture, width: u32, height: u32) -> Result<u32, Error> {
     let base = t.format >> 24;
@@ -127,13 +175,23 @@ fn level_size(t: &Texture, width: u32, height: u32) -> Result<u32, Error> {
         return Ok(stride * h * 3 / 2);
     }
     if let Some(bytes) = block_bytes(base) {
-        return Ok(width.div_ceil(4) * height.div_ceil(4) * bytes);
+        return Ok(if t.swizzled() {
+            width.div_ceil(4).next_power_of_two()
+                * height.div_ceil(4).next_power_of_two()
+                * bytes
+        } else if t.texture_type == TILED {
+            (width.next_multiple_of(32) / 4) * (height.next_multiple_of(32) / 4) * bytes
+        } else if t.texture_type == LINEAR_STRIDED && t.stride != 0 {
+            t.stride * height.div_ceil(4)
+        } else {
+            width.div_ceil(4) * height.div_ceil(4) * bytes
+        });
     }
     let bytes = texel_bytes(base).ok_or(Error::Format(t.format))?;
     if t.swizzled() {
         Ok(width.next_power_of_two() * height.next_power_of_two() * bytes)
-    } else if t.texture_type == 4 {
-        Err(Error::Layout(t.texture_type))
+    } else if t.texture_type == TILED {
+        Ok(width.next_multiple_of(32) * height.next_multiple_of(32) * bytes)
     } else {
         Ok(row(t, bytes) * height)
     }
@@ -151,11 +209,13 @@ fn face_stride(t: &Texture) -> Result<u32, Error> {
         (w, h) = (w / 2, h / 2);
     }
     let base = t.format >> 24;
-    let texel = texel_bytes(base).unwrap_or(1);
-    let least = match texel {
-        8 => 8,
-        2 | 4 => 16,
-        1 => 32,
+    let least = match base {
+        F16X4 => 8,
+        U4X4 | U1U5X3 | U5U6U5 | U8X2 | S8X2 | U16 | F16 | U8X3 | U8X4 | S8X4 | F16X2 | F32 => {
+            16
+        }
+        U8 | S8 | UBC2 | UBC3 => 32,
+        UBC1 => 64,
         _ => u32::MAX,
     };
     Ok(if t.width.min(t.height) >= least {
@@ -291,6 +351,60 @@ pub fn decode(t: &Texture, data: &[u8]) -> Result<Image, Error> {
     })
 }
 
+fn order1(format: u32, r: f32) -> [f32; 4] {
+    match (format >> 12) & 7 {
+        0 => [r, 0.0, 0.0, 1.0], // R
+        1 => [r, 0.0, 0.0, 0.0], // 000R
+        2 => [r, 1.0, 1.0, 1.0], // 111R
+        3 => [r, r, r, r],       // RRRR
+        4 => [r, r, r, 0.0],     // 0RRR
+        5 => [r, r, r, 1.0],     // 1RRR
+        6 => [0.0, 0.0, 0.0, r], // R000
+        _ => [1.0, 1.0, 1.0, r], // R111
+    }
+}
+
+fn order2(format: u32, r: f32, g: f32) -> [f32; 4] {
+    match (format >> 12) & 7 {
+        0 => [r, g, 0.0, 1.0], // GR
+        1 => [r, g, 0.0, 0.0], // 00GR
+        2 => [r, r, r, g],     // GRRR
+        3 => [g, g, g, r],     // RGGG
+        4 => [r, g, r, g],     // GRGR
+        _ => [g, r, 0.0, 0.0], // 00RG
+    }
+}
+
+fn block_index(t: &Texture, bx: u32, by: u32, bw: u32, bh: u32, bytes: u32) -> Result<u32, Error> {
+    match t.texture_type {
+        _ if t.swizzled() => Ok(morton(bx, by, bw.next_power_of_two(), bh.next_power_of_two())),
+        LINEAR => Ok(by * bw + bx),
+        LINEAR_STRIDED => {
+            let stride_blocks = if t.stride != 0 { (t.stride / bytes).max(bw) } else { bw };
+            Ok(by * stride_blocks + bx)
+        }
+        TILED => {
+            let tiles_x = t.width.next_multiple_of(32) / 32;
+            let tile = (by / 8) * tiles_x + (bx / 8);
+            Ok(tile * 64 + (by % 8) * 8 + (bx % 8))
+        }
+        other => Err(Error::Layout(other)),
+    }
+}
+
+fn texel_offset(t: &Texture, x: u32, y: u32, bytes: u32, pw: u32, ph: u32, row_bytes: u32) -> usize {
+    match t.texture_type {
+        _ if t.swizzled() => (morton(x, y, pw, ph) * bytes) as usize,
+        TILED => {
+            let tiles_x = t.width.div_ceil(32);
+            let tile = (y / 32) * tiles_x + (x / 32);
+            let in_tile = (y % 32) * 32 + (x % 32);
+            ((tile * 1024 + in_tile) * bytes) as usize
+        }
+        _ => (y * row_bytes + x * bytes) as usize,
+    }
+}
+
 fn decode_one(t: &Texture, data: &[u8]) -> Result<Image, Error> {
     let base = t.format >> 24;
     let (w, h) = (t.width, t.height);
@@ -314,13 +428,7 @@ fn decode_one(t: &Texture, data: &[u8]) -> Result<Image, Error> {
         let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
         for by in 0..bh {
             for bx in 0..bw {
-                let index = match t.texture_type {
-                    _ if t.swizzled() => {
-                        morton(bx, by, bw.next_power_of_two(), bh.next_power_of_two())
-                    }
-                    LINEAR => by * bw + bx,
-                    other => return Err(Error::Layout(other)),
-                };
+                let index = block_index(t, bx, by, bw, bh, bytes)?;
                 let at = (index * bytes) as usize;
                 let b = data.get(at..at + bytes as usize).ok_or(Error::Truncated)?;
                 let mut colors = match base {
@@ -357,31 +465,86 @@ fn decode_one(t: &Texture, data: &[u8]) -> Result<Image, Error> {
         });
     }
     let bytes = texel_bytes(base).ok_or(Error::Format(t.format))?;
+    let (pw, ph) = (w.next_power_of_two(), h.next_power_of_two());
+    let row_bytes = row(t, bytes);
+    let swiz = (t.format >> 12) & 7;
     for y in 0..h {
         for x in 0..w {
-            let at = match t.texture_type {
-                _ if t.swizzled() => {
-                    morton(x, y, w.next_power_of_two(), h.next_power_of_two()) * bytes
-                }
-                4 => return Err(Error::Layout(t.texture_type)),
-                _ => y * row(t, bytes) + x * bytes,
-            } as usize;
+            let at = texel_offset(t, x, y, bytes, pw, ph, row_bytes);
             let b = data.get(at..at + bytes as usize).ok_or(Error::Truncated)?;
-            let v = match base {
+            texels[(y * w + x) as usize] = match base {
+                U8 => order1(t.format, f32::from(b[0]) / 255.0),
+                S8 => order1(t.format, (f32::from(b[0] as i8) / 127.0).max(-1.0)),
+                U16 => {
+                    let u = u16::from_le_bytes([b[0], b[1]]);
+                    order1(t.format, f32::from(u) / 65535.0)
+                }
+                F16 => order1(t.format, half(u16::from_le_bytes([b[0], b[1]]))),
+                F32 => order1(t.format, f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                U8X2 => order2(t.format, f32::from(b[0]) / 255.0, f32::from(b[1]) / 255.0),
+                S8X2 => order2(
+                    t.format,
+                    (f32::from(b[0] as i8) / 127.0).max(-1.0),
+                    (f32::from(b[1] as i8) / 127.0).max(-1.0),
+                ),
+                F16X2 => order2(
+                    t.format,
+                    half(u16::from_le_bytes([b[0], b[1]])),
+                    half(u16::from_le_bytes([b[2], b[3]])),
+                ),
+                U4X4 => {
+                    let u = u16::from_le_bytes([b[0], b[1]]);
+                    let v = [
+                        f32::from(u & 0xF) / 15.0,
+                        f32::from((u >> 4) & 0xF) / 15.0,
+                        f32::from((u >> 8) & 0xF) / 15.0,
+                        f32::from((u >> 12) & 0xF) / 15.0,
+                    ];
+                    order4(t.format, v)
+                }
+                U1U5X3 => {
+                    let u = u16::from_le_bytes([b[0], b[1]]);
+                    let v = if matches!(swiz, 0 | 1 | 4 | 5) {
+                        [
+                            f32::from(u & 0x1F) / 31.0,
+                            f32::from((u >> 5) & 0x1F) / 31.0,
+                            f32::from((u >> 10) & 0x1F) / 31.0,
+                            f32::from((u >> 15) & 1),
+                        ]
+                    } else {
+                        [
+                            f32::from(u & 1),
+                            f32::from((u >> 1) & 0x1F) / 31.0,
+                            f32::from((u >> 6) & 0x1F) / 31.0,
+                            f32::from((u >> 11) & 0x1F) / 31.0,
+                        ]
+                    };
+                    order4(t.format, v)
+                }
+                U5U6U5 => {
+                    let u = u16::from_le_bytes([b[0], b[1]]);
+                    let [r, g, bl] = [
+                        f32::from(u & 0x1F) / 31.0,
+                        f32::from((u >> 5) & 0x3F) / 63.0,
+                        f32::from((u >> 11) & 0x1F) / 31.0,
+                    ];
+                    if swiz == 0 { [r, g, bl, 1.0] } else { [bl, g, r, 1.0] }
+                }
                 U8X3 => {
                     // BGR order (0) keeps red in the first byte, RGB in the last.
                     let [p, q, r] = [0, 1, 2].map(|i| f32::from(b[i]) / 255.0);
-                    texels[(y * w + x) as usize] = if (t.format >> 12) & 7 == 0 {
-                        [p, q, r, 1.0]
-                    } else {
-                        [r, q, p, 1.0]
-                    };
-                    continue;
+                    if swiz == 0 { [p, q, r, 1.0] } else { [r, q, p, 1.0] }
                 }
-                U8X4 => [0, 1, 2, 3].map(|i| f32::from(b[i]) / 255.0),
-                _ => [0, 1, 2, 3].map(|i| half(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))),
+                U8X4 => order4(t.format, [0, 1, 2, 3].map(|i| f32::from(b[i]) / 255.0)),
+                S8X4 => order4(
+                    t.format,
+                    [0, 1, 2, 3].map(|i| (f32::from(b[i] as i8) / 127.0).max(-1.0)),
+                ),
+                _ => order4(
+                    t.format,
+                    [0, 1, 2, 3].map(|i| half(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))),
+                ),
             };
-            texels[(y * w + x) as usize] = order4(t.format, v);
         }
     }
     Ok(Image {
@@ -412,11 +575,6 @@ pub fn unswizzle_bc(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     let base = t.format >> 24;
     let bytes = block_bytes(base).ok_or(Error::Format(t.format))?;
     let (bw, bh) = (t.width.div_ceil(4), t.height.div_ceil(4));
-    let (pbw, pbh) = (bw.next_power_of_two(), bh.next_power_of_two());
-    let swizzled = t.swizzled();
-    if !swizzled && t.texture_type != LINEAR {
-        return Err(Error::Layout(t.texture_type));
-    }
     let face_bytes = (bw * bh * bytes) as usize;
     let faces = if t.is_cube() { 6 } else { 1 };
     let stride = if t.is_cube() {
@@ -434,11 +592,7 @@ pub fn unswizzle_bc(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
         let dst = &mut out[face * face_bytes..(face + 1) * face_bytes];
         for by in 0..bh {
             for bx in 0..bw {
-                let index = if swizzled {
-                    morton(bx, by, pbw, pbh)
-                } else {
-                    by * bw + bx
-                };
+                let index = block_index(t, bx, by, bw, bh, bytes)?;
                 let at = (index * bytes) as usize;
                 let block = src.get(at..at + bytes as usize).ok_or(Error::Truncated)?;
                 let dst_at = ((by * bw + bx) * bytes) as usize;
@@ -449,7 +603,7 @@ pub fn unswizzle_bc(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Decode `YUV420P2` (NV12) or `YUV420P3` (I420) textures into tight `RGBA8` bytes.
+/// Decode `YUV420P2` (NV12/NV21) or `YUV420P3` (I420/YV12) textures into tight `RGBA8` bytes.
 fn decode_yuv420_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     let base = t.format >> 24;
     let (w, h) = (t.width, t.height);
@@ -458,6 +612,9 @@ fn decode_yuv420_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     } else {
         w.next_multiple_of(8)
     } as usize;
+    if stride < w as usize {
+        return Err(Error::Truncated);
+    }
     let h_aligned = h.next_multiple_of(2) as usize;
     let y_len = stride * h_aligned;
     let total = y_len * 3 / 2;
@@ -466,6 +623,7 @@ fn decode_yuv420_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let y_plane = &data[..y_len];
     let chroma = &data[y_len..total];
+    let yvu = ((t.format >> 12) & 1) != 0;
     let csc1 = ((t.format >> 13) & 1) != 0;
     let p3 = base == YUV420P3;
     let u_plane_len = (stride / 2) * (h_aligned / 2);
@@ -476,13 +634,14 @@ fn decode_yuv420_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
         let cy = y / 2;
         for (x, &yv) in y_row.iter().enumerate() {
             let cx = x / 2;
-            let (u, v) = if p3 {
+            let (c0, c1) = if p3 {
                 let idx = cy * (stride / 2) + cx;
                 (chroma[idx], chroma[u_plane_len + idx])
             } else {
                 let idx = cy * stride + (x & !1);
                 (chroma[idx], chroma[idx + 1])
             };
+            let (u, v) = if yvu { (c1, c0) } else { (c0, c1) };
             let c = (f32::from(yv) - 16.0).max(0.0) * (255.0 / 219.0);
             let d = f32::from(u) - 128.0;
             let e = f32::from(v) - 128.0;
@@ -516,7 +675,7 @@ pub fn decode_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     if matches!(base, YUV420P2 | YUV420P3) {
         return decode_yuv420_rgba8(t, data);
     }
-    if matches!(base, UBC1 | UBC2 | UBC3) {
+    if !matches!(base, U8X3 | U8X4) {
         let image = decode(t, data)?;
         let mut out = Vec::with_capacity(image.texels.len() * 4);
         for c in &image.texels {
@@ -527,9 +686,6 @@ pub fn decode_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
         return Ok(out);
     }
     let bytes = texel_bytes(base).ok_or(Error::Format(t.format))?;
-    if !matches!(base, U8X3 | U8X4) {
-        return Err(Error::Format(t.format));
-    }
     let (w, h) = (t.width, t.height);
     let faces = if t.is_cube() { 6 } else { 1 };
     let stride = if t.is_cube() {
@@ -539,10 +695,6 @@ pub fn decode_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     };
     let face_bytes = (w * h * 4) as usize;
     let mut out = vec![0u8; face_bytes * faces];
-    let swizzled = t.swizzled();
-    if !swizzled && t.texture_type == 4 {
-        return Err(Error::Layout(t.texture_type));
-    }
     let (pw, ph) = (w.next_power_of_two(), h.next_power_of_two());
     let row_bytes = row(t, bytes);
     let bgr_u8x3 = (t.format >> 12) & 7 == 0;
@@ -555,11 +707,7 @@ pub fn decode_rgba8(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
         let dst = &mut out[face * face_bytes..(face + 1) * face_bytes];
         for y in 0..h {
             for x in 0..w {
-                let at = if swizzled {
-                    morton(x, y, pw, ph) * bytes
-                } else {
-                    y * row_bytes + x * bytes
-                } as usize;
+                let at = texel_offset(t, x, y, bytes, pw, ph, row_bytes);
                 let b = src.get(at..at + bytes as usize).ok_or(Error::Truncated)?;
                 let px = if base == U8X3 {
                     if bgr_u8x3 {
@@ -592,10 +740,6 @@ pub fn decode_f16x4(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
     };
     let face_bytes = (w * h * 8) as usize;
     let mut out = vec![0u8; face_bytes * faces];
-    let swizzled = t.swizzled();
-    if !swizzled && t.texture_type == 4 {
-        return Err(Error::Layout(t.texture_type));
-    }
     let (pw, ph) = (w.next_power_of_two(), h.next_power_of_two());
     let row_bytes = row(t, 8);
     const ONE_F16: u16 = 0x3C00;
@@ -608,11 +752,7 @@ pub fn decode_f16x4(t: &Texture, data: &[u8]) -> Result<Vec<u8>, Error> {
         let dst = &mut out[face * face_bytes..(face + 1) * face_bytes];
         for y in 0..h {
             for x in 0..w {
-                let at = if swizzled {
-                    morton(x, y, pw, ph) * 8
-                } else {
-                    y * row_bytes + x * 8
-                } as usize;
+                let at = texel_offset(t, x, y, 8, pw, ph, row_bytes);
                 let b = src.get(at..at + 8).ok_or(Error::Truncated)?;
                 let raw = [
                     u16::from_le_bytes([b[0], b[1]]),
@@ -844,6 +984,70 @@ mod tests {
         let rgba_p3 = decode_rgba8(&p3_tex, &p3).unwrap();
         assert!(rgba_p3[0] > rgba_p3[1] && rgba_p3[0] > rgba_p3[2]);
         assert_eq!(rgba_p3[3], 255);
+
+        // YVU swizzle (bit 12 set) swaps U and V.
+        let p2_yvu = Texture {
+            format: (YUV420P2 << 24) | 0x1000,
+            ..base_tex
+        };
+        let mut uv_data = vec![0x80u8; 24];
+        uv_data[..16].fill(128);
+        // Set chroma[0] = 240, chroma[1] = 128: in YVU, chroma[0] is V (red-shifted).
+        uv_data[16] = 240;
+        let rgba_yvu = decode_rgba8(&p2_yvu, &uv_data).unwrap();
+        assert!(rgba_yvu[0] > rgba_yvu[2]);
+    }
+
+    #[test]
+    fn npot_swizzled_bc_and_extended_formats_and_surface_rules() {
+        // 48x48 swizzled BC1 has 12x12 blocks padded in Morton space to 16x16 blocks = 2048 bytes.
+        let npot_bc = Texture {
+            format: UBC1 << 24,
+            texture_type: SWIZZLED,
+            width: 48,
+            height: 48,
+            mip_count: 3,
+            ..Texture::default()
+        };
+        assert_eq!(top_level_size(&npot_bc).unwrap(), 16 * 16 * 8);
+        // Level 0 (2048) + Level 1 (24x24 -> 6x6 blocks -> 8x8*8 = 512) + Level 2 (12x12 -> 3x3 blocks -> 4x4*8 = 128).
+        let cap = capture_size(&npot_bc).unwrap();
+        assert_eq!(cap, 2048 + 512 + 128);
+        let data = vec![0u8; cap as usize];
+        assert_eq!(unswizzle_bc(&npot_bc, &data).unwrap().len(), 12 * 12 * 8);
+
+        // Extended U8_1RRR, U5U6U5, TILED, and surface exclusion checks.
+        let u8_tex = Texture {
+            format: (U8 << 24) | 0x5000, // 1RRR
+            texture_type: TILED,
+            width: 2,
+            height: 2,
+            mip_count: 1,
+            ..Texture::default()
+        };
+        assert_eq!(top_level_size(&u8_tex).unwrap(), 32 * 32);
+        let mut tiled = vec![0u8; 32 * 32];
+        tiled[33] = 255; // (x=1, y=1) inside tile 0
+        let decoded = decode_rgba8(&u8_tex, &tiled).unwrap();
+        assert_eq!(&decoded[12..16], &[255, 255, 255, 255]);
+
+        let rgb565_tex = Texture {
+            format: U5U6U5 << 24, // BGR: red in LSB 5 bits
+            texture_type: LINEAR,
+            width: 1,
+            height: 1,
+            mip_count: 1,
+            ..Texture::default()
+        };
+        let px565 = decode_rgba8(&rgb565_tex, &0x001Fu16.to_le_bytes()).unwrap();
+        assert_eq!(&px565[..4], &[255, 0, 0, 255]);
+
+        assert!(!can_be_color_surface(&npot_bc));
+        assert!(can_be_color_surface(&Texture {
+            format: U8X4 << 24,
+            texture_type: LINEAR,
+            ..Texture::default()
+        }));
     }
 
     #[test]

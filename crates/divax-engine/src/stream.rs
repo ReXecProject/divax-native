@@ -18,6 +18,24 @@ pub struct ColorSurface {
     pub data: u32,
 }
 
+/// Mask off swizzle bits (`0x0030_0000`) to obtain `SceGxmColorBaseFormat`.
+pub fn base_surface_format(format: u32) -> u32 {
+    format & 0xF180_0000
+}
+
+/// Whether `format` is a floating-point color surface backed by `RGBA16Float` on the host.
+pub fn is_half_surface(format: u32) -> bool {
+    matches!(
+        base_surface_format(format),
+        0x0100_0000 | 0xF000_0000 | 0x0080_0000 | 0x2100_0000 | 0x1080_0000
+    )
+}
+
+/// Whether `format` is an RGB-only GXM color surface with no stored alpha channel (alpha reads as 1).
+pub fn is_rgb_only_surface(format: u32) -> bool {
+    matches!(base_surface_format(format), 0x1000_0000 | 0x3000_0000)
+}
+
 /// A depth/stencil surface as `sceGxmDepthStencilSurfaceInit` describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DepthSurface {
@@ -126,7 +144,7 @@ pub struct Viewport {
 }
 
 /// Fixed-function state of a draw (front face where front/back differ).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub viewport: Viewport,
     /// Region clip mode and rectangle (inclusive).
@@ -136,6 +154,21 @@ pub struct State {
     pub depth_func: u32,
     pub depth_write: bool,
     pub polygon_mode: u32,
+}
+
+impl Default for State {
+    /// Vita `sceGxmCreateContext` defaults: `SCE_GXM_DEPTH_FUNC_ALWAYS` and depth write enabled.
+    fn default() -> Self {
+        Self {
+            viewport: Viewport::default(),
+            region_clip: (0, [0; 4]),
+            cull_mode: 0,
+            two_sided: false,
+            depth_func: 0x01C0_0000,
+            depth_write: true,
+            polygon_mode: 0,
+        }
+    }
 }
 
 /// One `sceGxmDraw`.
@@ -194,6 +227,16 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_state_matches_vita_depth_defaults() {
+        let s = State::default();
+        assert_eq!(s.depth_func, 0x01C0_0000);
+        assert!(s.depth_write);
+        assert!(is_rgb_only_surface(0x1000_0000));
+        assert!(is_half_surface(0x0100_0000));
+        assert!(!is_half_surface(0x1000_0000));
+    }
 
     #[test]
     fn blend_word_unpacks() {

@@ -1105,7 +1105,8 @@ impl RendererGles {
             scale_dim(desc.width, self.scale_q),
             scale_dim(desc.height, self.scale_q),
         );
-        let (tex, fbo, half) = self.create_target_fbo(w, h, desc.format != 0)?;
+        let (tex, fbo, half) =
+            self.create_target_fbo(w, h, divax_engine::stream::is_half_surface(desc.format))?;
         self.touched(desc.data, EVERYWHERE);
         self.surfaces.insert(
             desc.data,

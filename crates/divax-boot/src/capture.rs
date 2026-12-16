@@ -176,7 +176,11 @@ pub fn request_live_min(min: u32) {
 /// scale to pump.
 pub fn enable_live() -> Receiver<LiveFrame> {
     let (send, receive) = std::sync::mpsc::sync_channel(1);
-    capture().live = Some(send);
+    let mut c = capture();
+    c.live = Some(send);
+    if c.recording.is_none() {
+        c.recording = Some(Recording::default());
+    }
     receive
 }
 
@@ -292,24 +296,53 @@ pub fn texture_version(address: u32, size: u32, frame: u64) -> u64 {
     texture_version_for_bytes(address, bytes, frame)
 }
 
+struct TexVersionEntry {
+    version: u64,
+    hash: u64,
+    sample: u64,
+    frame: u64,
+    next_full: u64,
+    changes: u32,
+    changed: u64,
+}
+
+fn texture_versions() -> &'static Mutex<FastMap<(u32, u32), TexVersionEntry>> {
+    static T: OnceLock<Mutex<FastMap<(u32, u32), TexVersionEntry>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(FastMap::default()))
+}
+
+/// Remove cached/versioned snapshots overlapping `[address, address + size)` after a CPU-side
+/// write (`sceGxmTransferCopy`, `sceAvcdecDecode`) so the next draw sees the new pixels at once.
+pub(crate) fn invalidate_range(address: u32, size: u32) {
+    if address == 0 || size == 0 {
+        return;
+    }
+    let start = u64::from(address);
+    let end = start + u64::from(size);
+    let overlaps = |a: u32, s: u32| -> bool {
+        let a0 = u64::from(a);
+        a0 < end && a0 + u64::from(s) > start
+    };
+    {
+        let mut c = capture();
+        c.kept.retain(|&(a, s), _| !overlaps(a, s));
+        if let Some(r) = &mut c.recording {
+            r.cached.retain(|&(a, s), _| !overlaps(a, s));
+        }
+    }
+    let mut tv = texture_versions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    tv.retain(|&(a, s), _| !overlaps(a, s));
+}
+
 fn texture_version_for_bytes(address: u32, bytes: &[u8], frame: u64) -> u64 {
     let size = bytes.len() as u32;
-    struct Entry {
-        version: u64,
-        hash: u64,
-        sample: u64,
-        frame: u64,
-        next_full: u64,
-        changes: u32,
-        changed: u64,
-    }
     const FULL_EVERY: u64 = 60;
     /// Frames unchanged before a changing texture is checked like the rest again.
     const CALM: u64 = 300;
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    static T: OnceLock<Mutex<FastMap<(u32, u32), Entry>>> = OnceLock::new();
-    let mut t = T
-        .get_or_init(|| Mutex::new(FastMap::default()))
+    let mut t = texture_versions()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if t.len() > 8192 {
@@ -341,7 +374,7 @@ fn texture_version_for_bytes(address: u32, bytes: &[u8], frame: u64) -> u64 {
     let hash = divax_engine::fast_hash(bytes);
     t.insert(
         (address, size),
-        Entry {
+        TexVersionEntry {
             version,
             hash,
             sample: sample_hash(bytes),
@@ -355,8 +388,11 @@ fn texture_version_for_bytes(address: u32, bytes: &[u8], frame: u64) -> u64 {
 }
 
 /// A hash of every 1024th word of `bytes`, and the last: cheap, and different for nearly any
-/// new picture.
+/// new picture (full hash for tiny textures up to 64 bytes so `< 8`-byte updates are never missed).
 fn sample_hash(bytes: &[u8]) -> u64 {
+    if bytes.len() <= 64 {
+        return divax_engine::fast_hash(bytes);
+    }
     let mut h = bytes.len() as u64;
     for at in (0..bytes.len().saturating_sub(7))
         .step_by(1024)
@@ -585,7 +621,14 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
                 .attributes
                 .iter()
                 .filter(|a| u32::from(a.stream) == *index)
-                .map(|a| u32::from(a.offset) + u32::from(a.components) * 4)
+                .map(|a| {
+                    let elem = match a.format {
+                        0 | 1 | 4 | 5 => 1u32,
+                        2 | 3 | 6 | 7 | 8 => 2,
+                        _ => 4,
+                    };
+                    u32::from(a.offset) + u32::from(a.components) * elem
+                })
                 .max();
             if let (Some(layout), Some(reach)) = (v.streams.get(*index as usize), reach) {
                 ranges.push((*address, last * u32::from(layout.stride) + reach));
@@ -608,8 +651,11 @@ fn draw_data(c: &mut Capture, mem: &GuestMemory, draw: &Draw) -> Vec<Blob> {
     let mut textures = BTreeSet::new();
     for (unit, texture) in &draw.textures {
         if samplers.contains(unit) {
-            match divax_engine::texture::top_level_size(texture) {
-                Ok(size) if dumping || !drawn(texture.data) => {
+            let skip = !dumping
+                && divax_engine::texture::can_be_color_surface(texture)
+                && drawn(texture.data);
+            match divax_engine::texture::capture_size(texture) {
+                Ok(size) if !skip => {
                     textures.insert((texture.data, size));
                 }
                 Ok(_) => {}
@@ -939,9 +985,10 @@ fn strip_dof(frame: &mut divax_engine::stream::Frame) {
                 d.textures.iter().any(|(_, t)| t.data == main_data)
                     && d.textures.iter().any(|(_, t)| t.data == last_blur)
             });
-        if !is_composite {
+        if !is_composite || frame.scenes[j].color.data == frame.displayed {
             continue;
         }
+        let main_color = frame.scenes[m].color;
         let removed: Vec<u32> = frame.scenes[m + 1..=j]
             .iter()
             .map(|s| s.color.data)
@@ -951,6 +998,9 @@ fn strip_dof(frame: &mut divax_engine::stream::Frame) {
                 for (_, t) in &mut d.textures {
                     if removed.contains(&t.data) {
                         t.data = main_data;
+                        t.width = main_color.width;
+                        t.height = main_color.height;
+                        t.stride = 0;
                     }
                 }
             }
@@ -1260,5 +1310,17 @@ mod tests {
         modified[2048] ^= 0xFF;
         let v1 = texture_version_for_bytes(0x9000_1234, &modified, 121);
         assert_ne!(v1, v0);
+
+        // 1x1 4-byte textures are hashed in full by sample_hash.
+        let p0 = [1u8, 2, 3, 4];
+        let p1 = [1u8, 2, 3, 5];
+        assert_ne!(sample_hash(&p0), sample_hash(&p1));
+
+        // invalidate_range forces a version bump immediately, even on the same frame.
+        let v2 = texture_version_for_bytes(0x9000_5000, &p0, 200);
+        assert_eq!(texture_version_for_bytes(0x9000_5000, &p0, 200), v2);
+        invalidate_range(0x9000_5000, 4);
+        let v3 = texture_version_for_bytes(0x9000_5000, &p1, 200);
+        assert_ne!(v3, v2);
     }
 }

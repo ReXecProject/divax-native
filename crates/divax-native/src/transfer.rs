@@ -15,6 +15,9 @@ const LINEAR: u32 = 0;
 const TILED: u32 = 0x0040_0000;
 const SWIZZLED: u32 = 0x0080_0000;
 
+const COLORKEY_PASS: u32 = 1;
+const COLORKEY_REJECT: u32 = 2;
+
 /// Bytes per pixel of a `SceGxmTransferFormat`.
 fn pixel_bytes(format: u32) -> Option<u32> {
     Some(match format {
@@ -73,7 +76,7 @@ impl Side {
 /// syncObject, syncFlags, notification)`: the copy is done when this returns, so the
 /// notification is written at once. Colour keys are not applied.
 pub fn copy(c: &mut Cpu, m: &mut GuestMemory) {
-    let (width, height) = (c.r[0], c.r[1]);
+    let (width, height, color_key_value, color_key_mask) = (c.r[0], c.r[1], c.r[2], c.r[3]);
     let arg = |i: u32| stack_arg(c, m, i - 4);
     let color_key_mode = arg(4);
     let (src_format, dest_format) = (arg(5), arg(11));
@@ -116,23 +119,66 @@ pub fn copy(c: &mut Cpu, m: &mut GuestMemory) {
             width,
             height,
             color_key_mode,
+            color_key_value,
+            color_key_mask,
             (src_format, src),
             (dest_format, dest),
         )
     };
-    if c.r[0] == 0 && notification != 0 {
-        let address = r32(m, notification);
-        if address != 0 {
-            w32(m, address, r32(m, notification + 4));
+    if c.r[0] == 0 {
+        if let Some(bpp) = pixel_bytes(dest_format)
+            && width > 0
+            && height > 0
+            && let Some((span_addr, span_len)) = dest_span(&dest, width, height, bpp)
+            && let Some(fe) = crate::gfx::try_fe()
+        {
+            (fe.invalidate_range)(span_addr, span_len);
+        }
+        if notification != 0 {
+            let address = r32(m, notification);
+            if address != 0 {
+                w32(m, address, r32(m, notification + 4));
+            }
         }
     }
 }
 
+fn dest_span(dest: &Side, width: u32, height: u32, bpp: u32) -> Option<(u32, u32)> {
+    if dest.kind == SWIZZLED {
+        let len = (dest.x + width).next_power_of_two()
+            * (dest.y + height).next_power_of_two()
+            * bpp;
+        return Some((dest.address, len));
+    }
+    let corners = [
+        dest.at(0, 0, bpp, width, height),
+        dest.at(width - 1, 0, bpp, width, height),
+        dest.at(0, height - 1, bpp, width, height),
+        dest.at(width - 1, height - 1, bpp, width, height),
+    ];
+    let min_addr = *corners.iter().min()?;
+    let max_addr = *corners.iter().max()?;
+    Some((min_addr, max_addr.saturating_sub(min_addr).saturating_add(bpp)))
+}
+
+fn read_pixel_word(m: &GuestMemory, addr: u32, bpp: u32) -> Option<u32> {
+    let b = m.slice(addr, bpp)?;
+    Some(match bpp {
+        1 => u32::from(b[0]),
+        2 => u32::from(u16::from_le_bytes([b[0], b[1]])),
+        3 => u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16),
+        _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn transfer(
     m: &mut GuestMemory,
     width: u32,
     height: u32,
     color_key_mode: u32,
+    color_key_value: u32,
+    color_key_mask: u32,
     (src_format, src): (u32, Side),
     (dest_format, dest): (u32, Side),
 ) -> u32 {
@@ -152,21 +198,48 @@ fn transfer(
         return 0;
     }
     let row = width * bpp;
-    if src.kind == LINEAR && dest.kind == LINEAR && color_key_mode == 0 {
+    let key_active = bpp <= 4 && matches!(color_key_mode, COLORKEY_PASS | COLORKEY_REJECT);
+    if src.kind == LINEAR && dest.kind == LINEAR && !key_active {
         let packed = |s: &Side| s.stride == row as i32 && s.x == 0 && s.y == 0;
         if packed(&src) && packed(&dest) {
             let _ = m.copy_within(src.address, dest.address, row * height);
         } else {
-            for y in 0..height {
-                let from = src.at(0, y, bpp, width, height);
-                let to = dest.at(0, y, bpp, width, height);
-                let _ = m.copy_within(from, to, row);
+            let src0 = src.at(0, 0, bpp, width, height);
+            let dst0 = dest.at(0, 0, bpp, width, height);
+            let backward = src.stride > 0
+                && dest.stride > 0
+                && dst0 > src0
+                && u64::from(dst0) < u64::from(src0) + u64::from(src.stride as u32) * u64::from(height);
+            if backward {
+                for y in (0..height).rev() {
+                    let from = src.at(0, y, bpp, width, height);
+                    let to = dest.at(0, y, bpp, width, height);
+                    let _ = m.copy_within(from, to, row);
+                }
+            } else {
+                for y in 0..height {
+                    let from = src.at(0, y, bpp, width, height);
+                    let to = dest.at(0, y, bpp, width, height);
+                    let _ = m.copy_within(from, to, row);
+                }
             }
         }
     } else {
+        let fmt_mask = if bpp >= 4 { u32::MAX } else { (1u32 << (bpp * 8)) - 1 };
+        let mask = color_key_mask & fmt_mask;
         for y in 0..height {
             for x in 0..width {
                 let from = src.at(x, y, bpp, width, height);
+                if key_active
+                    && let Some(px) = read_pixel_word(m, from, bpp)
+                {
+                    let matches = (px & mask) == (color_key_value & mask);
+                    if (color_key_mode == COLORKEY_PASS && !matches)
+                        || (color_key_mode == COLORKEY_REJECT && matches)
+                    {
+                        continue;
+                    }
+                }
                 let to = dest.at(x, y, bpp, width, height);
                 let _ = m.copy_within(from, to, bpp);
             }
@@ -208,13 +281,63 @@ mod tests {
             stride: 16,
         };
         assert_eq!(
-            transfer(&mut m, 4, 2, 0, (0x6_0000, src), (0x6_0000, dest)),
+            transfer(&mut m, 4, 2, 0, 0, 0, (0x6_0000, src), (0x6_0000, dest)),
             0
         );
         assert_eq!(
             (0..8).map(|i| r32(&m, 0x2000 + 4 * i)).collect::<Vec<_>>(),
             [9, 10, 11, 12, 17, 18, 19, 20]
         );
+        // Overlapping downward linear copy preserves rows without overwriting source rows.
+        for row in 0..4u32 {
+            for col in 0..4u32 {
+                w32(&mut m, 0x3000 + row * 16 + col * 4, row * 10 + col);
+            }
+        }
+        let ov_src = Side {
+            kind: LINEAR,
+            address: 0x3000,
+            x: 0,
+            y: 0,
+            stride: 16,
+        };
+        let ov_dst = Side {
+            kind: LINEAR,
+            address: 0x3000,
+            x: 0,
+            y: 1,
+            stride: 16,
+        };
+        assert_eq!(
+            transfer(&mut m, 3, 2, 0, 0, 0, (0x6_0000, ov_src), (0x6_0000, ov_dst)),
+            0
+        );
+        assert_eq!(
+            (0..3).map(|col| r32(&m, 0x3020 + col * 4)).collect::<Vec<_>>(),
+            [10, 11, 12]
+        );
+        // Color-key reject skips matching pixels.
+        w32(&mut m, 0x4000, 0xAA00_0001);
+        w32(&mut m, 0x4004, 0xAA00_0002);
+        w32(&mut m, 0x5000, 0xDEAD_BEEF);
+        w32(&mut m, 0x5004, 0xDEAD_BEEF);
+        let ck_src = Side { kind: LINEAR, address: 0x4000, x: 0, y: 0, stride: 8 };
+        let ck_dst = Side { kind: LINEAR, address: 0x5000, x: 0, y: 0, stride: 8 };
+        assert_eq!(
+            transfer(
+                &mut m,
+                2,
+                1,
+                COLORKEY_REJECT,
+                0x0000_0001,
+                0x00FF_FFFF,
+                (0x6_0000, ck_src),
+                (0x6_0000, ck_dst),
+            ),
+            0
+        );
+        assert_eq!(r32(&m, 0x5000), 0xDEAD_BEEF);
+        assert_eq!(r32(&m, 0x5004), 0xAA00_0002);
         // Tiled: pixel (1, 1) of a 32-pixel-wide tile is word 33.
         let tiled = Side {
             kind: TILED,
@@ -224,7 +347,7 @@ mod tests {
             stride: 128,
         };
         assert_eq!(
-            transfer(&mut m, 1, 1, 0, (0x6_0000, tiled), (0x6_0000, dest)),
+            transfer(&mut m, 1, 1, 0, 0, 0, (0x6_0000, tiled), (0x6_0000, dest)),
             0
         );
         assert_eq!(r32(&m, 0x2000), 33);
@@ -234,12 +357,12 @@ mod tests {
             ..dest
         };
         assert_eq!(
-            transfer(&mut m, 1, 1, 0, (0x6_0000, sw), (0x6_0000, sw)),
+            transfer(&mut m, 1, 1, 0, 0, 0, (0x6_0000, sw), (0x6_0000, sw)),
             SCE_GXM_ERROR_INVALID_VALUE
         );
         let null = Side { address: 0, ..dest };
         assert_eq!(
-            transfer(&mut m, 1, 1, 0, (0x6_0000, src), (0x6_0000, null)),
+            transfer(&mut m, 1, 1, 0, 0, 0, (0x6_0000, src), (0x6_0000, null)),
             SCE_GXM_ERROR_INVALID_POINTER
         );
     }

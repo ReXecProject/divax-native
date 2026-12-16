@@ -597,11 +597,18 @@ fn blend(b: &Blend, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
 
 /// A value as the surface's format keeps it. `None` for formats not handled.
 fn store_format(desc: &ColorSurface, v: [f32; 4]) -> Option<[f32; 4]> {
-    match desc.format {
-        // U8U8U8U8 ABGR.
-        0 => Some(v.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() / 255.0)),
-        // F16F16F16F16 ABGR.
-        0x0100_0000 => Some(v.map(|c| texture::half(exec::f32_to_half(c)))),
+    let q8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    match crate::stream::base_surface_format(desc.format) {
+        // 8-bit / packed UNORM surfaces (RGBA8 backing).
+        0x0000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6080_0000 | 0x8080_0000 | 0xB080_0000 => {
+            Some(v.map(q8))
+        }
+        // RGB-only surfaces (U8U8U8 / U5U6U5) keep alpha = 1.0.
+        0x1000_0000 | 0x3000_0000 => Some([q8(v[0]), q8(v[1]), q8(v[2]), 1.0]),
+        // Floating-point surfaces (RGBA16Float backing).
+        0x0100_0000 | 0xF000_0000 | 0x0080_0000 | 0x2100_0000 | 0x1080_0000 => {
+            Some(v.map(|c| texture::half(exec::f32_to_half(c))))
+        }
         _ => None,
     }
 }
@@ -1183,6 +1190,7 @@ fn draw_one(
             bottom = bottom.min(y1.saturating_add(1));
         }
         (0, _) => {}
+        (0x4000_0000, _) => return Ok(()),
         (mode, _) => return Err(format!("region clip mode 0x{mode:x}")),
     }
     let view = draw.state.viewport;

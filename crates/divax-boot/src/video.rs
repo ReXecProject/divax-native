@@ -191,7 +191,13 @@ fn write_decoded_or_black(
     frame: Option<&DecodedFrame>,
     pts: (u32, u32),
 ) {
+    if rd(mem, array + 4) == 0 {
+        return;
+    }
     let list = rd(mem, array + 8);
+    if list == 0 {
+        return;
+    }
     let picture = rd(mem, list);
     if picture == 0 {
         return;
@@ -228,6 +234,7 @@ fn write_decoded_or_black(
             let mut b = vec![0x80u8; luma * 3 / 2];
             b[..luma].fill(0x10);
             wbytes(mem, plane, &b);
+            crate::capture::invalidate_range(plane, b.len() as u32);
         }
     } else if plane != 0 {
         divax_engine::video_frames::forget(plane);
@@ -303,6 +310,7 @@ fn write_decoded_or_black(
             b
         };
         wbytes(mem, plane, &bytes);
+        crate::capture::invalidate_range(plane, bytes.len() as u32);
     }
     wr(mem, picture + PIC_PITCH, pitch);
     wr(mem, picture + PIC_FRAME_WIDTH, out_w);
@@ -351,6 +359,9 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
             && sw > 0
             && sh > 0
         {
+            if (sw, sh) != (d.width, d.height) {
+                d.last_frame = None;
+            }
             d.width = sw;
             d.height = sh;
         }
@@ -366,10 +377,12 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
         {
             let list = rd(mem, array + 8);
             let picture = if list != 0 { rd(mem, list) } else { 0 };
+            let pic_pitch = if picture != 0 { rd(mem, picture + PIC_PITCH) } else { 0 };
+            let pic_rows = if picture != 0 { rd(mem, picture + PIC_FRAME_HEIGHT) } else { 0 };
             let nv12 = picture != 0
                 && rd(mem, picture + PIC_PIXEL_TYPE) & PIXEL_YUV420_PACKED_RASTER != 0
-                && rd(mem, picture + PIC_PITCH).max(d.width) == d.width
-                && rd(mem, picture + PIC_FRAME_HEIGHT).max(d.height) == d.height
+                && (pic_pitch == 0 || pic_pitch == d.width)
+                && (pic_rows == 0 || pic_rows == d.height)
                 && rd(mem, picture + PIC_PLANES) != 0;
             d.host.want_gpu_frames(nv12);
         }
@@ -402,6 +415,7 @@ pub(crate) fn avc_decode(mem: &mut GuestMemory, ctrl: u32, au: u32, array: u32) 
         }
         (d.width, d.height, decoded, d.last_frame.clone())
     };
+    wr(mem, array, 0);
     write_decoded_or_black(mem, array, w, h, frame.as_ref().or(prev.as_ref()), pts);
     if trace_video() {
         static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -446,13 +460,16 @@ pub(crate) fn avc_stop(mem: &mut GuestMemory, ctrl: u32, array: u32) -> u32 {
             return SCE_AVCDEC_ERROR_INVALID_PARAM;
         };
         let finished = d.order.pop().or_else(|| d.host.finish());
+        while d.order.pop().is_some() {}
+        while d.host.finish().is_some() {}
         let out = (
             d.running,
             d.width,
             d.height,
             d.pts,
-            finished.or_else(|| d.last_frame.clone()),
+            finished.or_else(|| d.last_frame.take()),
         );
+        d.last_frame = None;
         d.running = false;
         if out.0 {
             RUNNING_DECODERS.fetch_sub(1, Ordering::Relaxed);
@@ -552,6 +569,7 @@ mod tests {
         let plane = 0x2_0000u32;
 
         mem.write_u32(array, 0).unwrap();
+        mem.write_u32(array + 4, 1).unwrap();
         mem.write_u32(array + 8, list).unwrap();
         mem.write_u32(list, pic).unwrap();
 
@@ -602,5 +620,56 @@ mod tests {
         assert_eq!(mem.read_u8(plane + (640 * 352) as u32), Some(0x99));
         assert_eq!(mem.read_u8(plane + (nv12_len - 1) as u32), Some(0x99));
         assert_eq!(mem.read_u8(plane + nv12_len as u32), Some(0xAA));
+    }
+
+    #[test]
+    fn avc_decode_resets_num_of_output_and_stop_clears_last_frame() {
+        let mut mem = GuestMemory::new(0x1_0000).unwrap();
+        let ctrl = 0x100u32;
+        let au = 0x200u32;
+        let array = 0x300u32;
+        let list = 0x400u32;
+        let pic = 0x500u32;
+        let info = 0x600u32;
+        mem.write_u32(info, 32).unwrap();
+        mem.write_u32(info + 4, 32).unwrap();
+        mem.write_u32(info + 8, 2).unwrap();
+        assert_eq!(avc_create(&mut mem, SCE_VIDEODEC_TYPE_HW_AVCDEC, ctrl, info), 0);
+        mem.write_u32(au, 0).unwrap();
+        mem.write_u32(au + 4, 0).unwrap();
+        mem.write_u32(au + AU_ES_BUF, 0).unwrap();
+        mem.write_u32(au + AU_ES_SIZE, 0).unwrap();
+        mem.write_u32(array, 5).unwrap();
+        mem.write_u32(array + 4, 1).unwrap();
+        mem.write_u32(array + 8, list).unwrap();
+        mem.write_u32(list, pic).unwrap();
+        mem.write_u32(pic + PIC_PIXEL_TYPE, PIXEL_YUV420_PACKED_RASTER)
+            .unwrap();
+        mem.write_u32(pic + PIC_PLANES, 0x2000).unwrap();
+
+        assert_eq!(avc_decode(&mut mem, ctrl, au, array), 0);
+        assert_eq!(mem.read_u32(array), Some(1));
+
+        // Seed a stale last_frame and verify avc_stop drains it cleanly.
+        {
+            let handle = mem.read_u32(ctrl).unwrap();
+            let mut map = decoders();
+            let d = map.get_mut(&handle).unwrap();
+            d.last_frame = Some(DecodedFrame {
+                width: 32,
+                height: 32,
+                y_plane: vec![0; 32 * 32],
+                uv_plane: vec![0x80; 32 * 16],
+                pts: (1, 0),
+            });
+        }
+        assert_eq!(avc_stop(&mut mem, ctrl, array), 0);
+        assert_eq!(mem.read_u32(array), Some(1));
+        {
+            let handle = mem.read_u32(ctrl).unwrap();
+            let map = decoders();
+            assert!(map.get(&handle).unwrap().last_frame.is_none());
+        }
+        assert_eq!(avc_delete(&mut mem, ctrl), 0);
     }
 }

@@ -626,9 +626,12 @@ pub struct Renderer11 {
 }
 
 fn surface_format(format: u32) -> Option<DXGI_FORMAT> {
-    match format {
-        0 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
-        0x0100_0000 => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+    match divax_engine::stream::base_surface_format(format) {
+        0x0000_0000 | 0x1000_0000 | 0x3000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6080_0000
+        | 0x8080_0000 | 0xB080_0000 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        0x0100_0000 | 0xF000_0000 | 0x0080_0000 | 0x2100_0000 | 0x1080_0000 => {
+            Some(DXGI_FORMAT_R16G16B16A16_FLOAT)
+        }
         _ => None,
     }
 }
@@ -2017,7 +2020,7 @@ impl Renderer11 {
     pub fn read(&mut self, address: u32) -> Result<(u32, u32, Vec<u8>), String> {
         let s = self.surfaces.get(&address).ok_or("no surface")?;
         let texture = s.texture.clone();
-        let half = s.desc.format != 0;
+        let half = divax_engine::stream::is_half_surface(s.desc.format);
         let (w, h) = (texture.width, texture.height);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,

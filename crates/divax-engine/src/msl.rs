@@ -23,7 +23,7 @@ using namespace metal;
 struct View { packed_float3 offset; packed_float3 scale; packed_float2 size; uint words; };
 struct FragInfo { uint words; float inv_scale; };
 inline float uf16(uint b) { return float(as_type<half>(ushort(b))); }
-inline uint pf16(float v) { return !isfinite(v) ? 0u : uint(as_type<ushort>(half(clamp(v, -65504.0f, 65504.0f)))); }
+inline uint pf16(float v) { return (isnan(v) || (isinf(v) && v > 0.0f)) ? 0u : uint(as_type<ushort>(half(clamp(v, -65504.0f, 65504.0f)))); }
 inline float uc10(uint b) { return fmax(float(extract_bits(int(b), 0, 10)) / 255.0f, -2.0f); }
 inline uint pc10(float v) { return isnan(v) ? 0u : uint(int(rint(clamp(v, -2.0f, 2.0f) * 255.0f))) & 0x3FFu; }
 inline uint pu(float v, float hi) { return uint(fmin(fmax(v, 0.0f), hi)); }
@@ -722,8 +722,8 @@ fn binary(op: Alu, a: &str, b: &str) -> Result<String, String> {
         Alu::Min => format!("fmin({a}, {b})"),
         Alu::Max => format!("fmax({a}, {b})"),
         Alu::Rcp => format!("(1.0f / {a})"),
-        Alu::Rsq => format!("(1.0f / sqrt({a}))"),
-        Alu::Log => format!("log2({a})"),
+        Alu::Rsq => format!("(1.0f / sqrt(fmax({a}, 0.0f)))"),
+        Alu::Log => format!("log2(fmax({a}, 0.0f))"),
         Alu::Exp => format!("texp({a})"),
         Alu::Mov => a.to_string(),
         _ => return Err(format!("operation {op:?}")),
@@ -774,6 +774,8 @@ pub struct Function {
     pub loads: bool,
     /// Texture units it samples.
     pub units: Vec<u32>,
+    /// Vertex stream indices the translated vertex shader reads.
+    pub streams: Vec<u16>,
 }
 
 fn finish(g: Gen, source: String) -> Function {
@@ -789,6 +791,7 @@ fn finish(g: Gen, source: String) -> Function {
         sa_words,
         loads: g.loads,
         units: g.units.into_iter().collect(),
+        streams: Vec::new(),
     }
 }
 
@@ -915,7 +918,9 @@ out.pos = float4(2.0f * w.x / view.size[0] - c.w, c.w - 2.0f * w.y / view.size[1
         let _ = writeln!(source, "out.v{i} = {v};");
     }
     source.push_str("return out;\n}\n");
-    Ok(finish(g, source))
+    let mut out = finish(g, source);
+    out.streams = streams.into_iter().collect();
+    Ok(out)
 }
 
 /// A fragment program; `natural_f16` has a bit for each texture unit bound to an F16 texture.
@@ -1050,7 +1055,14 @@ mod tests {
     #[test]
     fn prelude_clamps_f16_and_defines_frag_info() {
         assert!(PRELUDE.contains("clamp(v, -65504.0f, 65504.0f)"));
+        assert!(PRELUDE.contains("(isnan(v) || (isinf(v) && v > 0.0f))"));
         assert!(PRELUDE.contains("struct FragInfo { uint words; float inv_scale; };"));
+    }
+
+    #[test]
+    fn rsq_and_log_clamp_negative_inputs() {
+        assert_eq!(binary(Alu::Rsq, "x", "x").unwrap(), "(1.0f / sqrt(fmax(x, 0.0f)))");
+        assert_eq!(binary(Alu::Log, "x", "x").unwrap(), "log2(fmax(x, 0.0f))");
     }
 
     #[test]

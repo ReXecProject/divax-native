@@ -75,6 +75,8 @@ pub struct Frontend {
     /// A scene on the color and depth surfaces described at these addresses (0: none).
     pub begin_scene: fn(&GuestMemory, ctx: u32, color: u32, depth: u32) -> u32,
     pub end_scene: fn(ctx: u32) -> u32,
+    /// Remove any cached texture/version snapshots covering `[address, address + size)`.
+    pub invalidate_range: fn(address: u32, size: u32),
     /// GXM's set-up calls (driver, contexts, memory, surfaces, sync objects, patchers).
     pub setup: Setup,
 }
@@ -135,6 +137,10 @@ pub(crate) fn fe() -> &'static Frontend {
     FRONTEND
         .get()
         .expect("divax_native::gfx: the renderer frontend is not installed")
+}
+
+pub(crate) fn try_fe() -> Option<&'static Frontend> {
+    FRONTEND.get().copied()
 }
 
 /// The engine's graphics device and its fields.

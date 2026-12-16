@@ -370,9 +370,9 @@ pub(crate) fn depth_stencil_surface_init_with(
     if stride == 0 || stride % 32 != 0 {
         return SCE_GXM_ERROR_INVALID_VALUE;
     }
-    // zlsControl (format and type), depth, stencil, background depth 1.0, stride.
+    // zlsControl (format and type in disjoint bits), depth, stencil, background depth 1.0, stride.
     for (i, word) in [
-        format | (kind << 16),
+        format | kind,
         depth,
         stencil,
         1.0f32.to_bits(),
@@ -486,15 +486,22 @@ pub(crate) fn program_from_id(id: u32) -> u32 {
 }
 
 /// A patched program: the cache returns the same handle for the same inputs, with a reference
-/// counted per creation.
-fn create_program(cpu: &mut Cpu, mem: &mut GuestMemory, handle: u32, id: u32, key: u64, out: u32) {
+/// counted per creation. Returns `true` when a new handle was allocated.
+fn create_program(
+    cpu: &mut Cpu,
+    mem: &mut GuestMemory,
+    handle: u32,
+    id: u32,
+    key: u64,
+    out: u32,
+) -> bool {
     let Some(patcher) = patcher_of(handle) else {
         cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return false;
     };
     let Some(header) = gxm().registered.get(&id).copied() else {
         cpu.r[0] = SCE_GXM_ERROR_INVALID_POINTER;
-        return;
+        return false;
     };
     let cached = {
         let mut g = gxm();
@@ -507,19 +514,20 @@ fn create_program(cpu: &mut Cpu, mem: &mut GuestMemory, handle: u32, id: u32, ke
                 Some(program)
             })
     };
-    let program = match cached {
-        Some(program) => program,
+    let (program, created) = match cached {
+        Some(program) => (program, false),
         None => {
             let program = patcher_alloc(cpu, mem, &patcher, 32);
             write_u32(cpu, mem, program, header);
             let mut g = gxm();
             g.programs.insert(program, (header, 1, key));
             g.programs_by_key.insert((header, key), program);
-            program
+            (program, true)
         }
     };
     write_u32(cpu, mem, out, program);
     cpu.r[0] = 0;
+    created
 }
 
 fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
@@ -548,12 +556,12 @@ pub(crate) fn create_vertex_program(
         .read_bytes(streams, stream_count * 4)
         .unwrap_or_default();
     let key = hash_bytes(&s, hash_bytes(&a, 1));
-    create_program(cpu, mem, handle, id, key, out);
-    if cpu.r[0] == 0 {
+    if create_program(cpu, mem, handle, id, key, out)
+        && cpu.r[0] == 0
+        && let Some(header) = program_header(read_u32(cpu, mem, out))
+    {
         let program = read_u32(cpu, mem, out);
-        if let Some(header) = program_header(program) {
-            crate::capture::patched_vertex(mem, program, header, &a, &s);
-        }
+        crate::capture::patched_vertex(mem, program, header, &a, &s);
     }
     cpu.r[0]
 }
@@ -583,10 +591,9 @@ pub(crate) fn create_fragment_program(
             vertex.to_le_bytes(),
         ]
         .concat(),
-        blend_word | (1 << 40),
+        blend_word | (u64::from(blend != 0) << 32) | (1 << 40),
     );
-    create_program(cpu, mem, handle, id, key, out);
-    if cpu.r[0] == 0 {
+    if create_program(cpu, mem, handle, id, key, out) && cpu.r[0] == 0 {
         let program = read_u32(cpu, mem, out);
         if let Some(header) = program_header(program) {
             let blend = (blend != 0).then_some(blend_word as u32);
@@ -650,11 +657,19 @@ pub(crate) fn release_program_with(
 pub(crate) fn set_program(ctx: u32, fragment: bool, program: u32) -> u32 {
     match gxm().contexts.get_mut(&ctx) {
         Some(c) if fragment => {
-            c.fragment_program = program;
+            if c.fragment_program != program {
+                c.fragment_program = program;
+                c.fragment_uniforms = (0, 0);
+                c.fragment_reserved = 0;
+            }
             0
         }
         Some(c) => {
-            c.vertex_program = program;
+            if c.vertex_program != program {
+                c.vertex_program = program;
+                c.vertex_uniforms = (0, 0);
+                c.vertex_reserved = 0;
+            }
             0
         }
         None => SCE_GXM_ERROR_INVALID_POINTER,
@@ -736,7 +751,7 @@ pub(crate) fn write_uniforms_f(
     let word = |mem: &GuestMemory, a: u32| mem.read_u32(a).unwrap_or(0);
     let bits = word(mem, parameter + 4);
     let (category, kind, components) = (bits & 0xF, (bits >> 4) & 0xF, (bits >> 8) & 0xF);
-    if category != 1 {
+    if category != 1 || components == 0 {
         // SCE_GXM_PARAMETER_CATEGORY_UNIFORM
         return SCE_GXM_ERROR_INVALID_VALUE;
     }
@@ -880,12 +895,15 @@ fn surfaces(
     } else {
         divax_engine::stream::ColorSurface::default()
     };
-    let depth = (depth_ptr != 0).then(|| divax_engine::stream::DepthSurface {
-        format: word(depth_ptr, 0) & 0xFFFF,
-        surface_type: word(depth_ptr, 0) >> 16,
-        depth_data: word(depth_ptr, 1),
-        stencil_data: word(depth_ptr, 2),
-        stride_samples: word(depth_ptr, 4),
+    let depth = (depth_ptr != 0).then(|| {
+        let zls = word(depth_ptr, 0);
+        divax_engine::stream::DepthSurface {
+            format: zls & !0x0001_1000,
+            surface_type: zls & 0x0001_1000,
+            depth_data: word(depth_ptr, 1),
+            stencil_data: word(depth_ptr, 2),
+            stride_samples: word(depth_ptr, 4),
+        }
     });
     (color, depth)
 }
@@ -1028,6 +1046,7 @@ pub(crate) static FRONTEND: divax_native::gfx::Frontend = divax_native::gfx::Fro
     draw: draw_with,
     begin_scene: begin_scene_at,
     end_scene: end_scene_on,
+    invalidate_range: crate::capture::invalidate_range,
     setup: divax_native::gfx::Setup {
         initialize: initialize_with,
         create_context: create_context_with,
@@ -1084,7 +1103,7 @@ pub(crate) fn init_texture(
     }
     let mut bits = kind & 0xF;
     if kind == TEXTURE_LINEAR_STRIDED {
-        bits |= (extra / 4) << 19;
+        bits |= (extra / 4) << 15;
     } else {
         bits |= (extra.min(15)) << 15;
     }
@@ -1128,6 +1147,11 @@ pub(crate) fn set_texture_sampler(
         Sampler::LodBias => return,
     };
     if texture != 0 {
+        let value = if matches!(sampler, Sampler::MipFilter) {
+            u32::from(value != 0)
+        } else {
+            value
+        };
         put_texture_bits(mem, texture, shift, width, value);
     }
 }
@@ -1144,7 +1168,7 @@ pub(crate) fn read_texture(mem: &GuestMemory, texture: u32) -> divax_engine::str
         width: size & 0xFFFF,
         height: size >> 16,
         stride: if kind == TEXTURE_LINEAR_STRIDED {
-            (bits >> 19) * 4
+            (bits >> 15) * 4
         } else {
             0
         },
@@ -1269,5 +1293,39 @@ mod tests {
             init_texture(&mut mem, 0, 0, 0x8000, 7, 4, 4, 1),
             SCE_GXM_ERROR_INVALID_POINTER
         );
+        // Wide linear-strided texture (e.g. 4096px F16X4 = 32768-byte stride) does not overflow.
+        assert_eq!(
+            init_texture(&mut mem, 0x100, 0xc000_0000, 0x8000, 7, 4096, 4, 32768),
+            0
+        );
+        assert_eq!(read_texture(&mem, 0x100).stride, 32768);
+        // MipFilter normalizes Vita SCE_GXM_TEXTURE_MIP_FILTER_ENABLED (0x200) to 1.
+        assert_eq!(init_texture(&mut mem, 0x100, 0, 0x8000, 7, 64, 64, 4), 0);
+        set_texture_sampler(&mut mem, 0x100, divax_native::gfx::Sampler::MipFilter, 0x200);
+        assert_eq!(read_texture(&mem, 0x100).mip_filter, 1);
+    }
+
+    #[test]
+    fn depth_stencil_init_preserves_format_and_tiled_flag() {
+        let mut mem = GuestMemory::new(0x1000).unwrap();
+        let format = 0x0002_2000u32;
+        let tiled = 0x0001_1000u32;
+        assert_eq!(
+            depth_stencil_surface_init_with(&mut mem, 0x200, [format, tiled, 64, 0x1000, 0x2000]),
+            0
+        );
+        let (_, depth) = surfaces(&mem, 0, 0x200);
+        let depth = depth.unwrap();
+        assert_eq!(depth.format, format);
+        assert_eq!(depth.surface_type, tiled);
+        assert_eq!(depth.stride_samples, 64);
+    }
+
+    #[test]
+    fn fragment_program_key_distinguishes_null_blend_from_zero_word_blend() {
+        let common = [0u32.to_le_bytes(), 0u32.to_le_bytes(), 0x4000u32.to_le_bytes()].concat();
+        let key_no_blend = hash_bytes(&common, 1u64 << 40);
+        let key_zero_blend = hash_bytes(&common, (1u64 << 32) | (1u64 << 40));
+        assert_ne!(key_no_blend, key_zero_blend);
     }
 }

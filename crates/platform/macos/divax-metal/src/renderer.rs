@@ -12,7 +12,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -404,7 +404,7 @@ pub struct Renderer {
     upload_bytes: u64,
     upload_count: u32,
     depth_states: HashMap<(u32, bool), Object<dyn MTLDepthStencilState>>,
-    samplers: HashMap<(bool, bool, u32, u32, u32), Object<dyn MTLSamplerState>>,
+    samplers: HashMap<(bool, bool, u32, bool, u32, u32), Object<dyn MTLSamplerState>>,
     textures: HashMap<(u64, Texture), CachedTex>,
     texture_bytes: usize,
     max_texture_bytes: usize,
@@ -430,10 +430,10 @@ pub struct Renderer {
     over: Option<Object<dyn MTLRenderPipelineState>>,
     overlay: Option<Arc<Overlay>>,
     overlay_tex: Option<(Arc<Overlay>, Tex)>,
-    /// YUV conversion pipelines by variant (601/709 × NV12/I420), built on first use.
-    yuv: [Option<Object<dyn MTLRenderPipelineState>>; 4],
-    /// Ring-buffered per-address YUV staging/output textures (keyed by `(frame_idx, data, w, h, two)`).
-    yuv_slots: HashMap<(usize, u32, u32, u32, bool), YuvSlot>,
+    /// YUV conversion pipelines by variant (601/709 × NV12/I420/NV21), built on first use.
+    yuv: [Option<Object<dyn MTLRenderPipelineState>>; 6],
+    /// Ring-buffered per-address YUV staging/output textures (keyed by `(frame_idx, data, w, h, format, stride)`).
+    yuv_slots: HashMap<(usize, u32, u32, u32, u32, u32), YuvSlot>,
 }
 
 struct YuvSlot {
@@ -441,7 +441,7 @@ struct YuvSlot {
     first: Tex,
     second: Option<Tex>,
     out: Tex,
-    last_hash: u64,
+    last_hash: Option<u64>,
     used: u64,
 }
 
@@ -451,9 +451,12 @@ fn note(outcome: &mut Outcome, text: String) {
 
 /// The Metal format a colour surface is kept in.
 fn surface_format(format: u32) -> Option<MTLPixelFormat> {
-    match format {
-        0 => Some(MTLPixelFormat::RGBA8Unorm),
-        0x0100_0000 => Some(MTLPixelFormat::RGBA16Float),
+    match divax_engine::stream::base_surface_format(format) {
+        0x0000_0000 | 0x1000_0000 | 0x3000_0000 | 0x4000_0000 | 0x5000_0000 | 0x6080_0000
+        | 0x8080_0000 | 0xB080_0000 => Some(MTLPixelFormat::RGBA8Unorm),
+        0x0100_0000 | 0xF000_0000 | 0x0080_0000 | 0x2100_0000 | 0x1080_0000 => {
+            Some(MTLPixelFormat::RGBA16Float)
+        }
         _ => None,
     }
 }
@@ -495,6 +498,9 @@ fn blend_func(
             ));
         }
     };
+    if matches!(func, 4 | 5) {
+        return Some((op, MTLBlendFactor::One, MTLBlendFactor::One));
+    }
     Some((op, blend_factor(src)?, blend_factor(dst)?))
 }
 
@@ -602,9 +608,10 @@ impl Data<'_> {
     }
 }
 
-/// Fill a texture with zeros.
+/// Fill a texture with `(0, 0, 0, alpha)`.
 fn black(
     texture: &ProtocolObject<dyn MTLTexture>,
+    alpha: f64,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
 ) -> Result<(), String> {
     counted(2);
@@ -617,7 +624,7 @@ fn black(
         red: 0.0,
         green: 0.0,
         blue: 0.0,
-        alpha: 0.0,
+        alpha,
     });
     color.setStoreAction(MTLStoreAction::Store);
     commands
@@ -920,6 +927,7 @@ impl Renderer {
             t.min_filter != 0,
             t.mag_filter != 0,
             t.mip_filter,
+            t.min_filter == 3,
             t.u_addr,
             t.v_addr,
         );
@@ -936,18 +944,20 @@ impl Renderer {
         };
         d.setMinFilter(filter(key.0));
         d.setMagFilter(filter(key.1));
-        d.setMipFilter(match key.2 {
-            1 => MTLSamplerMipFilter::Nearest,
-            2 => MTLSamplerMipFilter::Linear,
-            _ => MTLSamplerMipFilter::NotMipmapped,
+        d.setMipFilter(if key.2 == 0 {
+            MTLSamplerMipFilter::NotMipmapped
+        } else if key.3 {
+            MTLSamplerMipFilter::Nearest
+        } else {
+            MTLSamplerMipFilter::Linear
         });
         let wrap = |mode| match mode {
             0 => MTLSamplerAddressMode::Repeat,
             1 => MTLSamplerAddressMode::MirrorRepeat,
             _ => MTLSamplerAddressMode::ClampToEdge,
         };
-        d.setSAddressMode(wrap(key.3));
-        d.setTAddressMode(wrap(key.4));
+        d.setSAddressMode(wrap(key.4));
+        d.setTAddressMode(wrap(key.5));
         let s = self
             .device
             .newSamplerStateWithDescriptor(&d)
@@ -1227,6 +1237,7 @@ impl Renderer {
         now: u64,
     ) -> Result<Tex, String> {
         let two = t.format >> 24 == texture::YUV420P2;
+        let yvu = ((t.format >> 12) & 1) != 0;
         let (w, h) = (t.width, t.height);
         let h_aligned = h.next_multiple_of(2);
         let stride = if t.stride != 0 {
@@ -1234,6 +1245,9 @@ impl Renderer {
         } else {
             w.next_multiple_of(8)
         } as usize;
+        if stride < w as usize {
+            return Err("YUV texture data truncated".into());
+        }
         let luma_len = stride * h_aligned as usize;
         let chroma_len = (if two { stride } else { stride / 2 }) * (h_aligned / 2) as usize;
         let total = if two {
@@ -1267,15 +1281,15 @@ impl Renderer {
             Ok(())
         };
         for ring in 0..IN_FLIGHT {
-            if let Some(slot) = self.yuv_slots.get_mut(&(ring, t.data, w, h, two))
-                && slot.last_hash == hash
+            if let Some(slot) = self.yuv_slots.get_mut(&(ring, t.data, w, h, t.format, stride as u32))
+                && slot.last_hash == Some(hash)
             {
                 slot.used = now;
                 return Ok(slot.out.clone());
             }
         }
         let ring = self.frame % IN_FLIGHT;
-        let slot_key = (ring, t.data, w, h, two);
+        let slot_key = (ring, t.data, w, h, t.format, stride as u32);
         if !self.yuv_slots.contains_key(&slot_key) {
             if self.yuv_slots.len() >= 8 * IN_FLIGHT
                 && let Some(oldest) = self
@@ -1333,19 +1347,26 @@ impl Renderer {
                     first,
                     second,
                     out,
-                    last_hash: 0,
+                    last_hash: None,
                     used: now,
                 },
             );
         }
-        let variant = ((t.format >> 13) & 1) as usize + if !two { 2 } else { 0 };
+        let csc1 = ((t.format >> 13) & 1) as usize;
+        let variant = if !two {
+            2 + csc1
+        } else if yvu {
+            4 + csc1
+        } else {
+            csc1
+        };
         let pipeline = self.yuv_pipeline(variant)?;
         let (luma, first, second, out) = {
             let slot = self
                 .yuv_slots
                 .get_mut(&slot_key)
                 .ok_or("missing yuv slot")?;
-            slot.last_hash = hash;
+            slot.last_hash = Some(hash);
             slot.used = now;
             (
                 slot.luma.clone(),
@@ -1355,9 +1376,18 @@ impl Renderer {
             )
         };
         upload(&luma, 0, w, h_aligned, stride, luma_len)?;
-        upload(&first, luma_len, cw, ch, if two { stride } else { stride / 2 }, chroma_len)?;
-        if let Some(sec) = &second {
-            upload(sec, luma_len + chroma_len, cw, ch, stride / 2, chroma_len)?;
+        if two {
+            upload(&first, luma_len, cw, ch, stride, chroma_len)?;
+        } else {
+            let (first_at, second_at) = if yvu {
+                (luma_len + chroma_len, luma_len)
+            } else {
+                (luma_len, luma_len + chroma_len)
+            };
+            upload(&first, first_at, cw, ch, stride / 2, chroma_len)?;
+            if let Some(sec) = &second {
+                upload(sec, second_at, cw, ch, stride / 2, chroma_len)?;
+            }
         }
         let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
         let pass = MTLRenderPassDescriptor::new();
@@ -1433,8 +1463,18 @@ fragment float4 fyuv601_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
 fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> u [[texture(1)]], texture2d<float> v [[texture(2)]]) {
   constexpr sampler s(filter::linear, address::clamp_to_edge);
   return rgb709(luma(y.sample(s, in.t).r), u.sample(s, in.t).r - 128.0 / 255.0, v.sample(s, in.t).r - 128.0 / 255.0);
+}
+fragment float4 fyvu601(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> uv [[texture(1)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float2 c = uv.sample(s, in.t).rg - 128.0 / 255.0;
+  return rgb601(luma(y.sample(s, in.t).r), c.g, c.r);
+}
+fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> uv [[texture(1)]]) {
+  constexpr sampler s(filter::linear, address::clamp_to_edge);
+  float2 c = uv.sample(s, in.t).rg - 128.0 / 255.0;
+  return rgb709(luma(y.sample(s, in.t).r), c.g, c.r);
 }";
-        let entry = ["fyuv601", "fyuv709", "fyuv601_3p", "fyuv709_3p"][variant];
+        let entry = ["fyuv601", "fyuv709", "fyuv601_3p", "fyuv709_3p", "fyvu601", "fyvu709"][variant];
         let d = MTLRenderPipelineDescriptor::new();
         let (vertex, fragment) = (self.compile(SOURCE, "vyuv")?, self.compile(SOURCE, entry)?);
         d.setVertexFunction(Some(&vertex));
@@ -1460,6 +1500,9 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
         copied: &mut HashMap<(u32, u32, u32), Tex>,
     ) -> Result<Tex, String> {
+        if !texture::can_be_color_surface(t) {
+            return self.uploaded(t, data);
+        }
         if !self.surfaces.contains_key(&t.data)
             && let Some(old) = self.rescaled.get(&t.data)
         {
@@ -1494,7 +1537,12 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
                     MTLStorageMode::Private,
                 )?;
                 // The copy may be larger than the surface.
-                black(&c, commands)?;
+                let clear_alpha = if divax_engine::stream::is_rgb_only_surface(desc.format) {
+                    1.0
+                } else {
+                    0.0
+                };
+                black(&c, clear_alpha, commands)?;
                 self.copies.insert(full, c.clone());
                 (c, true)
             }
@@ -1511,7 +1559,12 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
         };
         self.stale.insert(full, None);
         if !created && [x0, y0, x1, y1] == EVERYWHERE && (width < copy.width() || height < copy.height()) {
-            black(&copy, commands)?;
+            let clear_alpha = if divax_engine::stream::is_rgb_only_surface(desc.format) {
+                1.0
+            } else {
+                0.0
+            };
+            black(&copy, clear_alpha, commands)?;
         }
         let (x1, y1) = (x1.min(width), y1.min(height));
         if x0 >= x1 || y0 >= y1 {
@@ -2170,6 +2223,7 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
             if depth {
                 d.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
             }
+            let rgb_only = divax_engine::stream::is_rgb_only_surface(format);
             if let Some(b) = blend {
                 let mut mask = MTLColorWriteMask::empty();
                 for (bit, channel) in [
@@ -2181,6 +2235,9 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
                     if b.color_mask & bit != 0 {
                         mask |= channel;
                     }
+                }
+                if rgb_only {
+                    mask.remove(MTLColorWriteMask::Alpha);
                 }
                 c.setWriteMask(mask);
                 let none = || "blend factor".to_string();
@@ -2195,6 +2252,10 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
                 c.setSourceAlphaBlendFactor(s);
                 c.setDestinationAlphaBlendFactor(dst);
                 c.setBlendingEnabled(true);
+            } else if rgb_only {
+                c.setWriteMask(
+                    MTLColorWriteMask::Red | MTLColorWriteMask::Green | MTLColorWriteMask::Blue,
+                );
             }
             device
                 .newRenderPipelineStateWithDescriptor_error(&d)
@@ -2415,6 +2476,7 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
                 bottom = bottom.min(y1.saturating_add(1));
             }
             (0, _) => {}
+            (0x4000_0000, _) => return Ok(None),
             (mode, _) => return Err(format!("region clip mode 0x{mode:x}")),
         }
         if left >= right || top >= bottom || draw.index_count < 3 {
@@ -2476,19 +2538,9 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
             };
         let (vertex_sa, vertex_uniforms) = attributes(&vs, draw.vertex_uniforms)?;
         let (fragment_sa, fragment_uniforms) = attributes(&fs, draw.fragment_uniforms)?;
-        let mut stream_mask = 0u16;
-        let mut extra_streams = BTreeSet::new();
-        for a in vp.attributes.iter() {
-            let s = u32::from(a.stream);
-            if s < 16 {
-                stream_mask |= 1u16 << s;
-            } else {
-                extra_streams.insert(s);
-            }
-        }
-        let mut streams =
-            Vec::with_capacity(stream_mask.count_ones() as usize + extra_streams.len());
-        let mut attach_stream = |stream: u32| -> Result<(), String> {
+        let mut streams = Vec::with_capacity(vertex.info.streams.len());
+        for &stream in &vertex.info.streams {
+            let stream = u32::from(stream);
             let address = draw
                 .vertex_streams
                 .iter()
@@ -2497,15 +2549,6 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
                 .ok_or("stream not bound")?;
             let (b, at) = self.blob(data, address, 1, "vertex")?;
             streams.push((stream, b, at));
-            Ok(())
-        };
-        while stream_mask != 0 {
-            let s = stream_mask.trailing_zeros();
-            attach_stream(s)?;
-            stream_mask &= stream_mask - 1;
-        }
-        for s in extra_streams {
-            attach_stream(s)?;
         }
         let depth = if scene.depth.is_some() {
             let key = (draw.state.depth_func, draw.state.depth_write);
@@ -2599,7 +2642,14 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
                 if (old.desc.width, old.desc.height, old.desc.format)
                     == (desc.width, desc.height, desc.format)
                     && self.stretch(&old.texture, &texture, commands).is_ok() => {}
-            _ => black(&texture, commands)?,
+            _ => {
+                let clear_alpha = if divax_engine::stream::is_rgb_only_surface(desc.format) {
+                    1.0
+                } else {
+                    0.0
+                };
+                black(&texture, clear_alpha, commands)?;
+            }
         }
         self.touched(desc.data, EVERYWHERE);
         let made = Target {
@@ -2939,7 +2989,7 @@ fragment float4 fyuv709_3p(O in [[stage_in]], texture2d<float> y [[texture(0)]],
             .or_else(|| self.rescaled.get(&address))
             .ok_or("no surface")?;
         let (w, h) = (s.texture.width() as u32, s.texture.height() as u32);
-        let half = s.desc.format != 0;
+        let half = s.texture.pixelFormat() == MTLPixelFormat::RGBA16Float;
         let row = w as usize * if half { 8 } else { 4 };
         let buffer = self
             .device
@@ -3293,5 +3343,7 @@ impl Renderer {
     pub fn forget_surfaces(&mut self) {
         self.surfaces.clear();
         self.rescaled.clear();
+        self.copies.clear();
+        self.stale.clear();
     }
 }
