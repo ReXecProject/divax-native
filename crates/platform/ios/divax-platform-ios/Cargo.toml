@@ -1,0 +1,12 @@
+[package]
+name = "divax-platform-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "iOS platform services for DivaX Native's boot layer: mach clock, QoS thread policy, file advice, UIScreen display."
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = "0.3"

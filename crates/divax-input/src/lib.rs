@@ -68,6 +68,8 @@ pub fn controllers(layout: GamepadLayout) -> Vec<Controller> {
 
 #[cfg(target_os = "macos")]
 use divax_input_macos as os;
+#[cfg(target_os = "ios")]
+use divax_input_ios as os;
 #[cfg(target_os = "linux")]
 use divax_input_linux as os;
 #[cfg(target_os = "android")]

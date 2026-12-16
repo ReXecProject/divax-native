@@ -2,6 +2,7 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSColor, NSView};
 use objc2_core_foundation::CGSize;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLPixelFormat};
@@ -66,7 +67,8 @@ impl WindowLayer {
     /// Back the window's content view with a Metal layer.
     ///
     /// # Safety
-    /// `view` must be a live `NSView`, and this the main thread.
+    /// `view` must be a live `NSView` on macOS or `UIView` on iOS, and this the main thread.
+    #[cfg(target_os = "macos")]
     pub unsafe fn attach(view: NonNull<c_void>) -> Option<Self> {
         let device = MTLCreateSystemDefaultDevice()?;
         let layer = CAMetalLayer::new();
@@ -92,6 +94,57 @@ impl WindowLayer {
         Some(Self(layer))
     }
 
+    /// Back a UIKit `UIView` with a `CAMetalLayer` (reusing the view's own layer when its
+    /// `+layerClass` is already `CAMetalLayer`).
+    ///
+    /// # Safety
+    /// `view` must be a live `UIView` on the main thread.
+    #[cfg(target_os = "ios")]
+    pub unsafe fn attach(view: NonNull<c_void>) -> Option<Self> {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2::ClassType;
+        use objc2_core_foundation::CGRect;
+        let device = MTLCreateSystemDefaultDevice()?;
+        let ui_view = view.cast::<AnyObject>().as_ptr();
+        // SAFETY: the caller provides a live `UIView` on the main thread.
+        let view_layer: *mut AnyObject = unsafe { msg_send![ui_view, layer] };
+        let is_metal_layer: Bool = if view_layer.is_null() {
+            Bool::NO
+        } else {
+            unsafe { msg_send![view_layer, isKindOfClass: CAMetalLayer::class()] }
+        };
+        let layer = if is_metal_layer.as_bool() {
+            // SAFETY: checked `isKindOfClass:` against `CAMetalLayer`.
+            unsafe { Retained::retain(view_layer.cast::<CAMetalLayer>()) }?
+        } else {
+            let made = CAMetalLayer::new();
+            let bounds: CGRect = unsafe { msg_send![ui_view, bounds] };
+            made.setFrame(bounds);
+            if !view_layer.is_null() {
+                unsafe {
+                    let _: () = msg_send![view_layer, addSublayer: &*made];
+                }
+            }
+            made
+        };
+        layer.setDevice(Some(&device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setFramebufferOnly(true);
+        layer.setOpaque(true);
+        layer.setMaximumDrawableCount(2);
+        if let Some(screen_cls) = AnyClass::get(c"UIScreen") {
+            let screen: *mut AnyObject = unsafe { msg_send![screen_cls, mainScreen] };
+            if !screen.is_null() {
+                let scale: f64 = unsafe { msg_send![screen, nativeScale] };
+                if scale > 0.0 {
+                    layer.setContentsScale(scale);
+                }
+            }
+        }
+        Some(Self(layer))
+    }
+
     /// Update the layer's Retina backing scale factor.
     pub fn set_scale_factor(&self, scale: f64) {
         if scale > 0.0 {
@@ -110,7 +163,10 @@ impl WindowLayer {
 
     /// Enable or disable vertical sync on the Metal drawable layer.
     pub fn set_vsync(&self, on: bool) {
+        #[cfg(target_os = "macos")]
         self.0.setDisplaySyncEnabled(on);
+        #[cfg(not(target_os = "macos"))]
+        let _ = on;
         // Triple-buffered drawables under vsync prevent phase-drift halving to 30 fps.
         self.0.setMaximumDrawableCount(if on { 3 } else { 2 });
     }
@@ -128,6 +184,7 @@ impl WindowLayer {
 /// Ask macOS not to slow the process down while its window is in the background (the game keeps
 /// its own time with timers, which App Nap would stretch), and not to put the display to sleep
 /// while it runs. For the life of the process.
+#[cfg(target_os = "macos")]
 pub fn stay_awake() {
     use objc2_foundation::{NSActivityOptions, NSProcessInfo, ns_string};
     let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
@@ -139,4 +196,19 @@ pub fn stay_awake() {
         ns_string!("game running"),
     );
     std::mem::forget(activity);
+}
+
+#[cfg(target_os = "ios")]
+pub fn stay_awake() {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    if let Some(cls) = AnyClass::get(c"UIApplication") {
+        // SAFETY: `sharedApplication` returns the singleton `UIApplication` or null.
+        unsafe {
+            let app: *mut AnyObject = msg_send![cls, sharedApplication];
+            if !app.is_null() {
+                let _: () = msg_send![app, setIdleTimerDisabled: Bool::YES];
+            }
+        }
+    }
 }

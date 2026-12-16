@@ -1,0 +1,28 @@
+[package]
+name = "divax-ios-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "iOS native UIKit + Metal game host for DivaX Native (iOS 15 through iOS 27)."
+
+[dependencies]
+divax-input-core.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+divax-cli = { workspace = true, features = ["game-divax"] }
+divax-core.workspace = true
+divax-boot.workspace = true
+divax-gpu.workspace = true
+divax-input.workspace = true
+divax-native.workspace = true
+divax-platform.workspace = true
+divax-rt.workspace = true
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-quartz-core = "0.3"
+raw-window-handle = "0.6"
+libc = "0.2"
+ab_glyph = "0.2"

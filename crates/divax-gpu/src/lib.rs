@@ -15,7 +15,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 pub use divax_engine::Overlay;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use divax_metal::{Outcome, Renderer, WindowLayer, on_presented, present_latency, stay_awake};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use divax_vulkan::{Outcome, Renderer, WindowLayer, frame_stats, on_presented, present_latency, stay_awake};
@@ -28,9 +28,9 @@ pub use divax_d3d12::{
 
 #[cfg(not(windows))]
 pub fn reset_context() {}
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", windows)))]
 mod other;
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", windows)))]
 pub use other::{Outcome, Renderer, WindowLayer, on_presented, present_latency, stay_awake};
 
 /// The last frame's waits in ms, where the backend measures them: for the GPU to finish a frame
@@ -47,7 +47,7 @@ pub fn last_waits() -> Option<(f32, f32)> {
 }
 
 /// The name of the GPU API in use, for messages.
-pub const API: &str = if cfg!(target_os = "macos") {
+pub const API: &str = if cfg!(any(target_os = "macos", target_os = "ios")) {
     "Metal"
 } else if cfg!(any(target_os = "linux", target_os = "android")) {
     "Vulkan"
@@ -75,7 +75,13 @@ pub fn api_name() -> &'static str {
 }
 
 /// Whether this platform has a GPU renderer at all.
-pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux", target_os = "android", windows));
+pub const AVAILABLE: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    windows
+));
 
 
 /// Draw into `window`.
@@ -93,7 +99,17 @@ pub unsafe fn attach(window: &(impl HasWindowHandle + HasDisplayHandle)) -> Resu
         // SAFETY: the caller keeps the window (and so its view) alive, on the main thread.
         unsafe { WindowLayer::attach(handle.ns_view) }.ok_or_else(|| "no Metal device".into())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = window.display_handle();
+        let handle = window.window_handle().map_err(|e| e.to_string())?;
+        let raw_window_handle::RawWindowHandle::UiKit(handle) = handle.as_raw() else {
+            return Err("not a UIKit window".into());
+        };
+        // SAFETY: the caller keeps the window (and so its view) alive, on the main thread.
+        unsafe { WindowLayer::attach(handle.ui_view) }.ok_or_else(|| "no Metal device".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         // SAFETY: the caller keeps the window alive.
         unsafe { WindowLayer::attach(window) }

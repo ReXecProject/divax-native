@@ -15,10 +15,12 @@ name = "divaxctl"
 path = "src/main.rs"
 
 [features]
-default = ["android-package", "windows-package", "xbone-package", "game-divax"]
+default = ["android-package", "ios-package", "windows-package", "xbone-package", "game-divax"]
 # `divaxctl install --android`: the APK writer (its own crate under `crates/platform/android`).
 # The games themselves build without the packaging crates.
 android-package = ["dep:divax-android-package"]
+# `divaxctl install --ios`: the iOS IPA builder (`crates/platform/ios`).
+ios-package = ["dep:divax-ios-package"]
 # `divaxctl install --xbone`: the Xbox One UWP MSIX builder & signer (`crates/platform/xbox`).
 xbone-package = ["dep:divax-xbone-package"]
 # `divaxctl install --windows`: cross-build a Windows .exe (`crates/platform/windows`).
@@ -47,19 +49,20 @@ toml.workspace = true
 png = "0.18"
 # Platform packaging, each in its own crate under `crates/platform/`.
 divax-android-package = { workspace = true, optional = true }
+divax-ios-package = { workspace = true, optional = true }
 divax-windows-package = { workspace = true, optional = true }
 divax-xbone-package = { workspace = true, optional = true }
 
 # Desktop & Android windowing (`winit` / `softbuffer`). Excluded on Xbox One UWP so desktop Win32
 # DLLs (`user32`, `gdi32`, `shell32`, `dwmapi`) are never linked into the AppContainer binary.
-[target.'cfg(not(target_vendor = "uwp"))'.dependencies]
+[target.'cfg(not(any(target_vendor = "uwp", target_os = "ios")))'.dependencies]
 winit.workspace = true
 softbuffer.workspace = true
 
 # Assembly SHA-2 wherever a GNU-style assembler is the C compiler (Linux, macOS, Android).
 # MSVC's cl.exe cannot assemble sha2-asm's .S files (D9024/D9027 -> LNK1181), which broke
-# scripts/bundle-windows.ps1 outright; there the portable backend is used instead.
-[target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
+# scripts/bundle-windows.ps1 outright; iOS uses pure-Rust SHA-2 without `cc`/Xcode SDK at check time.
+[target.'cfg(not(any(all(windows, target_env = "msvc"), target_os = "ios")))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

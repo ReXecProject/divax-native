@@ -337,6 +337,14 @@ fn main() -> Result<(), slint::PlatformError> {
             start_install(&ui, &launcher, build);
         }
     });
+    ui.on_build_ios({
+        let weak = ui.as_weak();
+        let launcher = launcher.clone();
+        move || {
+            let ui = weak.unwrap();
+            start_install(&ui, &launcher, Build::Ios);
+        }
+    });
     ui.on_build_xbone({
         let weak = ui.as_weak();
         let launcher = launcher.clone();
@@ -978,6 +986,7 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
         });
     ui.set_installed(selected_install.is_some());
     ui.set_android_apk_path(SharedString::new());
+    ui.set_ios_ipa_path(SharedString::new());
     ui.set_xbone_msix_path(SharedString::new());
     ui.set_windows_bundle_path(SharedString::new());
     if let Some(install) = selected_install {
@@ -1009,6 +1018,18 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
             .join(format!("divax.game.{}.apk", i.title_id.to_lowercase()));
         if apk.is_file() {
             ui.set_android_apk_path(home_relative(&apk).into());
+        }
+        let ios_bundle = match selected {
+            GameId::DivaX => "DivaX",
+            GameId::DivaF2nd => "DivaF2nd",
+            GameId::DivaF => "DivaF",
+        };
+        let ipa = layout
+            .workspace
+            .join("ios")
+            .join(format!("{ios_bundle}.ipa"));
+        if ipa.is_file() {
+            ui.set_ios_ipa_path(home_relative(&ipa).into());
         }
         let msix = layout
             .workspace
@@ -1357,6 +1378,8 @@ enum Build {
     Rebuild,
     /// Build the installed game as a signed arm64 Android APK.
     Android,
+    /// Build the installed game as a native arm64 iOS IPA (iOS 15–27, Metal + pre-shader cache).
+    Ios,
     /// Build a signed Xbox One UWP `.msix` package (game files and DXBC always inside).
     Xbone,
     /// Build the installed game as a Windows `.exe` bundle folder.
@@ -1366,6 +1389,7 @@ enum Build {
 fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     let rebuild = build != Build::Install;
     let android = build == Build::Android;
+    let ios = build == Build::Ios;
     let xbone = build == Build::Xbone;
     let windows = build == Build::Windows;
     let Some(ctl) = divaxctl() else {
@@ -1378,6 +1402,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     command.args(["install", "--game", game.spec().slug]);
     if android {
         command.arg("--android");
+    } else if ios {
+        command.arg("--ios");
     } else if xbone {
         command.arg("--xbone");
     } else if windows {
@@ -1395,7 +1421,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     }
     // Where the game lives (or goes): the configured install folder, or the detected external
     // location for an existing installation.
-    if !android && !xbone && !windows {
+    if !android && !ios && !xbone && !windows {
         let install_root = if rebuild {
             launcher
                 .install(game)
@@ -1447,6 +1473,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     ui.set_install_message(
         if android {
             "Building for Android…"
+        } else if ios {
+            "Building for iOS…"
         } else if xbone {
             "Building Xbox One UWP MSIX…"
         } else if windows {
@@ -1484,6 +1512,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
         let mut details = vec![String::new(); game::INSTALL_STAGES.len()];
         let mut error = None;
         let mut apk_path: Option<String> = None;
+        let mut ipa_path: Option<String> = None;
         let mut msix_path: Option<String> = None;
         let mut windows_path: Option<String> = None;
         let mut done = false;
@@ -1527,6 +1556,12 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                 apk_path = Some(shown.clone());
                 post(&weak, move |ui| {
                     ui.set_android_apk_path(shown.into());
+                });
+            } else if let Some(path) = line.strip_prefix("@ipa ") {
+                let shown = home_relative(Path::new(path.trim()));
+                ipa_path = Some(shown.clone());
+                post(&weak, move |ui| {
+                    ui.set_ios_ipa_path(shown.into());
                 });
             } else if let Some(path) = line.strip_prefix("@msix ") {
                 let shown = home_relative(Path::new(path.trim()));
@@ -1578,6 +1613,11 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                             Some(p) => format!("APK ready: {p}"),
                             None => "APK ready.".to_string(),
                         }
+                    } else if ios {
+                        match &ipa_path {
+                            Some(p) => format!("iOS IPA ready: {p}"),
+                            None => "iOS IPA ready.".to_string(),
+                        }
                     } else if xbone {
                         match &msix_path {
                             Some(p) => format!("Signed Xbox One MSIX ready: {p}"),
@@ -1597,6 +1637,8 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                         ui,
                         if android {
                             "APK built. Click Open next to APK to view it.".to_string()
+                        } else if ios {
+                            "iOS IPA built. Click Open next to IPA to view or sideload it.".to_string()
                         } else if xbone {
                             "Signed Xbox One UWP MSIX built. Click Open next to MSIX to deploy to Xbox Dev Mode.".to_string()
                         } else if windows {
@@ -1605,7 +1647,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                             "Installation complete. Press Play to start.".to_string()
                         },
                     );
-                    if !android && !xbone && !windows {
+                    if !android && !ios && !xbone && !windows {
                         ui.set_page(0);
                     }
                 }

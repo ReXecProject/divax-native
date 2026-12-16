@@ -1,0 +1,635 @@
+//! Native UIKit + Metal runtime host on iOS (iOS 15 – iOS 27, iPhone 7 – iPhone 18 Pro).
+
+use divax_cli::window::{self, Target, WindowOptions};
+use divax_input_core::touch_controls::{Action, Controls};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{ClassType, msg_send, sel};
+use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_foundation::NSString;
+use objc2_quartz_core::CAMetalLayer;
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WindowHandle,
+};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[link(name = "UIKit", kind = "framework")]
+unsafe extern "C" {
+    fn UIApplicationMain(
+        argc: c_int,
+        argv: *const *const c_char,
+        principal_class_name: *const c_void,
+        delegate_class_name: *const c_void,
+    ) -> c_int;
+}
+
+static OVERLAY: Mutex<Option<std::sync::Arc<divax_gpu::Overlay>>> = Mutex::new(None);
+static LAUNCH: Mutex<Option<LaunchArgs>> = Mutex::new(None);
+static RUNTIME: OnceLock<Mutex<TouchRuntime>> = OnceLock::new();
+
+struct LaunchArgs {
+    options: WindowOptions,
+    deadzone: f32,
+    gamepad_layout: divax_core::GamepadLayout,
+    mapping: divax_cli::gamepad::Mapping,
+    rumble: Option<f32>,
+    guest: Box<dyn FnOnce() -> u8 + Send>,
+}
+
+struct TouchRuntime {
+    tell: Sender<Target>,
+    screen: (u32, u32),
+    controls: Option<Controls>,
+    show_controls: bool,
+    pad_active: bool,
+    held: Vec<Action>,
+    panel_anchor: Option<(f32, f32)>,
+    panel_pulse: Option<Instant>,
+    skipping: bool,
+    window: *mut AnyObject,
+}
+
+// SAFETY: accessed only behind `RUNTIME` mutex; UIKit `window` pointer is retained for app life.
+unsafe impl Send for TouchRuntime {}
+
+impl TouchRuntime {
+    fn draw_controls(controls: &Controls) {
+        let (width, height, pixels) = controls.picture();
+        set_overlay(Some(divax_gpu::Overlay {
+            width,
+            height,
+            pixels,
+        }));
+    }
+
+    fn layout_controls(&mut self) {
+        let (w, h) = self.screen;
+        if !self.show_controls || w == 0 || h == 0 {
+            self.controls = None;
+            set_overlay(None);
+            return;
+        }
+        if self.controls.as_ref().is_some_and(|c| c.size() == (w, h)) {
+            return;
+        }
+        let controls = Controls::new(w, h);
+        if !self.pad_active {
+            Self::draw_controls(&controls);
+        }
+        self.controls = Some(controls);
+    }
+
+    fn fingers(&mut self, points: &[(f32, f32)]) {
+        use divax_boot::devices;
+        if self.pad_active && !points.is_empty() {
+            self.pad_active = false;
+            if let Some(c) = &self.controls {
+                Self::draw_controls(c);
+            }
+            return;
+        }
+        let (actions, free) = match self.controls.as_mut() {
+            Some(c) => c.touch(points),
+            None => (Vec::new(), points.to_vec()),
+        };
+        for gone in self.held.iter().filter(|a| !actions.contains(a)) {
+            match gone {
+                Action::Button(name) => devices::press_button(name, false),
+                Action::Star => devices::set_star_input(false, false),
+            }
+        }
+        let mut buzz = Vec::new();
+        for new in actions.iter().filter(|a| !self.held.contains(a)) {
+            buzz.push(match new {
+                Action::Button(name) => divax_cli::gamepad::Touched::Button(name),
+                Action::Star => divax_cli::gamepad::Touched::Star,
+            });
+            match new {
+                Action::Button(name) => devices::press_button(name, true),
+                Action::Star => devices::set_star_input(false, true),
+            }
+        }
+        self.held = actions;
+        if let Some(&(x, y)) = free.first() {
+            let now = Instant::now();
+            match self.panel_anchor {
+                None => {
+                    buzz.push(divax_cli::gamepad::Touched::Panel);
+                    self.panel_anchor = Some((x, y));
+                    self.panel_pulse = Some(now);
+                }
+                Some((ax, ay)) => {
+                    let step = (self.screen.0.min(self.screen.1) as f32 * 0.08).max(40.0);
+                    let moved = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
+                    let ready = self
+                        .panel_pulse
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(90));
+                    if moved >= step && ready {
+                        buzz.push(divax_cli::gamepad::Touched::Panel);
+                        self.panel_anchor = Some((x, y));
+                        self.panel_pulse = Some(now);
+                    }
+                }
+            }
+        } else {
+            self.panel_anchor = None;
+        }
+        divax_cli::gamepad::touched_many(&buzz);
+        let skip = !free.is_empty() && (self.skipping || divax_boot::video::playing());
+        if skip != self.skipping {
+            self.skipping = skip;
+            devices::press_button("start", skip);
+            devices::press_button("cross", skip);
+        }
+        match free.first() {
+            Some(&(x, y)) => {
+                let (vx, vy) =
+                    window::pointer_to_vita((f64::from(x), f64::from(y)), self.screen);
+                devices::set_mouse_touch(free.len().min(2) as u8, vx, vy);
+            }
+            None => devices::set_mouse_touch(0, 0, 0),
+        }
+        if let Some(c) = self.controls.as_mut()
+            && c.set_pressed(&self.held)
+            && !self.pad_active
+        {
+            Self::draw_controls(c);
+        }
+    }
+}
+
+pub(crate) fn overlay() -> Option<std::sync::Arc<divax_gpu::Overlay>> {
+    OVERLAY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_overlay(overlay: Option<divax_gpu::Overlay>) {
+    *OVERLAY.lock().unwrap_or_else(|e| e.into_inner()) = overlay.map(std::sync::Arc::new);
+}
+
+fn loading_picture(width: u32, height: u32, done: usize, all: usize) -> Vec<u8> {
+    let (detail, note, progress) = if all == 0 {
+        (
+            "Loading Metal pipelines",
+            "On-device cache makes subsequent starts instant",
+            None,
+        )
+    } else {
+        (
+            "Warming Metal shaders for this GPU",
+            "Cached cleanly on-device for instant cold boots",
+            Some((done, all)),
+        )
+    };
+    crate::loading::picture(
+        width,
+        height,
+        &crate::loading::Loading {
+            title: "Preparing graphics",
+            detail,
+            note,
+            progress,
+        },
+    )
+}
+
+struct UiViewSurface(NonNull<c_void>);
+
+impl HasWindowHandle for UiViewSurface {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let raw = RawWindowHandle::UiKit(UiKitWindowHandle::new(self.0));
+        // SAFETY: `self.0` points to the live `DivaMetalView` kept by `UIWindow`.
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+}
+
+impl HasDisplayHandle for UiViewSurface {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let raw = RawDisplayHandle::UiKit(UiKitDisplayHandle::new());
+        // SAFETY: `UiKitDisplayHandle` is empty.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
+    }
+}
+
+fn bundle_dir() -> Option<PathBuf> {
+    let cls = AnyClass::get(c"NSBundle")?;
+    // SAFETY: reads `[[NSBundle mainBundle] resourcePath]`.
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![cls, mainBundle];
+        if bundle.is_null() {
+            return None;
+        }
+        let path_obj: *mut AnyObject = msg_send![bundle, resourcePath];
+        if path_obj.is_null() {
+            return None;
+        }
+        let cstr: *const c_char = msg_send![path_obj, UTF8String];
+        (!cstr.is_null()).then(|| PathBuf::from(CStr::from_ptr(cstr).to_string_lossy().into_owned()))
+    }
+}
+
+fn caches_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Caches/DivaX");
+    }
+    PathBuf::from("divax-caches")
+}
+
+fn documents_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Documents/DivaX");
+    }
+    PathBuf::from("divax-data")
+}
+
+fn copy_dir_missing(src: &Path, dst: &Path) {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_missing(&from, &to);
+        } else if from.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
+fn read_env(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.starts_with("DIVAX_")
+        {
+            // SAFETY: executed once at process launch before spawning worker threads.
+            unsafe { std::env::set_var(k.trim(), v.trim()) };
+        }
+    }
+}
+
+fn run_uikit(
+    options: WindowOptions,
+    input: &divax_core::InputSettings,
+    guest: Box<dyn FnOnce() -> u8 + Send>,
+) -> ! {
+    register_classes();
+    {
+        let mut slot = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(LaunchArgs {
+            options,
+            deadzone: options.deadzone,
+            gamepad_layout: options.gamepad_layout,
+            mapping: divax_cli::gamepad::Mapping::new(&input.gamepad),
+            rumble: divax_cli::gamepad::rumble(input),
+            guest,
+        });
+    }
+    let delegate_name = NSString::from_str("DivaAppDelegate");
+    // SAFETY: invoked on the iOS main thread to start UIKit's run loop.
+    let code = unsafe {
+        UIApplicationMain(
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            (&*delegate_name as *const NSString).cast(),
+        )
+    };
+    std::process::exit(code);
+}
+
+fn register_classes() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // DivaMetalView : UIView
+        let ui_view = AnyClass::get(c"UIView").expect("UIView missing");
+        let mut view = ClassBuilder::new(c"DivaMetalView", ui_view).expect("DivaMetalView");
+        unsafe {
+            view.add_class_method(sel!(layerClass), metal_layer_class as unsafe extern "C" fn(_, _) -> _);
+            view.add_method(sel!(layoutSubviews), view_layout_subviews as unsafe extern "C" fn(_, _));
+            view.add_method(
+                sel!(touchesBegan:withEvent:),
+                view_touches as unsafe extern "C" fn(_, _, _, _),
+            );
+            view.add_method(
+                sel!(touchesMoved:withEvent:),
+                view_touches as unsafe extern "C" fn(_, _, _, _),
+            );
+            view.add_method(
+                sel!(touchesEnded:withEvent:),
+                view_touches as unsafe extern "C" fn(_, _, _, _),
+            );
+            view.add_method(
+                sel!(touchesCancelled:withEvent:),
+                view_touches as unsafe extern "C" fn(_, _, _, _),
+            );
+        }
+        view.register();
+
+        // DivaViewController : UIViewController
+        let ui_vc = AnyClass::get(c"UIViewController").expect("UIViewController missing");
+        let mut vc = ClassBuilder::new(c"DivaViewController", ui_vc).expect("DivaViewController");
+        unsafe {
+            vc.add_method(sel!(prefersStatusBarHidden), vc_yes as unsafe extern "C" fn(_, _) -> _);
+            vc.add_method(
+                sel!(prefersHomeIndicatorAutoHidden),
+                vc_yes as unsafe extern "C" fn(_, _) -> _,
+            );
+            vc.add_method(
+                sel!(supportedInterfaceOrientations),
+                vc_landscape_mask as unsafe extern "C" fn(_, _) -> _,
+            );
+            vc.add_method(
+                sel!(preferredScreenEdgesDeferringSystemGestures),
+                vc_all_edges as unsafe extern "C" fn(_, _) -> _,
+            );
+        }
+        vc.register();
+
+        // DivaAppDelegate : UIResponder
+        let ui_resp = AnyClass::get(c"UIResponder").expect("UIResponder missing");
+        let mut app = ClassBuilder::new(c"DivaAppDelegate", ui_resp).expect("DivaAppDelegate");
+        unsafe {
+            app.add_method(
+                sel!(application:didFinishLaunchingWithOptions:),
+                app_did_finish_launching as unsafe extern "C" fn(_, _, _, _) -> _,
+            );
+            app.add_method(
+                sel!(applicationWillResignActive:),
+                app_will_resign_active as unsafe extern "C" fn(_, _, _),
+            );
+            app.add_method(
+                sel!(applicationDidBecomeActive:),
+                app_did_become_active as unsafe extern "C" fn(_, _, _),
+            );
+        }
+        app.register();
+    });
+}
+
+unsafe extern "C" fn metal_layer_class(_cls: &AnyClass, _cmd: Sel) -> *const AnyClass {
+    CAMetalLayer::class()
+}
+
+unsafe extern "C" fn vc_yes(_this: &AnyObject, _cmd: Sel) -> Bool {
+    Bool::YES
+}
+
+unsafe extern "C" fn vc_landscape_mask(_this: &AnyObject, _cmd: Sel) -> usize {
+    // UIInterfaceOrientationMaskLandscape = LandscapeLeft (1<<4) | LandscapeRight (1<<3)
+    (1 << 3) | (1 << 4)
+}
+
+unsafe extern "C" fn vc_all_edges(_this: &AnyObject, _cmd: Sel) -> usize {
+    15 // UIRectEdgeAll
+}
+
+unsafe extern "C" fn view_layout_subviews(this: &AnyObject, _cmd: Sel) {
+    let bounds: CGRect = unsafe { msg_send![this, bounds] };
+    let scale: f64 = unsafe { msg_send![this, contentScaleFactor] };
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let w = (bounds.size.width * scale).round().max(1.0) as u32;
+    let h = (bounds.size.height * scale).round().max(1.0) as u32;
+    if let Some(rt_lock) = RUNTIME.get() {
+        let mut rt = rt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if rt.screen != (w, h) {
+            rt.screen = (w, h);
+            let _ = rt.tell.send(Target::Size(w, h));
+            rt.layout_controls();
+        }
+    }
+}
+
+unsafe extern "C" fn view_touches(
+    this: &AnyObject,
+    _cmd: Sel,
+    _touches: *mut AnyObject,
+    event: *mut AnyObject,
+) {
+    if event.is_null() {
+        return;
+    }
+    let scale: f64 = unsafe { msg_send![this, contentScaleFactor] };
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let all: *mut AnyObject = unsafe { msg_send![event, allTouches] };
+    if all.is_null() {
+        return;
+    }
+    let arr: *mut AnyObject = unsafe { msg_send![all, allObjects] };
+    let count: usize = if arr.is_null() {
+        0
+    } else {
+        unsafe { msg_send![arr, count] }
+    };
+    let mut points = Vec::with_capacity(count);
+    for i in 0..count {
+        let t: *mut AnyObject = unsafe { msg_send![arr, objectAtIndex: i] };
+        if t.is_null() {
+            continue;
+        }
+        // UITouchPhase: 0 Began, 1 Moved, 2 Stationary, 3 Ended, 4 Cancelled
+        let phase: isize = unsafe { msg_send![t, phase] };
+        if matches!(phase, 0..=2) {
+            let pt: CGPoint = unsafe { msg_send![t, locationInView: this] };
+            points.push(((pt.x * scale) as f32, (pt.y * scale) as f32));
+        }
+    }
+    if let Some(rt_lock) = RUNTIME.get() {
+        let mut rt = rt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        rt.fingers(&points);
+    }
+}
+
+unsafe extern "C" fn app_will_resign_active(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
+    divax_native::sound::set_audible(false);
+    divax_boot::devices::release_buttons();
+}
+
+unsafe extern "C" fn app_did_become_active(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
+    divax_native::sound::set_audible(true);
+}
+
+unsafe extern "C" fn app_did_finish_launching(
+    _this: &AnyObject,
+    _cmd: Sel,
+    _app: *mut AnyObject,
+    _opts: *mut AnyObject,
+) -> Bool {
+    divax_gpu::stay_awake();
+    divax_native::sound::set_audible(true);
+    let Some(launch) = LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return Bool::YES;
+    };
+    divax_cli::gamepad::spawn(
+        launch.gamepad_layout,
+        launch.deadzone,
+        launch.mapping,
+        launch.rumble,
+    );
+
+    let frames = divax_boot::capture::enable_live();
+    let (tell, target) = std::sync::mpsc::channel::<Target>();
+    let (shown_tx, _shown) = std::sync::mpsc::channel::<window::Shown>();
+
+    // Build full-screen UIWindow + DivaViewController + DivaMetalView.
+    let (view_ptr, window_ptr, width_px, height_px) = unsafe {
+        let screen_cls = AnyClass::get(c"UIScreen").expect("UIScreen");
+        let screen: *mut AnyObject = msg_send![screen_cls, mainScreen];
+        let bounds: CGRect = msg_send![screen, bounds];
+        let scale: f64 = msg_send![screen, nativeScale];
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+
+        let win_cls = AnyClass::get(c"UIWindow").expect("UIWindow");
+        let win: *mut AnyObject = msg_send![win_cls, alloc];
+        let win: *mut AnyObject = msg_send![win, initWithFrame: bounds];
+
+        let view_cls = AnyClass::get(c"DivaMetalView").expect("DivaMetalView");
+        let view: *mut AnyObject = msg_send![view_cls, alloc];
+        let view: *mut AnyObject = msg_send![view, initWithFrame: bounds];
+        let _: () = msg_send![view, setMultipleTouchEnabled: Bool::YES];
+        let _: () = msg_send![view, setContentScaleFactor: scale];
+        let color_cls = AnyClass::get(c"UIColor").expect("UIColor");
+        let black: *mut AnyObject = msg_send![color_cls, blackColor];
+        let _: () = msg_send![view, setBackgroundColor: black];
+
+        let vc_cls = AnyClass::get(c"DivaViewController").expect("DivaViewController");
+        let vc: *mut AnyObject = msg_send![vc_cls, alloc];
+        let vc: *mut AnyObject = msg_send![vc, init];
+        let _: () = msg_send![vc, setView: view];
+        let _: () = msg_send![win, setRootViewController: vc];
+        let _: () = msg_send![win, makeKeyAndVisible];
+        let _: () = msg_send![vc, release];
+        let _: () = msg_send![view, release];
+
+        let w = (bounds.size.width * scale).round().max(1.0) as u32;
+        let h = (bounds.size.height * scale).round().max(1.0) as u32;
+        (view, win, w, h)
+    };
+
+    if let Some(nn) = NonNull::new(view_ptr.cast::<c_void>()) {
+        let surface = UiViewSurface(nn);
+        if let Ok(layer) = unsafe { divax_gpu::attach(&surface) } {
+            layer.resize(width_px, height_px);
+            let _ = tell.send(Target::Size(width_px, height_px));
+            let _ = tell.send(Target::Layer(layer));
+        }
+    }
+
+    let _ = RUNTIME.set(Mutex::new(TouchRuntime {
+        tell,
+        screen: (width_px, height_px),
+        controls: None,
+        show_controls: std::env::var_os("DIVAX_TOUCH_CONTROLS").is_none_or(|v| v != "0"),
+        pad_active: false,
+        held: Vec::new(),
+        panel_anchor: None,
+        panel_pulse: None,
+        skipping: false,
+        window: window_ptr,
+    }));
+    if let Some(rt) = RUNTIME.get() {
+        rt.lock().unwrap_or_else(|e| e.into_inner()).layout_controls();
+    }
+
+    let render_options = launch.options;
+    let _ = std::thread::Builder::new()
+        .name("divax-render".into())
+        .spawn(move || {
+            let send = move |s| {
+                let _ = shown_tx.send(s);
+            };
+            if let Err(e) = window::render_gpu(&frames, &target, send, None, render_options) {
+                eprintln!("[ios] cannot render with Metal: {e}");
+            }
+            window::shaders_ready();
+        });
+
+    let guest_fn = launch.guest;
+    let _ = std::thread::Builder::new()
+        .name("divax-guest-boot".into())
+        .spawn(move || {
+            window::wait_for_shaders();
+            let code = guest_fn();
+            eprintln!("[ios] the game ended ({code})");
+            std::process::exit(i32::from(code));
+        });
+
+    Bool::YES
+}
+
+pub fn main_with_game(
+    game: divax_core::GameId,
+    functions: &'static [(u32, divax_rt::exec::GuestFn)],
+) {
+    divax_cli::set_active_game(game);
+    divax_cli::window::set_overlay_hook(overlay);
+    divax_cli::window::set_loading_hook(loading_picture);
+    divax_cli::window::set_window_runner(run_uikit);
+
+    let data = documents_dir();
+    let _ = std::fs::create_dir_all(&data);
+    read_env(&data.join("env.txt"));
+    // SAFETY: called once on main thread before background threads spawn.
+    unsafe { std::env::set_var("DIVAX_DATA_DIR", &data) };
+
+    let caches = caches_dir();
+    let title_id = game.spec().title_id;
+    let shader_cache = caches.join("shaders").join(title_id);
+    let _ = std::fs::create_dir_all(&shader_cache);
+    // SAFETY: as above.
+    unsafe { std::env::set_var("DIVAX_SHADER_CACHE_DIR", &shader_cache) };
+
+    if let Some((_w, _h, hz)) = divax_platform::display::primary() {
+        divax_boot::devices::set_display_hz(hz);
+    }
+
+    // Prefer game assets bundled inside `<App>.app/game/`, falling back to `Documents/DivaX/Game/<ID>`.
+    let bundled = bundle_dir().map(|b| b.join("game"));
+    let docs_game = data.join("Game").join(title_id);
+    let game_dir = bundled
+        .as_ref()
+        .filter(|g| g.join("exec/eboot.elf").is_file())
+        .cloned()
+        .unwrap_or(docs_game);
+
+    // Seed pre-compiled / pre-warmed shader cache from `.app/game/shaders/` on first launch.
+    if let Some(ref b) = bundled {
+        let bundled_shaders = b.join("shaders");
+        if bundled_shaders.is_dir() {
+            copy_dir_missing(&bundled_shaders, &shader_cache);
+        }
+    }
+
+    if !game_dir.join("exec/eboot.elf").is_file() {
+        eprintln!(
+            "[ios] missing game files in {} (re-package IPA without --no-data)",
+            game_dir.display()
+        );
+    }
+    let _ = std::env::set_current_dir(&game_dir);
+    let s = |p: &str| game_dir.join(p).display().to_string();
+    let args = vec![
+        "run".into(),
+        "--file".into(),
+        s("exec/eboot.elf"),
+        "--app".into(),
+        s("app0"),
+        "--modules".into(),
+        s("exec/modules"),
+        "--window".into(),
+    ];
+    let code = divax_cli::command(functions, args);
+    eprintln!("[ios] ended ({code:?})");
+}

@@ -36,8 +36,8 @@ pub fn texture_budget_bytes() -> usize {
     {
         return (mb.clamp(16, 8192) << 20) as usize;
     }
-    const FLOOR: u64 = 256 << 20;
-    const CEIL: u64 = 1536 << 20;
+    const FLOOR: u64 = if cfg!(target_os = "ios") { 96 << 20 } else { 256 << 20 };
+    const CEIL: u64 = if cfg!(target_os = "ios") { 512 << 20 } else { 1536 << 20 };
     match system_memory_bytes() {
         Some(total) => (total / 16).clamp(FLOOR, CEIL) as usize,
         None => FLOOR as usize,

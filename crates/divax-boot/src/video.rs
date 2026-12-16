@@ -91,6 +91,10 @@ fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
 mod host {
     pub use divax_video_macos::HostDecoder;
 }
+#[cfg(target_os = "ios")]
+mod host {
+    pub use divax_video_ios::HostDecoder;
+}
 #[cfg(target_os = "linux")]
 mod host {
     pub use divax_video_linux::HostDecoder;

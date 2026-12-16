@@ -7,7 +7,8 @@
 mod entry;
 #[cfg(any(target_os = "android", test))]
 mod loading;
-mod touch_controls;
+#[cfg(target_os = "android")]
+use divax_input_core::touch_controls;
 
 #[cfg(target_os = "android")]
 pub use android_activity::AndroidApp;

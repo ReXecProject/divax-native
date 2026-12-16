@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[cfg(target_os = "macos")]
 use divax_audio_macos as os;
+#[cfg(target_os = "ios")]
+use divax_audio_ios as os;
 #[cfg(target_os = "linux")]
 use divax_audio_linux as os;
 #[cfg(target_os = "android")]

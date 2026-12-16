@@ -361,7 +361,7 @@ unsafe fn unmap(p: *mut u8, len: usize) {
     unsafe { libc::munmap(p.cast(), len) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
     let advice = if reuse {
         libc::MADV_FREE_REUSE
@@ -372,7 +372,7 @@ unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
     unsafe { libc::madvise(p.cast(), len, advice) };
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 unsafe fn advise(p: *mut u8, len: usize, reuse: bool) {
     if !reuse {
         // SAFETY: the caller passes a page-aligned range inside a mapping from `map`.

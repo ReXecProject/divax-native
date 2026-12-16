@@ -10,7 +10,7 @@ use divax_engine::{Overlay, texture};
 use divax_engine::usse::exec::Code;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -70,6 +70,14 @@ unsafe impl Send for SendDevice {}
 /// SAFETY: as above.
 unsafe impl Sync for SendDevice {}
 
+/// An `MTLBinaryArchive` handed to pipeline worker threads for fast pre-cached lookup.
+#[derive(Clone)]
+struct SendArchive(Object<dyn MTLBinaryArchive>);
+// SAFETY: `MTLBinaryArchive` lookup is thread-safe during PSO creation.
+unsafe impl Send for SendArchive {}
+/// SAFETY: as above.
+unsafe impl Sync for SendArchive {}
+
 /// A pipeline to build on a worker thread.
 struct MetalJob {
     vertex: SendFn,
@@ -77,6 +85,7 @@ struct MetalJob {
     format: u32,
     depth: bool,
     blend: Option<Blend>,
+    archive: Option<SendArchive>,
 }
 
 /// What `pipeline` answers while a worker builds it.
@@ -250,11 +259,11 @@ struct Arena {
     blobs: HashMap<u64, (Object<dyn MTLBuffer>, usize)>,
 }
 
-const CHUNK: usize = 8 << 20;
+const CHUNK: usize = if cfg!(target_os = "ios") { 4 << 20 } else { 8 << 20 };
 /// Frames the CPU may be ahead of the GPU (triple buffered).
 const IN_FLIGHT: usize = 3;
-const CACHED_TEXTURES: usize = 1024;
-const DEFAULT_MAX_STATIC_BYTES: usize = 64 << 20;
+const CACHED_TEXTURES: usize = if cfg!(target_os = "ios") { 512 } else { 1024 };
+const DEFAULT_MAX_STATIC_BYTES: usize = if cfg!(target_os = "ios") { 16 << 20 } else { 64 << 20 };
 const STATIC_BUFFER_THRESHOLD: usize = 4096;
 
 struct CachedTex {
@@ -372,6 +381,7 @@ pub type Completed = fn(u64);
 
 pub struct Renderer {
     shader_cache: Option<ShaderCache>,
+    binary_archive: Option<(Object<dyn MTLBinaryArchive>, std::path::PathBuf)>,
     guest: Option<Rc<GuestView>>,
     completed: Option<Completed>,
     device: Object<dyn MTLDevice>,
@@ -641,6 +651,7 @@ impl Renderer {
         let queue = device.newCommandQueue().ok_or("no Metal queue")?;
         Ok(Self {
             shader_cache: None,
+            binary_archive: None,
             guest: None,
             completed: None,
             device,
@@ -833,6 +844,21 @@ impl Renderer {
         self.device.name().to_string()
     }
 
+    /// Select strict IEEE math (`MTLMathMode::Safe` on iOS 18+ / macOS 15+, falling back to
+    /// `setFastMathEnabled(false)` on iOS 15–17 so shaders compile reliably across all OS versions).
+    fn configure_compile_options(options: &MTLCompileOptions) {
+        use objc2::runtime::Bool;
+        use objc2::{msg_send, sel};
+        // SAFETY: `respondsToSelector:` is standard NSObject introspection.
+        let has_math_mode: Bool = unsafe { msg_send![options, respondsToSelector: sel!(setMathMode:)] };
+        if has_math_mode.as_bool() {
+            options.setMathMode(MTLMathMode::Safe);
+        } else {
+            #[allow(deprecated)]
+            options.setFastMathEnabled(false);
+        }
+    }
+
     /// Compile MSL on an explicit device (the translation workers' path; see
     /// `compile` for the render thread's). Runs inside the caller's pool.
     fn compile_on(
@@ -850,7 +876,7 @@ impl Renderer {
             let _ = std::fs::write(file, source);
         }
         let options = MTLCompileOptions::new();
-        options.setMathMode(MTLMathMode::Safe);
+        Self::configure_compile_options(&options);
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
             .map_err(|e| format!("shader: {}", e.localizedDescription()))?;
@@ -872,7 +898,7 @@ impl Renderer {
         }
         let options = MTLCompileOptions::new();
         // As the interpreter computes: no reordering, and NaN and infinity kept.
-        options.setMathMode(MTLMathMode::Safe);
+        Self::configure_compile_options(&options);
         let library = self
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
@@ -1024,7 +1050,8 @@ impl Renderer {
             let bytes = data.bytes(t.data, size).ok_or("no texture data")?;
             return self.upload_yuv(t, &bytes, hash, now);
         }
-        let hw_bc = if swiz == 0
+        let hw_bc = if cfg!(target_os = "macos")
+            && swiz == 0
             && t.width >= 4
             && t.height >= 4
             && t.width.is_multiple_of(4)
@@ -1986,9 +2013,36 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
         Ok((vertex, fragment, pipeline))
     }
 
-    /// Use the shader cache in `dir`: variants compiled from now on are recorded there.
+    /// Use the shader cache in `dir`: variants compiled from now on are recorded there, and
+    /// pre-compiled Metal GPU binaries are loaded/saved per GPU chip + OS version via
+    /// `MTLBinaryArchive` so cold boots skip redundant driver shader compilation.
     pub fn set_shader_cache(&mut self, dir: &std::path::Path) {
         self.shader_cache = Some(ShaderCache::open(dir));
+        let _ = std::fs::create_dir_all(dir);
+        let os_ver = objc2_foundation::NSProcessInfo::processInfo()
+            .operatingSystemVersionString()
+            .to_string();
+        let raw_tag = format!("{}-{os_ver}", self.device.name());
+        let tag: String = raw_tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let archive_path = dir.join(format!("metal-archive-{tag}.bin"));
+        let desc = MTLBinaryArchiveDescriptor::new();
+        if archive_path.is_file()
+            && let Some(path_str) = archive_path.to_str()
+        {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+            desc.setUrl(Some(&url));
+            if let Ok(loaded) = self.device.newBinaryArchiveWithDescriptor_error(&desc) {
+                self.binary_archive = Some((loaded, archive_path));
+                return;
+            }
+        }
+        let empty = MTLBinaryArchiveDescriptor::new();
+        if let Ok(created) = self.device.newBinaryArchiveWithDescriptor_error(&empty) {
+            self.binary_archive = Some((created, archive_path));
+        }
     }
 
     /// Compile every variant the shader cache holds (with `seed`'s), before the game draws, so
@@ -2124,6 +2178,13 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
             progress(self, shown(0.2 + 0.8 * ((i + 1) as f64 / pv_len as f64)), n);
         }
         self.warming = false;
+        if let Some((ref archive, ref archive_path)) = self.binary_archive
+            && ready > 0
+            && let Some(path_str) = archive_path.to_str()
+        {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+            let _ = archive.serializeToURL_error(&url);
+        }
         progress(self, n, n);
         self.shader_cache = Some(cache);
         ready
@@ -2159,6 +2220,7 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
             format: key.format,
             depth: key.depth,
             blend,
+            archive: self.binary_archive.as_ref().map(|(a, _)| SendArchive(a.clone())),
         };
         self.compiling.insert(key.clone(), std::time::Instant::now());
         tx.send((key, job)).is_ok()
@@ -2192,6 +2254,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                             job.format,
                             job.depth,
                             job.blend,
+                            job.archive.as_ref().map(|a| &a.0),
+                            false,
                         )
                     }))
                     .unwrap_or_else(|_| Err("pipeline worker panicked".to_string()));
@@ -2205,6 +2269,7 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
 
     /// One pipeline state from two functions. Associated so worker threads build
     /// run-time pipelines with it; the descriptor lives in an autorelease pool.
+    #[allow(clippy::too_many_arguments)]
     fn build_pso(
         device: &Object<dyn MTLDevice>,
         vertex_fn: &Object<dyn MTLFunction>,
@@ -2212,6 +2277,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
         format: u32,
         depth: bool,
         blend: Option<Blend>,
+        binary_archive: Option<&Object<dyn MTLBinaryArchive>>,
+        save_to_archive: bool,
     ) -> Result<Object<dyn MTLRenderPipelineState>, String> {
         autoreleasepool(|_| {
             let d = MTLRenderPipelineDescriptor::new();
@@ -2256,6 +2323,13 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                 c.setWriteMask(
                     MTLColorWriteMask::Red | MTLColorWriteMask::Green | MTLColorWriteMask::Blue,
                 );
+            }
+            if let Some(archive) = binary_archive {
+                let list = NSArray::from_slice(&[&**archive]);
+                d.setBinaryArchives(Some(&list));
+                if save_to_archive {
+                    let _ = archive.addRenderPipelineFunctionsWithDescriptor_error(&d);
+                }
             }
             device
                 .newRenderPipelineStateWithDescriptor_error(&d)
@@ -2303,7 +2377,16 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
             }
         }
         outcome.compiled += 1;
-        let p = Self::build_pso(&self.device, &vertex.function, &fragment.function, key.format, key.depth, blend);
+        let p = Self::build_pso(
+            &self.device,
+            &vertex.function,
+            &fragment.function,
+            key.format,
+            key.depth,
+            blend,
+            self.binary_archive.as_ref().map(|(a, _)| a),
+            self.warming,
+        );
         self.pipelines.insert(key, p.clone());
         p
     }
@@ -3250,6 +3333,80 @@ fragment float4 fover(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
         autoreleasepool(|_| {
             let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
             self.encode_present(address, layer, &commands)?;
+            commands.commit();
+            Ok(())
+        })
+    }
+
+    /// Show an RGBA8 loading screen generated on the fly while shader warming runs.
+    pub fn present_picture(
+        &mut self,
+        layer: &WindowLayer,
+        make: impl FnOnce(u32, u32) -> Vec<u8>,
+    ) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let pso = self.blit_pipeline(MTLPixelFormat::BGRA8Unorm)?;
+            let Some(drawable) = layer.next() else {
+                return Ok(());
+            };
+            let onto = objc2_quartz_core::CAMetalDrawable::texture(&*drawable);
+            let (w, h) = (onto.width() as u32, onto.height() as u32);
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let rgba = make(w, h);
+            if rgba.len() < (w * h * 4) as usize {
+                return Err("loading picture too small".into());
+            }
+            let src = self.texture(
+                MTLPixelFormat::RGBA8Unorm,
+                w,
+                h,
+                1,
+                MTLTextureUsage::ShaderRead,
+                MTLStorageMode::Shared,
+            )?;
+            let row = w as usize * 4;
+            // SAFETY: `rgba` holds at least `row * h` bytes.
+            unsafe {
+                src.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region(w, h),
+                    0,
+                    0,
+                    NonNull::new(rgba.as_ptr().cast_mut())
+                        .ok_or("empty picture")?
+                        .cast(),
+                    row,
+                    row * h as usize,
+                );
+            }
+            let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: attachment 0 always exists.
+            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            color.setTexture(Some(&onto));
+            color.setLoadAction(MTLLoadAction::Clear);
+            color.setStoreAction(MTLStoreAction::Store);
+            let e = commands
+                .renderCommandEncoderWithDescriptor(&pass)
+                .ok_or("no render encoder")?;
+            e.setViewport(MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: f64::from(w),
+                height: f64::from(h),
+                znear: 0.0,
+                zfar: 1.0,
+            });
+            e.setRenderPipelineState(&pso);
+            // SAFETY: three vertices, no vertex buffer.
+            unsafe {
+                e.setFragmentTexture_atIndex(Some(&src), 0);
+                e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            e.endEncoding();
+            crate::layer::watch_presented(&drawable);
+            commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
             commands.commit();
             Ok(())
         })

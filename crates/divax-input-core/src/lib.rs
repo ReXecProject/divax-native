@@ -4,6 +4,8 @@
 use divax_core::GamepadLayout;
 use divax_core::bindings::PadFamily;
 
+pub mod touch_controls;
+
 /// How a controller's face buttons map onto PlayStation positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerKind {

@@ -562,6 +562,8 @@ export component MainWindow inherits Window {
     callback rebuild();
     callback build-android();
     in property <string> android-apk-path;
+    callback build-ios();
+    in property <string> ios-ipa-path;
     callback build-xbone();
     in property <string> xbone-msix-path;
     callback build-windows();
@@ -1213,6 +1215,37 @@ export component MainWindow inherits Window {
                             label: "APK";
                             value: root.android-apk-path;
                             open => { root.open-path(root.android-apk-path); }
+                        }
+                    }
+                    if root.page == 1 && root.platform == "macOS": Section {
+                        title: "iOS (iPhone / iPad)";
+                        subtitle: root.installed
+                            ? "Build " + root.selected-game-title + " as a native arm64 iOS .ipa (iOS 15 through iOS 27, iPhone 7 through iPhone 18 Pro) with Metal + MTLBinaryArchive pre-shader cache, on-screen touch controls, Core Haptics Taptic feedback, and GCController support."
+                            : "Install " + root.selected-game-title + " on this Mac first, then build it for iPhone / iPad here.";
+                        Text {
+                            text: "Creates an .ipa using Xcode's iPhoneOS SDK. Sideload or sign for your device to play on iPhone or iPad.";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Action {
+                                text: "Build IPA";
+                                primary: root.installed;
+                                enabled: root.installed && !root.installing && !root.setting-up && !root.running && root.cargo-state == 1;
+                                clicked => { root.build-ios(); }
+                            }
+                            if root.installing: Action {
+                                text: "Cancel";
+                                clicked => { root.cancel-install(); }
+                            }
+                        }
+                        if root.ios-ipa-path != "": InfoRow {
+                            label: "IPA";
+                            value: root.ios-ipa-path;
+                            open => { root.open-path(root.ios-ipa-path); }
                         }
                     }
                     if root.page == 1: Section {

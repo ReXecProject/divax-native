@@ -1241,6 +1241,7 @@ dependencies = [
  "divax-core",
  "divax-gpu",
  "divax-input",
+ "divax-input-core",
  "divax-rt",
  "libc",
  "png 0.18.1",
@@ -1263,6 +1264,7 @@ name = "divax-audio"
 version = "0.3.0"
 dependencies = [
  "divax-audio-android",
+ "divax-audio-ios",
  "divax-audio-linux",
  "divax-audio-macos",
  "divax-audio-windows",
@@ -1273,6 +1275,13 @@ name = "divax-audio-android"
 version = "0.3.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "divax-audio-ios"
+version = "0.3.0"
+dependencies = [
+ "objc2 0.6.5",
 ]
 
 [[package]]
@@ -1306,6 +1315,7 @@ dependencies = [
  "divax-rt",
  "divax-video",
  "divax-video-android",
+ "divax-video-ios",
  "divax-video-linux",
  "divax-video-macos",
  "divax-video-windows",
@@ -1327,6 +1337,7 @@ dependencies = [
  "divax-engine",
  "divax-gpu",
  "divax-input",
+ "divax-ios-package",
  "divax-loader",
  "divax-metal",
  "divax-native",
@@ -1414,6 +1425,7 @@ dependencies = [
  "divax-core",
  "divax-input-android",
  "divax-input-core",
+ "divax-input-ios",
  "divax-input-linux",
  "divax-input-macos",
  "divax-input-windows",
@@ -1434,6 +1446,15 @@ name = "divax-input-core"
 version = "0.3.0"
 dependencies = [
  "divax-core",
+]
+
+[[package]]
+name = "divax-input-ios"
+version = "0.3.0"
+dependencies = [
+ "divax-core",
+ "divax-input-core",
+ "objc2 0.6.5",
 ]
 
 [[package]]
@@ -1462,6 +1483,37 @@ dependencies = [
  "divax-input-core",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "divax-ios-game"
+version = "0.3.0"
+dependencies = [
+ "ab_glyph",
+ "divax-boot",
+ "divax-cli",
+ "divax-core",
+ "divax-gpu",
+ "divax-input",
+ "divax-input-core",
+ "divax-native",
+ "divax-platform",
+ "divax-rt",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
+]
+
+[[package]]
+name = "divax-ios-package"
+version = "0.3.0"
+dependencies = [
+ "crc32fast",
+ "divax-core",
+ "png 0.18.1",
 ]
 
 [[package]]
@@ -1502,9 +1554,18 @@ dependencies = [
 name = "divax-platform"
 version = "0.3.0"
 dependencies = [
+ "divax-platform-ios",
  "divax-platform-linux",
  "divax-platform-macos",
  "divax-platform-windows",
+]
+
+[[package]]
+name = "divax-platform-ios"
+version = "0.3.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -1589,6 +1650,13 @@ version = "0.3.0"
 dependencies = [
  "divax-video",
  "libc",
+]
+
+[[package]]
+name = "divax-video-ios"
+version = "0.3.0"
+dependencies = [
+ "divax-video",
 ]
 
 [[package]]
