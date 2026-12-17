@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 /// Guest memory for objects the system layer owns (GXM render targets, sync objects, thread TLS,
 /// variable stubs).
 pub(crate) const DRIVER_HEAP_START: u32 = 0x8200_0000;
-pub(crate) const DRIVER_HEAP_SIZE: u32 = 0x0E00_0000;
+pub(crate) const DRIVER_HEAP_SIZE: u32 = 0x0100_0000;
 
 /// `size` bytes (16-aligned) from the driver heap, or 0 when it is full.
 pub(crate) fn driver_alloc(size: u32) -> u32 {

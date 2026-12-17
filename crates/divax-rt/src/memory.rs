@@ -107,7 +107,22 @@ impl GuestMemory {
     fn new_upper_window(upper_base: usize, span: usize) -> io::Result<Self> {
         let span = span.max(PAGE).next_multiple_of(BASE_ALIGN);
         let mapped_len = span + BASE_ALIGN;
-        let mapped_base = map(mapped_len)?;
+        let mapped_base = match map(mapped_len) {
+            Ok(base) => base,
+            Err(normal) => {
+                #[cfg(target_os = "ios")]
+                {
+                    match map_ios_gap(mapped_len) {
+                        Ok(base) => base,
+                        Err(_) => return Err(normal),
+                    }
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    return Err(normal);
+                }
+            }
+        };
         Ok(Self {
             base: mapped_base.wrapping_sub(upper_base),
             size: upper_base + span,
@@ -121,13 +136,12 @@ impl GuestMemory {
     #[cfg(target_os = "ios")]
     fn new_ios_compact() -> Option<Self> {
         // Without `extended-virtual-addressing` (2 GB iPhone 7, sideloaded profiles), the
-        // usable address space is fragmented and a single free range can be well under
-        // 1 GiB. The game uses Vita addresses from 0x8000_0000 upward; with the module base
-        // and stack at 0xB000_0000 its userland lives in `[0x8000_0000 .. 0xB014_0000)`,
-        // which needs only ~770 MiB.
+        // usable address space is fragmented and a single free range can be under 1 GiB.
+        // The game uses Vita addresses from 0x8000_0000 upward; the driver heap (16 MiB),
+        // the 752 MiB memblock range, the stack and the modules at 0xB210_0000 all live in
+        // `[0x8000_0000 .. 0xB280_0000)`, which needs only ~808 MiB.
         const UPPER_BASE: usize = 0x8000_0000;
-        // libc/libfios2 end by 0xB014_0000; 0xB040_0000 leaves a small guard above them.
-        const SPAN: usize = 0x3040_0000;
+        const SPAN: usize = 0x3280_0000;
         match Self::new_upper_window(UPPER_BASE, SPAN) {
             Ok(mem) => {
                 eprintln!(
@@ -416,6 +430,105 @@ impl Drop for GuestMemory {
         // Safety: mapped_base came from `map` with `mapped_len` and is unmapped exactly once.
         unsafe { unmap(self.mapped_base, self.mapped_len) };
     }
+}
+
+/// Map `len` bytes into the largest free gap found by walking the task's VM map. iOS's
+/// `mmap(NULL, ...)` placement does not always find a large hole even when one exists; an
+/// explicit scan and `MAP_FIXED` into the hole makes the guest window reliable.
+#[cfg(target_os = "ios")]
+fn map_ios_gap(len: usize) -> io::Result<*mut u8> {
+    #[repr(C)]
+    struct VmBasicInfo64 {
+        protection: i32,
+        max_protection: i32,
+        inheritance: i32,
+        shared: i32,
+        reserved: i32,
+        offset: u64,
+        behavior: i32,
+        user_wired_count: u16,
+        _pad: u16,
+    }
+    unsafe extern "C" {
+        fn mach_vm_region(
+            task: u32,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut VmBasicInfo64,
+            info_count: *mut u32,
+            object_name: *mut u32,
+        ) -> i32;
+    }
+    // SAFETY: read-only task port for this process.
+    let task = unsafe { libc::mach_task_self_ };
+    let mut gaps: Vec<(u64, u64)> = Vec::new();
+    let mut cursor = 0x1_0000_0000u64;
+    let mut prev_end = cursor;
+    for _ in 0..200_000 {
+        let mut a = cursor;
+        let mut size = 0u64;
+        // SAFETY: plain `mach_vm_region` call with valid pointers.
+        let mut info: VmBasicInfo64 = unsafe { std::mem::zeroed() };
+        let mut count = (std::mem::size_of::<VmBasicInfo64>() / 4) as u32;
+        let mut object = 0u32;
+        // SAFETY: as above.
+        let kr = unsafe {
+            mach_vm_region(
+                task,
+                &mut a,
+                &mut size,
+                9,
+                &mut info,
+                &mut count,
+                &mut object,
+            )
+        };
+        if kr != 0 {
+            // After the last listed region the rest of the address space may be free.
+            gaps.push((prev_end, u64::MAX / 2));
+            break;
+        }
+        if a > prev_end {
+            gaps.push((prev_end, a - prev_end));
+        }
+        if size == 0 {
+            break;
+        }
+        prev_end = a.saturating_add(size);
+        cursor = prev_end;
+    }
+    gaps.sort_by_key(|g| std::cmp::Reverse(g.1));
+    let align = BASE_ALIGN as u64;
+    for (start, span) in gaps {
+        let aligned = start.next_multiple_of(align);
+        let Some(end) = aligned.checked_add(len as u64) else {
+            continue;
+        };
+        if span != u64::MAX / 2 && end > start.saturating_add(span) {
+            continue;
+        }
+        // SAFETY: `aligned..end` is a free gap from the VM map scan; MAP_FIXED claims it.
+        let p = unsafe {
+            libc::mmap(
+                aligned as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if p != libc::MAP_FAILED {
+            eprintln!(
+                "[memory] iOS compact guest map placed at host 0x{:x} ({} MiB gap)",
+                p as usize,
+                span >> 20
+            );
+            return Ok(p.cast());
+        }
+    }
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(unix)]

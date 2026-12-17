@@ -472,92 +472,92 @@ pub fn unreachable(c: &mut Cpu, m: &mut GuestMemory) {
 /// The links bound here. Stubs the game cannot reach are listed in [`DEAD`].
 pub static ENGINE: &[(u32, GuestFn)] = &[
     // libc: threads, process, time, files
-    (0xb003_c11c, crate::kernel::g_81449320),
-    (0xb003_c12c, zero), // sceKernelCallModuleExit
-    (0xb003_c13c, crate::sync::delete_lw_mutex),
-    (0xb003_c14c, zero), // sceIoChstat
-    (0xb003_c15c, stack_chk_fail),
-    (0xb003_c16c, crate::sync::signal_lw_cond),
-    (0xb003_c1ac, crate::sync::delete_lw_cond),
-    (0xb003_c1bc, exit_process),
-    (0xb003_c1cc, snprintf),
-    (0xb003_c1ec, crate::system::lseek),
-    (0xb003_c1fc, crate::sync::try_lock_lw_mutex),
-    (0xb003_c21c, crate::system::getstat),
-    (0xb003_c22c, create_thread),
-    (0xb003_c25c, wait_thread_end),
-    (0xb003_c26c, crate::sync::wait_lw_cond),
-    (0xb003_c27c, crate::sync::signal_lw_cond_all),
-    (0xb003_c28c, start_thread),
-    (0xb003_c29c, printf),
-    (0xb003_c2ac, crate::system::write),
-    (0xb003_c2bc, crate::system::read),
-    (0xb003_c2cc, libc_time),
-    (0xb003_c2ec, libc_gettimeofday),
-    (0xb003_c2fc, libc_mktime),
-    (0xb003_c30c, libc_gmtime_r),
-    (0xb003_c31c, libc_clock),
-    (0xb003_c32c, libc_gmtime_r),
-    (0xb003_c35c, abort),
-    (0xb003_c37c, crate::memory::find_link),
-    (0xb003_c38c, crate::memory::free_link),
-    (0xb003_c39c, crate::memory::base_link),
-    (0xb003_c3ac, crate::memory::alloc_link),
-    (0xb003_c3bc, delete_thread),
-    (0xb003_c3cc, zero), // sceKernelUnregisterThreadEventHandler
-    (0xb003_c3dc, crate::kernel::g_814495b0),
-    (0xb003_c3ec, exit_thread),
+    (0xb213_c11c, crate::kernel::g_81449320),
+    (0xb213_c12c, zero), // sceKernelCallModuleExit
+    (0xb213_c13c, crate::sync::delete_lw_mutex),
+    (0xb213_c14c, zero), // sceIoChstat
+    (0xb213_c15c, stack_chk_fail),
+    (0xb213_c16c, crate::sync::signal_lw_cond),
+    (0xb213_c1ac, crate::sync::delete_lw_cond),
+    (0xb213_c1bc, exit_process),
+    (0xb213_c1cc, snprintf),
+    (0xb213_c1ec, crate::system::lseek),
+    (0xb213_c1fc, crate::sync::try_lock_lw_mutex),
+    (0xb213_c21c, crate::system::getstat),
+    (0xb213_c22c, create_thread),
+    (0xb213_c25c, wait_thread_end),
+    (0xb213_c26c, crate::sync::wait_lw_cond),
+    (0xb213_c27c, crate::sync::signal_lw_cond_all),
+    (0xb213_c28c, start_thread),
+    (0xb213_c29c, printf),
+    (0xb213_c2ac, crate::system::write),
+    (0xb213_c2bc, crate::system::read),
+    (0xb213_c2cc, libc_time),
+    (0xb213_c2ec, libc_gettimeofday),
+    (0xb213_c2fc, libc_mktime),
+    (0xb213_c30c, libc_gmtime_r),
+    (0xb213_c31c, libc_clock),
+    (0xb213_c32c, libc_gmtime_r),
+    (0xb213_c35c, abort),
+    (0xb213_c37c, crate::memory::find_link),
+    (0xb213_c38c, crate::memory::free_link),
+    (0xb213_c39c, crate::memory::base_link),
+    (0xb213_c3ac, crate::memory::alloc_link),
+    (0xb213_c3bc, delete_thread),
+    (0xb213_c3cc, zero), // sceKernelUnregisterThreadEventHandler
+    (0xb213_c3dc, crate::kernel::g_814495b0),
+    (0xb213_c3ec, exit_thread),
     // libfios2
-    (0xb012_3ae8, overlay_resolve),
-    (0xb012_3af8, zero), // sceFiosOverlayAddForProcess02
-    (0xb012_3b18, zero), // sceFiosOverlayGetInfoForProcess02
-    (0xb012_3b28, zero), // sceFiosOverlayModifyForProcess02
-    (0xb012_3b38, zero), // sceFiosOverlayRemoveForProcess02
-    (0xb012_3b48, zero), // sceFiosOverlayGetRecommendedScheduler02
-    (0xb012_3b58, assertion),
-    (0xb012_3b68, crate::rtc::get_current_tick),
-    (0xb012_3b78, crate::rtc::get_current_clock),
-    (0xb012_3b88, crate::rtc::get_tick_resolution),
-    (0xb012_3b98, crate::rtc::set_time64),
-    (0xb012_3bb8, devctl),
-    (0xb012_3bc8, crate::kernel::g_81449320),
-    (0xb012_3bd8, crate::sync::delete_lw_mutex),
-    (0xb012_3be8, zero), // sceIoChstat
-    (0xb012_3bf8, stack_chk_fail),
-    (0xb012_3c08, crate::sync::signal_lw_cond),
-    (0xb012_3c18, crate::sync::lock_lw_mutex),
-    (0xb012_3c48, zero), // sceIoIoctl
-    (0xb012_3c78, crate::sync::delete_lw_cond),
-    (0xb012_3c88, zero), // sceKernelGetThreadCpuAffinityMask2
-    (0xb012_3c98, thread_info),
-    (0xb012_3ca8, pwrite),
-    (0xb012_3cb8, crate::sync::unlock_lw_mutex),
-    (0xb012_3cc8, mkdir),
-    (0xb012_3cd8, zero), // sceIoSync
-    (0xb012_3ce8, crate::system::lseek),
-    (0xb012_3cf8, crate::system::dread),
-    (0xb012_3d08, crate::sync::try_lock_lw_mutex),
-    (0xb012_3d18, crate::system::dopen),
-    (0xb012_3d58, thread_priority),
-    (0xb012_3d88, wait_thread_end),
-    (0xb012_3d98, crate::sync::wait_lw_cond),
-    (0xb012_3da8, remove),
-    (0xb012_3db8, crate::sync::signal_lw_cond_all),
-    (0xb012_3dc8, rmdir),
-    (0xb012_3de8, rename),
-    (0xb012_3df8, printf),
-    (0xb012_3e08, zero), // sceIoSyncByFd
-    (0xb012_3e18, crate::system::write),
-    (0xb012_3e28, crate::system::dclose),
-    (0xb012_3e48, crate::system::read),
-    (0xb012_3e58, zero), // sceKernelChangeThreadCpuAffinityMask
-    (0xb012_3e68, delete_thread),
-    (0xb012_3e78, crate::kernel::g_814495b0),
-    (0xb012_3e98, zero), // sceKernelChangeThreadPriority2
-    (0xb012_3eb8, exit_thread),
-    (0xb012_3ec8, system_time_wide),
-    (0xb012_3ee8, zero), // __sce_aeabi_idiv0: the run-time handles division by zero
-    (0xb012_3ef8, zero), // __sce_aeabi_ldiv0
+    (0xb222_3ae8, overlay_resolve),
+    (0xb222_3af8, zero), // sceFiosOverlayAddForProcess02
+    (0xb222_3b18, zero), // sceFiosOverlayGetInfoForProcess02
+    (0xb222_3b28, zero), // sceFiosOverlayModifyForProcess02
+    (0xb222_3b38, zero), // sceFiosOverlayRemoveForProcess02
+    (0xb222_3b48, zero), // sceFiosOverlayGetRecommendedScheduler02
+    (0xb222_3b58, assertion),
+    (0xb222_3b68, crate::rtc::get_current_tick),
+    (0xb222_3b78, crate::rtc::get_current_clock),
+    (0xb222_3b88, crate::rtc::get_tick_resolution),
+    (0xb222_3b98, crate::rtc::set_time64),
+    (0xb222_3bb8, devctl),
+    (0xb222_3bc8, crate::kernel::g_81449320),
+    (0xb222_3bd8, crate::sync::delete_lw_mutex),
+    (0xb222_3be8, zero), // sceIoChstat
+    (0xb222_3bf8, stack_chk_fail),
+    (0xb222_3c08, crate::sync::signal_lw_cond),
+    (0xb222_3c18, crate::sync::lock_lw_mutex),
+    (0xb222_3c48, zero), // sceIoIoctl
+    (0xb222_3c78, crate::sync::delete_lw_cond),
+    (0xb222_3c88, zero), // sceKernelGetThreadCpuAffinityMask2
+    (0xb222_3c98, thread_info),
+    (0xb222_3ca8, pwrite),
+    (0xb222_3cb8, crate::sync::unlock_lw_mutex),
+    (0xb222_3cc8, mkdir),
+    (0xb222_3cd8, zero), // sceIoSync
+    (0xb222_3ce8, crate::system::lseek),
+    (0xb222_3cf8, crate::system::dread),
+    (0xb222_3d08, crate::sync::try_lock_lw_mutex),
+    (0xb222_3d18, crate::system::dopen),
+    (0xb222_3d58, thread_priority),
+    (0xb222_3d88, wait_thread_end),
+    (0xb222_3d98, crate::sync::wait_lw_cond),
+    (0xb222_3da8, remove),
+    (0xb222_3db8, crate::sync::signal_lw_cond_all),
+    (0xb222_3dc8, rmdir),
+    (0xb222_3de8, rename),
+    (0xb222_3df8, printf),
+    (0xb222_3e08, zero), // sceIoSyncByFd
+    (0xb222_3e18, crate::system::write),
+    (0xb222_3e28, crate::system::dclose),
+    (0xb222_3e48, crate::system::read),
+    (0xb222_3e58, zero), // sceKernelChangeThreadCpuAffinityMask
+    (0xb222_3e68, delete_thread),
+    (0xb222_3e78, crate::kernel::g_814495b0),
+    (0xb222_3e98, zero), // sceKernelChangeThreadPriority2
+    (0xb222_3eb8, exit_thread),
+    (0xb222_3ec8, system_time_wide),
+    (0xb222_3ee8, zero), // __sce_aeabi_idiv0: the run-time handles division by zero
+    (0xb222_3ef8, zero), // __sce_aeabi_ldiv0
     // the engine: process
     (0x8144_9350, load_start_module),
     (0x8144_9370, stack_chk_fail),
