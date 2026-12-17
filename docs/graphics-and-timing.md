@@ -38,11 +38,11 @@ game would, with no integer `1×`/`2×` presets:
   composite passes) by default; `DIVAX_STRIP_DOF=1` remains as a diagnostic switch that drops
   it for comparison.
 - **Dynamic resolution** (launcher switch; `--dynamic-resolution on|off`,
-  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **off by default on every
-  platform**; the internal resolution stays at the chosen resolution during play unless the
-  player explicitly enables it. When enabled it follows the configured FPS target (60, 120 or
-  unlimited), stepping down when the measured render work or frame interval cannot hold the
-  target and climbing back with headroom, without oscillating between scales.
+  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **always on for Android, iOS
+  and Xbox One** (fixed handheld/console targets), and opt-in (off by default) on desktop with
+  a launcher switch. It follows the configured FPS target (60, 120 or unlimited), stepping down
+  when the measured render work or frame interval cannot hold the target and climbing back with
+  headroom, without oscillating between scales.
 - **Scale changes keep surfaces:** each surface is redrawn into its new size (Vulkan), so a
   layer the game draws only when it changes survives.
 

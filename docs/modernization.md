@@ -60,8 +60,8 @@ Status key: ✅ already native / done · 🔨 in progress · ☐ planned.
 
 - ✅ Runtime already targets API 28 (Android 9) through 37 (Android 17) on a current NDK;
   Vulkan 1.1 with GLES 3.0 fallback.
-- ✅ Dynamic resolution is opt-in on every platform (off by default); when enabled it follows
-  the configured FPS target and menus never drop.
+- ✅ Dynamic resolution is always on for Android, iOS and Xbox One; on desktop it is opt-in
+  (off by default). It follows the configured FPS target and menus never drop.
 - ✅ **One APK, whole game**: `app0/`, `exec/` and modules are embedded in the APK under
   `assets/game/` at build time and extracted on first run into `files/Game/<TitleId>/`
   (staging folder + rename, so an interrupted extract leaves nothing half-done). No more
@@ -113,8 +113,8 @@ Already native everywhere; the remaining work is depth, not existence:
   generation (`DIVAX_LOD_BIAS`), scene buffers at native resolution, FXAA edge
   anti-aliasing enabled by default on every backend (`DIVAX_FXAA=0` opts out), depth of
   field kept by default in all three titles (`DIVAX_STRIP_DOF=1` is a diagnostic), and
-  dynamic resolution made explicit opt-in everywhere (off by default, including Android
-  and Xbox One) so the image stays at the chosen resolution during gameplay.
+  dynamic resolution always on for Android, iOS and Xbox One (opt-in on desktop) so the
+  handheld/console builds hold their frame-rate target.
 - ✅ **Linux audio depth**: direct ALSA hardware playback (`hw:CARD,DEV`) with a 4 ms
   buffer, 2.67 ms mixer quantum and real-time threads; ALSA `default` (PipeWire/PulseAudio)
   is only the fallback. Measured end-to-end latency fell from ~52 ms to ~17-22 ms at the

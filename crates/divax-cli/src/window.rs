@@ -1176,7 +1176,7 @@ pub fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Dynamic resolution, when on (always on Android and Xbox One, a setting elsewhere),
+        // Dynamic resolution, when on (always on Android, iOS and Xbox One, a setting elsewhere),
         // adapts in every scene of every supported game. It holds a 60 FPS target by lowering
         // the internal scale while the measured work or the actual interval between frames
         // stays over budget, and climbs back once the higher scale has headroom.

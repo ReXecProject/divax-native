@@ -41,7 +41,7 @@ pub struct GraphicsSettings {
     pub resolution: String,
     /// Lower the internal resolution whenever frames cannot hold the 60 FPS target (in all
     /// supported games, menus and songs), and raise it back once there is headroom. Always on
-    /// in the Android and Xbox One builds.
+    /// in the Android, iOS and Xbox One builds.
     pub dynamic_resolution: bool,
 }
 
