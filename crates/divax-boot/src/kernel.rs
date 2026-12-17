@@ -161,6 +161,7 @@ impl Kernel {
 fn wait_until(
     mem: &mut GuestMemory,
     timeout: u32,
+    label: &str,
     mut ready: impl FnMut(&mut Kernel) -> bool,
 ) -> Result<MutexGuard<'static, Kernel>, u32> {
     let deadline = if timeout == 0 {
@@ -196,8 +197,9 @@ fn wait_until(
         if !reported && started.elapsed() >= Duration::from_secs(3) {
             reported = true;
             eprintln!(
-                "[native] {} has waited 3 s: kernel wait (thread/sema)",
-                std::thread::current().name().unwrap_or("?")
+                "[native] {} has waited 3 s: kernel wait {}",
+                std::thread::current().name().unwrap_or("?"),
+                label
             );
         }
     }
@@ -304,10 +306,29 @@ pub(crate) fn thread_wait_end(
     status_out: u32,
     timeout: u32,
 ) -> u32 {
-    if !lock().threads.contains_key(&uid) {
-        return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
-    }
-    let result = wait_until(mem, timeout, |k| {
+    let label = {
+        let k = lock();
+        let Some(t) = k.threads.get(&uid) else {
+            return SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID;
+        };
+        let state = match t.run {
+            Run::Dormant => "dormant",
+            Run::Running => "running",
+            Run::Done(_) => "done",
+        };
+        let running: Vec<String> = k
+            .threads
+            .iter()
+            .filter(|(id, t)| **id != uid && matches!(t.run, Run::Running))
+            .map(|(id, t)| format!("0x{id:x}:{}", t.name))
+            .collect();
+        format!(
+            "thread end uid=0x{uid:x} target '{}' ({state}), other running: {}",
+            t.name,
+            running.join(", ")
+        )
+    };
+    let result = wait_until(mem, timeout, &label, |k| {
         k.threads
             .get(&uid)
             .is_none_or(|t| matches!(t.run, Run::Done(_) | Run::Dormant))
