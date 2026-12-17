@@ -49,10 +49,37 @@ pub struct GuestMemory {
 unsafe impl Send for GuestMemory {}
 unsafe impl Sync for GuestMemory {}
 
+/// The full guest space mapped ahead of time ([`GuestMemory::preallocate_full`]).
+static PREALLOCATED: std::sync::Mutex<Option<GuestMemory>> = std::sync::Mutex::new(None);
+
 impl GuestMemory {
     /// Allocate a zeroed block of at least `size` bytes (rounded up to a page).
     pub fn new(size: usize) -> io::Result<Self> {
         let size = size.max(PAGE).next_multiple_of(PAGE);
+        if size == Self::FULL_SIZE
+            && let Ok(mut slot) = PREALLOCATED.lock()
+            && let Some(mem) = slot.take()
+        {
+            return Ok(mem);
+        }
+        Self::allocate(size)
+    }
+
+    /// Map the whole guest space now, before other work (Metal shader compilation on iOS)
+    /// fragments the process's usable address space. The next [`GuestMemory::new`] of
+    /// [`GuestMemory::FULL_SIZE`] takes this mapping instead of mapping again.
+    pub fn preallocate_full() -> io::Result<()> {
+        let mut slot = PREALLOCATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Ok(());
+        }
+        *slot = Some(Self::allocate(Self::FULL_SIZE)?);
+        Ok(())
+    }
+
+    fn allocate(size: usize) -> io::Result<Self> {
         // One page more than asked for: an access at the very end of a full guest space then stays
         // inside the allocation without a check.
         match map(size + BASE_ALIGN) {
