@@ -45,6 +45,14 @@ pub struct Kernel {
     memory: Option<GuestMemory>,
 }
 
+/// Host stack of a guest thread. Desktop hosts give every guest thread 64 MiB;
+/// iOS caps the usable virtual address space (~3.4 GiB on a 2 GB phone) and the
+/// guest space is a compact window inside it, so 8 MiB (the same order as the
+/// 1 MiB guest stack) keeps dozens of guest threads affordable.
+fn guest_host_stack() -> usize {
+    if cfg!(target_os = "ios") { 8 << 20 } else { 64 << 20 }
+}
+
 fn kernel() -> &'static (Mutex<Kernel>, Condvar) {
     static KERNEL: OnceLock<(Mutex<Kernel>, Condvar)> = OnceLock::new();
     KERNEL.get_or_init(|| {
@@ -107,7 +115,7 @@ pub(crate) fn spawn_guest(
     new.r[13] = stack_top - 16;
     std::thread::Builder::new()
         .name(name.clone())
-        .stack_size(64 << 20)
+        .stack_size(guest_host_stack())
         .spawn(move || {
             pin_guest_thread(entry);
             init_thread_tls(
@@ -277,7 +285,7 @@ pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_p
     new.r[13] = sp & !7;
     let spawned = std::thread::Builder::new()
         .name(format!("guest {name}"))
-        .stack_size(64 << 20)
+        .stack_size(guest_host_stack())
         .spawn(move || {
             pin_guest_thread(entry);
             divax_rt::system::set_thread_id(uid);
@@ -295,7 +303,16 @@ pub(crate) fn thread_start(mem: &mut GuestMemory, uid: u32, arg_size: u32, arg_p
             }
             notify();
         });
-    if spawned.is_ok() { 0 } else { 0x8002_8000 }
+    if spawned.is_ok() {
+        0
+    } else {
+        // Not started: put it back to dormant so a wait on it does not hang forever.
+        if let Some(t) = lock().threads.get_mut(&uid) {
+            t.run = Run::Dormant;
+        }
+        notify();
+        0x8002_8000
+    }
 }
 
 /// The platform's wait for a thread's end (`timeout`: microseconds at the address, none if 0):
@@ -382,7 +399,7 @@ pub(crate) fn spawn_display_queue(callback: u32) -> std::sync::mpsc::Sender<u32>
     let stack = crate::runtime::alloc_memblock_space(0x4000).unwrap_or(0);
     std::thread::Builder::new()
         .name("guest SceGxmDisplayQueue".into())
-        .stack_size(64 << 20)
+        .stack_size(guest_host_stack())
         .spawn(move || {
             crate::platform::guest_thread(1);
             divax_rt::system::set_thread_id(uid);
