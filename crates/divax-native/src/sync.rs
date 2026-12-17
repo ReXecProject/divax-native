@@ -730,18 +730,18 @@ pub unsafe fn g_81356fd0(c: &mut Cpu, _: &mut GuestMemory) {
 
 // ---- libc's mutex ------------------------------------------------------------------------------
 
-/// libc's own mutex (`0xc00143a4…`, for its streams, heap and other shared state): a bare
+/// libc's own mutex (`0xb00143a4…`, for its streams, heap and other shared state): a bare
 /// lightweight mutex work, created recursive. Each call answers 0 or the kernel's error code, and
 /// `EINVAL` for a null work.
 const LIBC_EINVAL: u32 = 0x8001_0016;
 const LIBC_MUTEX_ATTR: u32 = 0x2002;
 
-/// libc's mutex create (`0xc00143a4`): `(work, name)`.
+/// libc's mutex create (`0xb00143a4`): `(work, name)`.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c00143a4(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_b00143a4(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = if c.r[0] == 0 {
         LIBC_EINVAL
     } else {
@@ -750,12 +750,12 @@ pub unsafe fn g_c00143a4(c: &mut Cpu, _: &mut GuestMemory) {
     };
 }
 
-/// libc's mutex delete (`0xc00143da`).
+/// libc's mutex delete (`0xb00143da`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c00143da(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_b00143da(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = if c.r[0] == 0 {
         LIBC_EINVAL
     } else {
@@ -763,12 +763,12 @@ pub unsafe fn g_c00143da(c: &mut Cpu, _: &mut GuestMemory) {
     };
 }
 
-/// libc's mutex lock (`0xc00143f4`), no timeout.
+/// libc's mutex lock (`0xb00143f4`), no timeout.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c00143f4(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b00143f4(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = if c.r[0] == 0 {
         LIBC_EINVAL
     } else {
@@ -776,12 +776,12 @@ pub unsafe fn g_c00143f4(c: &mut Cpu, m: &mut GuestMemory) {
     };
 }
 
-/// libc's mutex unlock (`0xc0014412`).
+/// libc's mutex unlock (`0xb0014412`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c0014412(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_b0014412(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = if c.r[0] == 0 {
         LIBC_EINVAL
     } else {
@@ -797,7 +797,7 @@ const FIOS_OWNER: u32 = 0x20;
 const FIOS_COUNT: u32 = 0x24;
 const FIOS_COND_MUTEX: u32 = 0x10;
 /// libfios2's "no thread" id.
-const FIOS_NO_THREAD: u32 = 0xc012_cc20;
+const FIOS_NO_THREAD: u32 = 0xb012_cc20;
 
 /// libfios2 asserts these succeed (a breakpoint on the console); here they are noted once.
 fn fios_check(what: &'static str, code: u32) {
@@ -816,12 +816,12 @@ fn no_thread(m: &GuestMemory) -> u32 {
     m.read_u32(FIOS_NO_THREAD).unwrap_or(0)
 }
 
-/// `FiosMutex::lock(this)` (`0xc0121ffe`).
+/// `FiosMutex::lock(this)` (`0xb0121ffe`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c0121ffe(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b0121ffe(c: &mut Cpu, m: &mut GuestMemory) {
     let mutex = c.r[0];
     let code = lock(mutex, 1, 0, m);
     fios_check("fios mutex lock", code);
@@ -830,12 +830,12 @@ pub unsafe fn g_c0121ffe(c: &mut Cpu, m: &mut GuestMemory) {
     }
 }
 
-/// `FiosMutex::tryLock(this) -> bool` (`0xc0122024`).
+/// `FiosMutex::tryLock(this) -> bool` (`0xb0122024`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c0122024(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b0122024(c: &mut Cpu, m: &mut GuestMemory) {
     let mutex = c.r[0];
     c.r[1] = 1;
     try_lock_lw_mutex(c, m);
@@ -849,12 +849,12 @@ pub unsafe fn g_c0122024(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = u32::from(code == 0);
 }
 
-/// `FiosMutex::unlock(this)` (`0xc0122066`).
+/// `FiosMutex::unlock(this)` (`0xb0122066`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c0122066(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b0122066(c: &mut Cpu, m: &mut GuestMemory) {
     let mutex = c.r[0];
     if m.read_u32(mutex + FIOS_OWNER).unwrap_or(0) != divax_rt::system::thread_id() {
         fios_check(
@@ -881,12 +881,12 @@ fn fios_cond_mutex(m: &GuestMemory, cond: u32, what: &'static str) -> u32 {
     mutex
 }
 
-/// `FiosCond::wait(this)` (`0xc0121868`): the mutex shows no owner while it waits.
+/// `FiosCond::wait(this)` (`0xb0121868`): the mutex shows no owner while it waits.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c0121868(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b0121868(c: &mut Cpu, m: &mut GuestMemory) {
     let cond = c.r[0];
     let mutex = fios_cond_mutex(m, cond, "fios cond wait (mutex not held)");
     let me = divax_rt::system::thread_id();
@@ -896,23 +896,23 @@ pub unsafe fn g_c0121868(c: &mut Cpu, m: &mut GuestMemory) {
     fios_check("fios cond wait", code);
 }
 
-/// `FiosCond::signal(this)` (`0xc012197e`).
+/// `FiosCond::signal(this)` (`0xb012197e`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c012197e(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b012197e(c: &mut Cpu, m: &mut GuestMemory) {
     let cond = c.r[0];
     fios_cond_mutex(m, cond, "fios cond signal (mutex not held)");
     fios_check("fios cond signal", signal(cond, false));
 }
 
-/// `FiosCond::signalAll(this)` (`0xc01219aa`).
+/// `FiosCond::signalAll(this)` (`0xb01219aa`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_c01219aa(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_b01219aa(c: &mut Cpu, m: &mut GuestMemory) {
     let cond = c.r[0];
     fios_cond_mutex(m, cond, "fios cond signalAll (mutex not held)");
     fios_check("fios cond signalAll", signal(cond, true));
@@ -935,24 +935,24 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8144_95c0, delete_sema),
     (0x8144_9310, wait_sema),
     (0x8144_95d0, signal_sema),
-    (0xc012_3d78, create_lw_mutex),
-    (0xc012_3c28, create_lw_cond),
+    (0xb012_3d78, create_lw_mutex),
+    (0xb012_3c28, create_lw_cond),
     (0x8134_bfc4, g_8134bfc4),
     (0x8134_bfd4, g_8134bfd4),
     (0x8134_d37c, g_8134d37c),
     (0x8134_d384, g_8134d384),
     (0x8135_6fbc, g_81356fbc),
     (0x8135_6fd0, g_81356fd0),
-    (0xc001_43a4, g_c00143a4),
-    (0xc001_43da, g_c00143da),
-    (0xc001_43f4, g_c00143f4),
-    (0xc001_4412, g_c0014412),
-    (0xc012_1ffe, g_c0121ffe),
-    (0xc012_2024, g_c0122024),
-    (0xc012_2066, g_c0122066),
-    (0xc012_1868, g_c0121868),
-    (0xc012_197e, g_c012197e),
-    (0xc012_19aa, g_c01219aa),
+    (0xb001_43a4, g_b00143a4),
+    (0xb001_43da, g_b00143da),
+    (0xb001_43f4, g_b00143f4),
+    (0xb001_4412, g_b0014412),
+    (0xb012_1ffe, g_b0121ffe),
+    (0xb012_2024, g_b0122024),
+    (0xb012_2066, g_b0122066),
+    (0xb012_1868, g_b0121868),
+    (0xb012_197e, g_b012197e),
+    (0xb012_19aa, g_b01219aa),
 ];
 
 #[cfg(test)]
@@ -1008,19 +1008,19 @@ mod tests {
             unsafe { f(c, mem) };
             c.r[0]
         };
-        assert_eq!(call(&mut c, &mut mem, g_c00143a4, 0), LIBC_EINVAL);
-        assert_eq!(call(&mut c, &mut mem, g_c00143a4, work), 0);
-        assert_eq!(call(&mut c, &mut mem, g_c00143f4, work), 0);
-        assert_eq!(call(&mut c, &mut mem, g_c00143f4, work), 0);
-        assert_eq!(call(&mut c, &mut mem, g_c0014412, work), 0);
-        assert_eq!(call(&mut c, &mut mem, g_c0014412, work), 0);
+        assert_eq!(call(&mut c, &mut mem, g_b00143a4, 0), LIBC_EINVAL);
+        assert_eq!(call(&mut c, &mut mem, g_b00143a4, work), 0);
+        assert_eq!(call(&mut c, &mut mem, g_b00143f4, work), 0);
+        assert_eq!(call(&mut c, &mut mem, g_b00143f4, work), 0);
+        assert_eq!(call(&mut c, &mut mem, g_b0014412, work), 0);
+        assert_eq!(call(&mut c, &mut mem, g_b0014412, work), 0);
         assert_eq!(
-            call(&mut c, &mut mem, g_c0014412, work),
+            call(&mut c, &mut mem, g_b0014412, work),
             ERROR_LW_MUTEX_NOT_OWNED
         );
-        assert_eq!(call(&mut c, &mut mem, g_c00143da, work), 0);
+        assert_eq!(call(&mut c, &mut mem, g_b00143da, work), 0);
         assert_eq!(
-            call(&mut c, &mut mem, g_c00143f4, work),
+            call(&mut c, &mut mem, g_b00143f4, work),
             ERROR_UNKNOWN_LW_MUTEX_ID
         );
     }
@@ -1032,21 +1032,21 @@ mod tests {
         assert_eq!(call(create_lw_mutex, &[mx, 0, 0, 0], &mut mem), 0);
         mem.write_u32(mx + FIOS_OWNER, 0).unwrap();
         mem.write_u32(mx + FIOS_COUNT, 0).unwrap();
-        assert_eq!(call(|c, m| unsafe { g_c0122024(c, m) }, &[mx], &mut mem), 1);
+        assert_eq!(call(|c, m| unsafe { g_b0122024(c, m) }, &[mx], &mut mem), 1);
         assert_eq!(
             mem.read_u32(mx + FIOS_OWNER),
             Some(divax_rt::system::thread_id())
         );
         assert_eq!(mem.read_u32(mx + FIOS_COUNT), Some(1));
         // Held (not recursive): a second try fails and changes nothing.
-        assert_eq!(call(|c, m| unsafe { g_c0122024(c, m) }, &[mx], &mut mem), 0);
+        assert_eq!(call(|c, m| unsafe { g_b0122024(c, m) }, &[mx], &mut mem), 0);
         assert_eq!(mem.read_u32(mx + FIOS_COUNT), Some(1));
-        call(|c, m| unsafe { g_c0122066(c, m) }, &[mx], &mut mem);
+        call(|c, m| unsafe { g_b0122066(c, m) }, &[mx], &mut mem);
         assert_eq!(mem.read_u32(mx + FIOS_COUNT), Some(0));
         assert_eq!(mem.read_u32(mx + FIOS_OWNER), Some(0));
-        call(|c, m| unsafe { g_c0121ffe(c, m) }, &[mx], &mut mem);
+        call(|c, m| unsafe { g_b0121ffe(c, m) }, &[mx], &mut mem);
         assert_eq!(mem.read_u32(mx + FIOS_COUNT), Some(1));
-        call(|c, m| unsafe { g_c0122066(c, m) }, &[mx], &mut mem);
+        call(|c, m| unsafe { g_b0122066(c, m) }, &[mx], &mut mem);
     }
 
     #[test]

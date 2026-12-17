@@ -186,7 +186,7 @@ pub fn convert_zone(cpu: &mut Cpu, mem: &mut GuestMemory) {
     cpu.r[0] = 0;
 }
 
-/// The engine's links (`0x814475b0…`, `0x814487c0`) and libfios2's (`0xc0123ba8`, `GetTime64_t`).
+/// The engine's links (`0x814475b0…`, `0x814487c0`) and libfios2's (`0xb0123ba8`, `GetTime64_t`).
 pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8144_75b0, convert_zone),
     (0x8144_75c0, convert_zone),
@@ -196,7 +196,7 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8144_75f0, set_tick),
     (0x8144_7600, get_current_tick),
     (0x8144_7610, get_tick),
-    (0xc012_3ba8, get_time64),
+    (0xb012_3ba8, get_time64),
 ];
 
 #[cfg(test)]

@@ -121,13 +121,13 @@ impl GuestMemory {
     #[cfg(target_os = "ios")]
     fn new_ios_compact() -> Option<Self> {
         // Without `extended-virtual-addressing` (2 GB iPhone 7, sideloaded profiles), the
-        // usable address space is fragmented and the largest free range is ~1.375 GiB.
-        // With the module base and stack at 0xC000_0000 and no guest address below the
-        // game's 0x8100_0000 load address, PS Vita userland addresses live in
-        // `[0x8100_0000 .. 0xC014_0000)` (~1 GiB), leaving room for the app's own segments.
-        const UPPER_BASE: usize = 0x8100_0000;
-        // The libc and libfios2 modules end by 0xC014_0000; keep a small guard above them.
-        const SPAN: usize = 0x3F40_0000;
+        // usable address space is fragmented and a single free range can be well under
+        // 1 GiB. The game uses Vita addresses from 0x8000_0000 upward; with the module base
+        // and stack at 0xB000_0000 its userland lives in `[0x8000_0000 .. 0xB014_0000)`,
+        // which needs only ~770 MiB.
+        const UPPER_BASE: usize = 0x8000_0000;
+        // libc/libfios2 end by 0xB014_0000; 0xB040_0000 leaves a small guard above them.
+        const SPAN: usize = 0x3040_0000;
         match Self::new_upper_window(UPPER_BASE, SPAN) {
             Ok(mem) => {
                 eprintln!(

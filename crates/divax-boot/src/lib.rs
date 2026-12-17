@@ -40,7 +40,7 @@ const GUEST_SPACE: usize = 1 << 32;
 /// The main thread's stack: 1 MiB ending at the bundled modules' base
 /// (`MODULE_BASE`), far above the memblock range and the module's segments —
 /// the space below it is the guest pools' budget (`divax_native::memory`).
-pub const STACK_TOP: u32 = 0xC000_0000;
+pub const STACK_TOP: u32 = 0xB000_0000;
 pub const STACK_SIZE: u32 = 1 << 20;
 
 /// How a boot went.
@@ -81,7 +81,7 @@ impl Config {
 pub const LLE_MODULES: &[&str] = &["libc", "libfios2"];
 /// Where bundled modules are placed: every Vita module links at 0x8100_0000, so all but the game
 /// move, above the main thread's stack.
-const MODULE_BASE: u32 = 0xC000_0000;
+const MODULE_BASE: u32 = 0xB000_0000;
 
 /// A module placed in guest memory.
 struct Loaded {

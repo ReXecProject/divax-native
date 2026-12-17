@@ -21,10 +21,10 @@ use crate::heap::Heap;
 /// base, letting the engine's pools take what high-resolution packs ask for.
 /// On small machines it stays the size it always was.
 pub const START: u32 = 0x9000_0000;
-/// The range never grows past here: below the main stack at `0xC000_0000`.
-const SIZE_CEIL: u32 = 0x2FF0_0000;
+/// The range never grows past here: below the main stack at `0xB000_0000`.
+const SIZE_CEIL: u32 = 0x1FF0_0000;
 /// And never shrinks below the original range.
-const SIZE_FLOOR: u32 = 0x2F00_0000;
+const SIZE_FLOOR: u32 = 0x1F00_0000;
 
 /// The memblock range's size for this machine: an eighth of RAM clamped to
 /// [`SIZE_FLOOR`, [`SIZE_CEIL`]], or `DIVAX_POOL_MB` outright (still clamped
