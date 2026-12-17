@@ -6,7 +6,8 @@ use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[repr(C)]
 struct Format {
@@ -106,8 +107,29 @@ const PROPERTY_ENABLE_IO: u32 = 2003;
 const SCOPE_INPUT: u32 = 1;
 const SCOPE_OUTPUT: u32 = 2;
 
+/// The rate the game wants; used again when the session is reactivated on resume.
+static LAST_RATE: AtomicU32 = AtomicU32::new(48_000);
+
+/// Live RemoteIO units, so a background/foreground cycle can stop and restart every stream.
+static UNITS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn register_unit(unit: Unit) {
+    UNITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(unit as usize);
+}
+
+fn unregister_unit(unit: Unit) {
+    let mut units = UNITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = units.iter().position(|&u| u == unit as usize) {
+        units.swap_remove(i);
+    }
+}
+
 /// Configure `AVAudioSession` for game audio playback with low-latency buffering.
 fn configure_audio_session(rate: u32) {
+    LAST_RATE.store(rate.max(1), Ordering::Relaxed);
     let Some(cls) = AnyClass::get(c"AVAudioSession") else {
         return;
     };
@@ -128,6 +150,51 @@ fn configure_audio_session(rate: u32) {
         let _: Bool = msg_send![session, setPreferredSampleRate: f64::from(rate), error: &raw mut err];
         let _: Bool = msg_send![session, setPreferredIOBufferDuration: 0.005f64, error: &raw mut err];
         let _: Bool = msg_send![session, setActive: Bool::YES, error: &raw mut err];
+        let actual_rate: f64 = msg_send![session, sampleRate];
+        let io: f64 = msg_send![session, IOBufferDuration];
+        if actual_rate > 0.0 {
+            eprintln!(
+                "[audio] AVAudioSession {actual_rate:.0} Hz, IO buffer {:.2} ms",
+                io * 1000.0
+            );
+        }
+    }
+}
+
+/// The app left the foreground: stop every RemoteIO unit and deactivate the session so iOS can
+/// suspend the process cleanly. Existing devices stay valid and are restarted by [`resume`].
+pub fn suspend() {
+    let units: Vec<usize> = UNITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // SAFETY: unit pointers belong to live `Device`s (removed from the list on drop).
+    unsafe {
+        for unit in units {
+            AudioOutputUnitStop(unit as Unit);
+        }
+        if let Some(cls) = AnyClass::get(c"AVAudioSession") {
+            let session: *mut AnyObject = msg_send![cls, sharedInstance];
+            if !session.is_null() {
+                let mut err: *mut AnyObject = null_mut();
+                let _: Bool = msg_send![session, setActive: Bool::NO, error: &raw mut err];
+            }
+        }
+    }
+}
+
+/// The app came back to the foreground: reactivate the session and restart every live unit.
+pub fn resume() {
+    configure_audio_session(LAST_RATE.load(Ordering::Relaxed));
+    let units: Vec<usize> = UNITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // SAFETY: unit pointers belong to live `Device`s (removed from the list on drop).
+    unsafe {
+        for unit in units {
+            AudioOutputUnitStart(unit as Unit);
+        }
     }
 }
 
@@ -275,7 +342,12 @@ impl Device {
                 ) == 0
                 && AudioUnitInitialize(device.unit) == 0
                 && AudioOutputUnitStart(device.unit) == 0;
-            ok.then_some(device)
+            if ok {
+                register_unit(device.unit);
+                Some(device)
+            } else {
+                None
+            }
         }
     }
 
@@ -309,6 +381,7 @@ impl Drop for Device {
         // SAFETY: stopped and disposed before reclaiming `context`.
         unsafe {
             if !self.unit.is_null() {
+                unregister_unit(self.unit);
                 AudioOutputUnitStop(self.unit);
                 AudioUnitUninitialize(self.unit);
                 AudioComponentInstanceDispose(self.unit);

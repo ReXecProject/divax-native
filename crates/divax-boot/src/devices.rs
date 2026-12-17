@@ -187,9 +187,28 @@ pub fn set_mouse_touch(fingers: u8, x: u16, y: u16) {
 /// No host keyboard key or mouse touch is down any more (leaves connected gamepad state intact).
 pub fn release_buttons() {
     KEY_DOWN.store(0, Ordering::Release);
+    PENDING_TAP.store(0, Ordering::Release);
+    FRAME_TAP.store(0, Ordering::Release);
     KEY_STICKS.store(0x8080_8080, Ordering::Release);
     STAR_DOWN.store(0, Ordering::Release);
+    STAR_TAP.store(0, Ordering::Release);
+    STAR_FRAME_TAP.store(0, Ordering::Release);
+    STAR_BURST_UNTIL.store(0, Ordering::Release);
     MOUSE_TOUCH.store(0, Ordering::Release);
+}
+
+/// The app left the foreground: if a song is playing, press Start to open its pause menu
+/// (stopping the song clock while the app is suspended), then release it after a short hold.
+/// In menus Start is left alone when the game's own clock says no song is playing.
+pub fn pause_song_for_background() {
+    if !divax_rt::system::song_playing() {
+        return;
+    }
+    press_button("start", true);
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        press_button("start", false);
+    });
 }
 
 fn active_star_mask(frame: u64) -> u32 {

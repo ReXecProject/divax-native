@@ -1,6 +1,7 @@
 //! The renderer.
 
 use crate::WindowLayer;
+use crate::fast::{HashMap, HashSet};
 use crate::shader_cache::{ShaderCache, Variant};
 use divax_engine::gxp::{Category, Kind, Program};
 use divax_engine::msl::{self, Function};
@@ -12,11 +13,11 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Object<T> = Retained<ProtocolObject<T>>;
@@ -186,32 +187,91 @@ struct ProgDone {
     info: Function,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+const VERTEX_KEY_INLINE: usize = 64;
+
 struct VertexKey {
     hash: u64,
-    /// Attributes and streams, as plain numbers.
-    layout: Vec<u32>,
+    len: u32,
+    inline: [u32; VERTEX_KEY_INLINE],
+    extra: Option<Box<[u32]>>,
 }
 
 impl VertexKey {
     fn new(v: &VertexProgram) -> Self {
-        let mut layout = Vec::new();
-        for a in v.attributes.iter() {
-            layout.extend([
-                u32::from(a.stream),
-                u32::from(a.offset),
-                u32::from(a.format) << 8 | u32::from(a.components),
-                u32::from(a.register),
-            ]);
-        }
-        layout.push(u32::MAX);
-        for s in v.streams.iter() {
-            layout.push(u32::from(s.stride) << 16 | u32::from(s.index_source));
-        }
-        Self {
+        let mut key = Self {
             hash: v.hash,
-            layout,
+            len: 0,
+            inline: [0; VERTEX_KEY_INLINE],
+            extra: None,
+        };
+        let n = v.attributes.len() * 4 + 1 + v.streams.len();
+        if n <= VERTEX_KEY_INLINE {
+            let mut i = 0;
+            for a in v.attributes.iter() {
+                key.inline[i] = u32::from(a.stream);
+                key.inline[i + 1] = u32::from(a.offset);
+                key.inline[i + 2] = u32::from(a.format) << 8 | u32::from(a.components);
+                key.inline[i + 3] = u32::from(a.register);
+                i += 4;
+            }
+            key.inline[i] = u32::MAX;
+            i += 1;
+            for s in v.streams.iter() {
+                key.inline[i] = u32::from(s.stride) << 16 | u32::from(s.index_source);
+                i += 1;
+            }
+            key.len = i as u32;
+        } else {
+            let mut layout = Vec::with_capacity(n);
+            for a in v.attributes.iter() {
+                layout.extend([
+                    u32::from(a.stream),
+                    u32::from(a.offset),
+                    u32::from(a.format) << 8 | u32::from(a.components),
+                    u32::from(a.register),
+                ]);
+            }
+            layout.push(u32::MAX);
+            for s in v.streams.iter() {
+                layout.push(u32::from(s.stride) << 16 | u32::from(s.index_source));
+            }
+            key.len = layout.len() as u32;
+            key.extra = Some(layout.into_boxed_slice());
         }
+        key
+    }
+
+    fn layout(&self) -> &[u32] {
+        match &self.extra {
+            Some(extra) => extra,
+            None => &self.inline[..self.len as usize],
+        }
+    }
+}
+
+impl Clone for VertexKey {
+    fn clone(&self) -> Self {
+        Self {
+            hash: self.hash,
+            len: self.len,
+            inline: self.inline,
+            extra: self.extra.clone(),
+        }
+    }
+}
+
+impl PartialEq for VertexKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.layout() == other.layout()
+    }
+}
+
+impl Eq for VertexKey {}
+
+impl std::hash::Hash for VertexKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.hash, state);
+        std::hash::Hash::hash(self.layout(), state);
     }
 }
 
@@ -345,6 +405,19 @@ impl std::ops::Deref for Bytes {
 static LAST_GPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When the GPU finished the frame before (`f64` bits, GPU clock).
 static LAST_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Time the render thread spent waiting on the GPU for a finished arena, and on the layer
+/// for a drawable, in nanoseconds. Subtracted from the frame's CPU time for dynamic resolution
+/// so vsync waits do not read as render work on phones.
+static WAIT_GPU_NS: AtomicU64 = AtomicU64::new(0);
+static WAIT_IMAGE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The last frame's waits in milliseconds: (GPU arena, drawable).
+pub fn last_waits() -> (f32, f32) {
+    (
+        WAIT_GPU_NS.load(Ordering::Relaxed) as f32 / 1_000_000.0,
+        WAIT_IMAGE_NS.load(Ordering::Relaxed) as f32 / 1_000_000.0,
+    )
+}
 
 /// Encoders made, by kind (pass, blit, clear), for `DIVAX_GPU_TIME`.
 static ENCODERS: [std::sync::atomic::AtomicU32; 3] =
@@ -534,8 +607,11 @@ fn bytes_of<T: Copy>(v: &T) -> NonNull<c_void> {
 impl Arena {
     /// Wait until the GPU is done with it and start over.
     fn reset(&mut self) {
+        WAIT_GPU_NS.store(0, Ordering::Relaxed);
         if let Some(b) = self.busy.take() {
+            let started = std::time::Instant::now();
             b.waitUntilCompleted();
+            WAIT_GPU_NS.store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         self.blobs.clear();
         self.current = 0;
@@ -656,49 +732,49 @@ impl Renderer {
             completed: None,
             device,
             queue,
-            programs: HashMap::new(),
-            vertex: HashMap::new(),
-            fragment: HashMap::new(),
-            pipelines: HashMap::new(),
-            compiling: HashMap::new(),
+            programs: HashMap::default(),
+            vertex: HashMap::default(),
+            fragment: HashMap::default(),
+            pipelines: HashMap::default(),
+            compiling: HashMap::default(),
             async_tx: None,
             async_rx: None,
             warming: false,
-            pending_progs: HashMap::new(),
+            pending_progs: HashMap::default(),
             prog_tx: None,
             prog_rx: None,
-            pending_textures: HashMap::new(),
-            decoded_textures: HashMap::new(),
-            tex_errors: HashMap::new(),
+            pending_textures: HashMap::default(),
+            decoded_textures: HashMap::default(),
+            tex_errors: HashMap::default(),
             tex_tx: None,
             tex_rx: None,
             upload_frame: 0,
             upload_bytes: 0,
             upload_count: 0,
-            depth_states: HashMap::new(),
-            samplers: HashMap::new(),
-            textures: HashMap::new(),
+            depth_states: HashMap::default(),
+            samplers: HashMap::default(),
+            textures: HashMap::default(),
             texture_bytes: 0,
             max_texture_bytes: divax_engine::texture_budget_bytes(),
-            static_buffers: HashMap::new(),
-            seen_static: HashSet::new(),
+            static_buffers: HashMap::default(),
+            seen_static: HashSet::default(),
             static_bytes: 0,
             max_static_bytes: DEFAULT_MAX_STATIC_BYTES,
-            copies: HashMap::new(),
-            stale: HashMap::new(),
-            depths: HashMap::new(),
+            copies: HashMap::default(),
+            stale: HashMap::default(),
+            depths: HashMap::default(),
             surfaces: BTreeMap::new(),
             rescaled: BTreeMap::new(),
             arenas: Default::default(),
             frame: 0,
             scale_q: 4,
             show: None,
-            blits: HashMap::new(),
+            blits: HashMap::default(),
             over: None,
             overlay: None,
             overlay_tex: None,
             yuv: Default::default(),
-            yuv_slots: HashMap::new(),
+            yuv_slots: HashMap::default(),
         })
     }
 
@@ -2064,8 +2140,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
         let mut parsed_variants: Vec<(&Variant, Arc<Parsed>, Arc<Parsed>)> = Vec::with_capacity(n);
         let mut vertex_jobs: Vec<(VertexKey, Arc<Parsed>, VertexProgram)> = Vec::new();
         let mut fragment_jobs: Vec<((u64, u32), Arc<Parsed>)> = Vec::new();
-        let mut seen_v: HashSet<VertexKey> = HashSet::new();
-        let mut seen_f: HashSet<(u64, u32)> = HashSet::new();
+        let mut seen_v: HashSet<VertexKey> = HashSet::default();
+        let mut seen_f: HashSet<(u64, u32)> = HashSet::default();
 
         for v in &variants {
             let parsed = self
@@ -2088,7 +2164,7 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
 
         let total_jobs = vertex_jobs.len() + fragment_jobs.len();
         if total_jobs > 0 {
-            let max_threads = if cfg!(target_os = "ios") { 2 } else { 12 };
+            let max_threads = if cfg!(target_os = "ios") { 4 } else { 12 };
             let threads = std::env::var("DIVAX_WARM_THREADS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -2098,7 +2174,7 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                         .clamp(1, max_threads)
                 })
                 .max(1);
-            type MslSlot = Mutex<Option<Result<Function, String>>>;
+            type MslSlot = Mutex<Option<Result<(SendFn, Function), String>>>;
             let v_count = vertex_jobs.len();
             let next = AtomicUsize::new(0);
             let done = AtomicUsize::new(0);
@@ -2106,25 +2182,46 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                 (0..vertex_jobs.len()).map(|_| Mutex::new(None)).collect();
             let f_results: Vec<MslSlot> =
                 (0..fragment_jobs.len()).map(|_| Mutex::new(None)).collect();
+            let device = SendDevice(self.device.clone());
 
             std::thread::scope(|scope| {
                 for _ in 0..threads.min(total_jobs) {
-                    scope.spawn(|| {
+                    let device = &device;
+                    let (next, done) = (&next, &done);
+                    let (v_results, f_results) = (&v_results, &f_results);
+                    let (vertex_jobs, fragment_jobs) = (&vertex_jobs, &fragment_jobs);
+                    scope.spawn(move || {
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             if i >= total_jobs {
                                 break;
                             }
-                            if i < v_count {
+                            let res = if i < v_count {
                                 let (_, ref vs, ref vp) = vertex_jobs[i];
-                                let res = msl::vertex(&vs.program, &vs.primary, vp);
-                                *v_results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                                msl::vertex(&vs.program, &vs.primary, vp).and_then(|info| {
+                                    autoreleasepool(|_| {
+                                        let function =
+                                            Self::compile_on(&device.0, &info.source, "vmain")?;
+                                        Ok((SendFn(function), info))
+                                    })
+                                })
                             } else {
                                 let fi = i - v_count;
                                 let ((_, natural), ref fs) = fragment_jobs[fi];
-                                let res = msl::fragment(&fs.program, &fs.primary, natural);
-                                *f_results[fi].lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(res);
+                                msl::fragment(&fs.program, &fs.primary, natural).and_then(|info| {
+                                    autoreleasepool(|_| {
+                                        let function =
+                                            Self::compile_on(&device.0, &info.source, "fmain")?;
+                                        Ok((SendFn(function), info))
+                                    })
+                                })
+                            };
+                            if i < v_count {
+                                *v_results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            } else {
+                                *f_results[i - v_count]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(res);
                             }
                             done.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2132,7 +2229,7 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                 }
                 loop {
                     let finished = done.load(Ordering::Relaxed);
-                    progress(self, shown(finished as f64 / total_jobs as f64 * 0.2), n);
+                    progress(self, shown(finished as f64 / total_jobs as f64 * 0.35), n);
                     if finished >= total_jobs {
                         break;
                     }
@@ -2140,36 +2237,20 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                 }
             });
 
-            let compile_total = (vertex_jobs.len() + fragment_jobs.len()).max(1);
-            let mut compile_done = 0usize;
             for ((key, _, _), made) in vertex_jobs.into_iter().zip(v_results) {
                 if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    let compiled = autoreleasepool(|_| {
-                        res.and_then(|info| {
-                            let function = self.compile(&info.source, "vmain")?;
-                            Ok(Rc::new(Compiled { function, info }))
-                        })
-                    });
+                    let compiled = res.map(|(f, info)| Rc::new(Compiled { function: f.0, info }));
                     self.vertex.insert(key, compiled);
                 }
-                compile_done += 1;
-                progress(self, shown(0.1 + 0.1 * (compile_done as f64 / compile_total as f64)), n);
             }
             for ((key, _), made) in fragment_jobs.into_iter().zip(f_results) {
                 if let Some(res) = made.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    let compiled = autoreleasepool(|_| {
-                        res.and_then(|info| {
-                            let function = self.compile(&info.source, "fmain")?;
-                            Ok(Rc::new(Compiled { function, info }))
-                        })
-                    });
+                    let compiled = res.map(|(f, info)| Rc::new(Compiled { function: f.0, info }));
                     self.fragment.insert(key, compiled);
                 }
-                compile_done += 1;
-                progress(self, shown(0.1 + 0.1 * (compile_done as f64 / compile_total as f64)), n);
             }
         } else {
-            progress(self, shown(0.2), n);
+            progress(self, shown(0.35), n);
         }
 
         let mut ready = 0;
@@ -2182,7 +2263,7 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
                     ready += 1;
                 }
             });
-            progress(self, shown(0.2 + 0.8 * ((i + 1) as f64 / pv_len as f64)), n);
+            progress(self, shown(0.35 + 0.65 * ((i + 1) as f64 / pv_len as f64)), n);
         }
         self.warming = false;
         if let Some((ref archive, ref archive_path)) = self.binary_archive
@@ -3001,8 +3082,8 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
             None
         };
         let inv_scale = 1.0 / scale;
-        let mut copied = HashMap::new();
-        let mut batch = Vec::new();
+        let mut copied = HashMap::default();
+        let mut batch = Vec::with_capacity(scene.draws.len());
         let mut first = true;
         for draw in &scene.draws {
             // Drain newly parsed programs first so `samples_surface` sees programs
@@ -3287,7 +3368,11 @@ fragment float4 fover(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
         } else {
             None
         };
-        let Some(drawable) = layer.next() else {
+        WAIT_IMAGE_NS.store(0, Ordering::Relaxed);
+        let wait_started = std::time::Instant::now();
+        let drawable = layer.next();
+        WAIT_IMAGE_NS.store(wait_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let Some(drawable) = drawable else {
             return Ok(());
         };
         let onto = objc2_quartz_core::CAMetalDrawable::texture(&*drawable);

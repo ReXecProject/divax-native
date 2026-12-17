@@ -115,7 +115,8 @@ pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
             c.r[0] = 0;
             return;
         };
-        let sleep_dur = if p.output.is_none() {
+        let audible = is_audible() && p.output.is_some();
+        let sleep_dur = if !audible {
             let now = Instant::now();
             let due = p.until.unwrap_or(now).max(now);
             let step = Duration::from_micros(p.len as u64 * 1_000_000 / u64::from(p.rate.max(1)));
@@ -124,7 +125,13 @@ pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
         } else {
             None
         };
-        (p.len, p.rate, p.channels, p.output.clone(), sleep_dur)
+        (
+            p.len,
+            p.rate,
+            p.channels,
+            if audible { p.output.clone() } else { None },
+            sleep_dur,
+        )
     };
 
     if let Some(out) = output {

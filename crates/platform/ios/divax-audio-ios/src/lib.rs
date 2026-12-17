@@ -41,6 +41,9 @@ mod stub {
         pub fn wait(&self, _timeout: Duration) {}
     }
 
+    pub fn suspend() {}
+    pub fn resume() {}
+
     pub fn realtime_thread(
         _period: Duration,
         _computation: Duration,

@@ -149,12 +149,18 @@ pub struct LiveFrame {
     /// When the game handed the frame over.
     pub made: std::time::Instant,
     data: FastMap<u64, Arc<Vec<u8>>>,
-    programs: FastMap<u64, Arc<Vec<u8>>>,
+}
+
+/// The GXP bytes of a program the game registered, by hash. Parsed programs are cached in the
+/// renderer, so this is only called the first time a program is drawn; keeping it out of every
+/// frame removes a per-frame map build from the guest's display thread.
+pub fn program_bytes(hash: u64) -> Option<Arc<Vec<u8>>> {
+    capture().gxp.get(&hash).cloned()
 }
 
 impl divax_engine::raster::Store for LiveFrame {
     fn program(&self, hash: u64) -> Option<Arc<Vec<u8>>> {
-        self.programs.get(&hash).cloned()
+        program_bytes(hash)
     }
     fn blob(&self, hash: u64) -> Option<Arc<Vec<u8>>> {
         self.data.get(&hash).cloned()
@@ -1059,15 +1065,10 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
                 }
             }
         }
-        let programs = used_programs(&frame)
-            .into_iter()
-            .filter_map(|hash| Some((hash, c.gxp.get(&hash)?.clone())))
-            .collect();
         let live = LiveFrame {
             made: std::time::Instant::now(),
             frame,
             data: recording.data,
-            programs,
         };
         c.live.clone().map(|tx| (tx, live))
     } else {

@@ -20,6 +20,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 #[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -840,6 +841,20 @@ fn max_behind(_gpu: Option<f32>) -> usize {
 }
 
 /// [`render`] on the GPU, into the window's layer.
+/// The app is in the background (iOS/Android lifecycle): the renderer hands frames straight
+/// back instead of asking the layer for drawables and presenting, which can block while the
+/// app is not visible and stall the guest's frame queue.
+static BACKGROUNDED: AtomicBool = AtomicBool::new(false);
+
+/// Tell the renderer whether the app is in the background.
+pub fn set_backgrounded(on: bool) {
+    BACKGROUNDED.store(on, Ordering::Release);
+}
+
+fn backgrounded() -> bool {
+    BACKGROUNDED.load(Ordering::Acquire)
+}
+
 pub fn render_gpu(
     frames: &Receiver<LiveFrame>,
     target: &Receiver<Target>,
@@ -981,6 +996,7 @@ pub fn render_gpu(
     let mut pacer = Pacer::default();
     let mut last_made: Option<Instant> = None;
     let mut last_frame_made: Option<Instant> = None;
+    let mut suspended = false;
     // Keep 2 requested frames ahead so the guest records frame N+1 while frame N renders,
     // preventing alternating dropped frames (~30.1 fps) and swapchain flicker.
     divax_boot::capture::request_live_min(2);
@@ -988,6 +1004,46 @@ pub fn render_gpu(
         let Ok(mut live) = frames.recv() else {
             return Ok(());
         };
+        if backgrounded() {
+            // The app is not visible: never block on a drawable or present. Wait for work
+            // already committed, then hand the guest's frames straight back so it keeps running
+            // (and can open its pause menu) until iOS suspends it; timing restarts cleanly when
+            // it returns.
+            if !suspended {
+                renderer.finish();
+            }
+            suspended = true;
+            divax_boot::capture::frame_done(live.frame.index);
+            while let Ok(newer) = frames.try_recv() {
+                divax_boot::capture::frame_done(newer.frame.index);
+            }
+            divax_boot::capture::request_live_min(2);
+            let pending: Vec<Target> = early.drain(..).chain(target.try_iter()).collect();
+            for told in pending {
+                match told {
+                    Target::Lost(done) => {
+                        renderer.finish();
+                        layer = None;
+                        let _ = done.send(());
+                    }
+                    Target::ResetDevice(done) => {
+                        let _ = done.send(());
+                    }
+                    Target::Layer(new) => {
+                        new.set_vsync(options.vsync);
+                        layer = Some(new);
+                    }
+                    other => early.push(other),
+                }
+            }
+            continue;
+        }
+        if suspended {
+            suspended = false;
+            last_made = None;
+            last_frame_made = None;
+            pacer = Pacer::default();
+        }
         if reset_pending {
             #[cfg(windows)]
             reset_device!(renderer, layer, ceiling_q, direct);

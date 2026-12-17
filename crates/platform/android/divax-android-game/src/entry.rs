@@ -555,10 +555,20 @@ impl Loop {
                 }
             }
             Main::Pause => {
+                divax_cli::window::set_backgrounded(true);
+                divax_gpu::set_present_paused(true);
                 divax_native::sound::set_audible(false);
+                divax_native::sound::suspend_output();
                 divax_boot::devices::release_buttons();
+                divax_boot::devices::pause_song_for_background();
             }
-            Main::Resume => divax_native::sound::set_audible(true),
+            Main::Resume => {
+                divax_boot::devices::release_buttons();
+                divax_native::sound::resume_output();
+                divax_native::sound::set_audible(true);
+                divax_gpu::set_present_paused(false);
+                divax_cli::window::set_backgrounded(false);
+            }
             Main::Destroy => {
                 eprintln!("[android] closed");
                 std::process::exit(0);

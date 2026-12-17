@@ -101,6 +101,17 @@ pub(crate) fn is_audible() -> bool {
     AUDIBLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Stop the host audio output while the app is in the background: drops pushes and returns
+/// device waits at once so the stopped device cannot stall the sound thread.
+pub fn suspend_output() {
+    divax_audio::suspend();
+}
+
+/// Restart the host audio output when the app returns to the foreground.
+pub fn resume_output() {
+    divax_audio::resume();
+}
+
 /// `DIVAX_TRACE_SOUND=1`: plays, stops, ends and volume changes of the engine's voices.
 fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -512,9 +523,12 @@ pub(crate) fn mix_f32_to_i16(samples: &[[f32; 2]], out: &mut Vec<i16>) {
 /// Hand an update to the device, and wait for it as the device's clock says. `pcm` is the
 /// sound thread's reusable conversion buffer.
 fn output(samples: &[[f32; 2]], pcm: &mut Vec<i16>) {
-    mix_f32_to_i16(samples, pcm);
     let mut x = mixer();
-    let Some(out) = x.output.clone() else {
+    let audible = is_audible();
+    let device = if audible { x.output.clone() } else { None };
+    let Some(out) = device else {
+        // Silent (or in the background): keep the mix's real-time pace without touching the
+        // sound device, whose callback may be stopped while the app is suspended.
         let now = Instant::now();
         let due = x.until.unwrap_or(now).max(now);
         x.until =
@@ -523,6 +537,7 @@ fn output(samples: &[[f32; 2]], pcm: &mut Vec<i16>) {
         std::thread::sleep(due - now);
         return;
     };
+    mix_f32_to_i16(samples, pcm);
     // The lock is not held while waiting: the game's threads start and stop voices meanwhile.
     drop(x);
     mix_mod_audio(pcm, 2);
@@ -1188,7 +1203,7 @@ pub unsafe fn g_8138de8a(c: &mut Cpu, m: &mut GuestMemory) {
     // Real time, as Core Audio's own threads: an update every 2.67 ms, a fraction of a millisecond
     // of work, done well within the few milliseconds that are queued ahead.
     let quantum = Duration::from_micros(GRANULARITY as u64 * 1_000_000 / u64::from(RATE));
-    divax_audio::realtime_thread(quantum, Duration::from_millis(3), quantum);
+    divax_audio::realtime_thread(quantum, quantum / 4, quantum / 2);
     let traced = divax_audio::trace::on();
     // Reused every quantum: the mix and its i16 conversion allocate nothing in steady state.
     let mut mixed = Vec::new();

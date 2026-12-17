@@ -28,6 +28,28 @@ use divax_audio_windows as os;
 /// Samples (not frames) the ring holds: about 0.68 s of 48 kHz stereo.
 const CAPACITY: usize = 1 << 15;
 
+/// The app is in the background: no sample is pushed and waits return at once, so a
+/// stopped audio device never stalls the game's sound thread (or leaves a stale ring).
+static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pause the audio output while the app is in the background.
+pub fn suspend() {
+    SUSPENDED.store(true, Ordering::Release);
+    #[cfg(target_os = "ios")]
+    os::suspend();
+}
+
+/// Resume the audio output when the app returns to the foreground.
+pub fn resume() {
+    #[cfg(target_os = "ios")]
+    os::resume();
+    SUSPENDED.store(false, Ordering::Release);
+}
+
+fn suspended() -> bool {
+    SUSPENDED.load(Ordering::Acquire)
+}
+
 /// The single-producer, single-consumer ring between the game and the device.
 struct Ring {
     samples: Box<[AtomicU32]>,
@@ -220,6 +242,9 @@ impl Output {
     }
 
     pub fn push(&self, samples: &[i16]) {
+        if suspended() {
+            return;
+        }
         self.ring.push(samples);
         if trace::on() {
             trace::report(
@@ -240,7 +265,7 @@ impl Output {
     /// some (no polling, no timer), or until `timeout` passes.
     pub fn wait_until_queued(&self, frames: usize, timeout: std::time::Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        while self.queued() > frames {
+        while !suspended() && self.queued() > frames {
             let now = std::time::Instant::now();
             if now >= deadline {
                 break;

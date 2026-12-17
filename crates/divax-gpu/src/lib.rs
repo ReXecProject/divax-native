@@ -40,10 +40,27 @@ pub fn last_waits() -> Option<(f32, f32)> {
     {
         Some(divax_vulkan::last_waits())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        Some(divax_metal::last_waits())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     {
         None
     }
+}
+
+/// Pause/resume taking drawables from the window layer (iOS background).
+pub fn set_present_paused(paused: bool) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    divax_metal::set_present_paused(paused);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = paused;
 }
 
 /// The name of the GPU API in use, for messages.

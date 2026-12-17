@@ -6,7 +6,60 @@ use divax_input_core::{Controller, Pulse, RawGamepad, Target, detect_kind};
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{msg_send, sel};
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+extern "C" fn play_ui_feedback(ctx: *mut c_void) {
+    // SAFETY: `ctx` is the Box<(isize, f64)> handed to dispatch_async_f below.
+    let (style, intensity) = *unsafe { Box::from_raw(ctx.cast::<(isize, f64)>()) };
+    unsafe {
+        let Some(cls) = AnyClass::get(c"UIImpactFeedbackGenerator") else {
+            return;
+        };
+        let generator: *mut AnyObject = msg_send![cls, alloc];
+        let generator: *mut AnyObject = msg_send![generator, initWithStyle: style];
+        if generator.is_null() {
+            return;
+        }
+        let _: () = msg_send![generator, prepare];
+        let _: () = msg_send![generator, impactOccurredWithIntensity: intensity];
+        let _: () = msg_send![generator, release];
+    }
+}
+
+/// UIKit's Taptic Engine feedback, for devices where Core Haptics is unavailable
+/// (iPhone 7 supports UIImpactFeedbackGenerator but not CHHapticEngine).
+fn uikit_feedback(pulse: Pulse) -> bool {
+    let intensity = pulse.strong.max(pulse.weak).clamp(0.0, 1.0);
+    if intensity <= 0.0 {
+        return false;
+    }
+    // UIImpactFeedbackStyle: light 0, medium 1, heavy 2.
+    let style: isize = if intensity >= 0.75 {
+        2
+    } else if intensity >= 0.45 {
+        1
+    } else {
+        0
+    };
+    let payload = Box::into_raw(Box::new((style, f64::from(intensity))));
+    unsafe {
+        dispatch_async_f(
+            (&raw const _dispatch_main_q).cast(),
+            payload.cast(),
+            play_ui_feedback,
+        );
+    }
+    true
+}
 
 #[link(name = "GameController", kind = "framework")]
 unsafe extern "C" {
@@ -215,7 +268,7 @@ pub fn rumble(target: Target, pulse: Pulse) -> bool {
             return false;
         };
         if engine.is_null() {
-            return false;
+            return uikit_feedback(pulse);
         }
         let intensity = pulse.strong.max(pulse.weak).clamp(0.0, 1.0);
         let sharpness = if pulse.weak >= pulse.strong { 0.8 } else { 0.3 };
@@ -233,7 +286,7 @@ pub fn rumble(target: Target, pulse: Pulse) -> bool {
         ];
         let event = autorelease(event);
         if event.is_null() {
-            return false;
+            return uikit_feedback(pulse);
         }
         let pattern: *mut AnyObject = msg_send![pattern_class, alloc];
         let pattern: *mut AnyObject = msg_send![
@@ -244,7 +297,7 @@ pub fn rumble(target: Target, pulse: Pulse) -> bool {
         ];
         let pattern = autorelease(pattern);
         if pattern.is_null() {
-            return false;
+            return uikit_feedback(pulse);
         }
         let player: *mut AnyObject = msg_send![
             engine,
@@ -257,18 +310,22 @@ pub fn rumble(target: Target, pulse: Pulse) -> bool {
                     let _: () = msg_send![old as *mut AnyObject, release];
                 }
             });
-            return false;
+            return uikit_feedback(pulse);
         }
         let ok: Bool = msg_send![
             player,
             startAtTime: 0.0f64,
             error: std::ptr::null_mut::<*mut AnyObject>()
         ];
+        if !ok.as_bool() {
+            let _: () = msg_send![player, release];
+            return uikit_feedback(pulse);
+        }
         let _: *mut AnyObject = msg_send![player, retain];
         if let Some(old) = PLAYERS.with(|m| m.borrow_mut().insert(key, player as usize)) {
             let _: () = msg_send![old as *mut AnyObject, release];
         }
-        ok.as_bool()
+        true
     })
 }
 

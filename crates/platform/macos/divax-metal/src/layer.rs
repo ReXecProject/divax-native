@@ -9,7 +9,7 @@ use objc2_metal::{MTLCreateSystemDefaultDevice, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub struct WindowLayer(Retained<CAMetalLayer>);
 
@@ -59,6 +59,15 @@ pub(crate) fn watch_presented(drawable: &ProtocolObject<dyn CAMetalDrawable>) {
     unsafe { drawable.addPresentedHandler(block2::RcBlock::as_ptr(&block)) };
 }
 
+/// Pause asking the layer for drawables while the app is in the background: `nextDrawable`
+/// can wait for a visible presentation that will not come, stalling the render thread (and the
+/// guest's frame queue behind it) until the app returns.
+static PRESENT_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_present_paused(paused: bool) {
+    PRESENT_PAUSED.store(paused, Ordering::Release);
+}
+
 // SAFETY: a CAMetalLayer may be asked for drawables and resized from any one thread; only the
 // thread that owns this does so.
 unsafe impl Send for WindowLayer {}
@@ -78,6 +87,7 @@ impl WindowLayer {
         layer.setOpaque(true);
         // Double-buffering caps queued presentable frames to 1 ahead instead of 2 (-16.7 ms at 60 Hz).
         layer.setMaximumDrawableCount(2);
+        layer.setAllowsNextDrawableTimeout(true);
         // SAFETY: the caller gives a live NSView on the main thread.
         let view: &NSView = unsafe { view.cast().as_ref() };
         if let Some(window) = view.window() {
@@ -133,6 +143,7 @@ impl WindowLayer {
         layer.setFramebufferOnly(true);
         layer.setOpaque(true);
         layer.setMaximumDrawableCount(2);
+        layer.setAllowsNextDrawableTimeout(true);
         if let Some(screen_cls) = AnyClass::get(c"UIScreen") {
             let screen: *mut AnyObject = unsafe { msg_send![screen_cls, mainScreen] };
             if !screen.is_null() {
@@ -172,6 +183,9 @@ impl WindowLayer {
     }
 
     pub(crate) fn next(&self) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
+        if PRESENT_PAUSED.load(Ordering::Acquire) {
+            return None;
+        }
         self.0.nextDrawable()
     }
 

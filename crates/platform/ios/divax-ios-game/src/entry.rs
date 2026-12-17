@@ -347,6 +347,19 @@ impl TouchRuntime {
         self.controls = Some(controls);
     }
 
+    fn clear_touches(&mut self) {
+        self.held.clear();
+        self.panel_anchor = None;
+        self.panel_pulse = None;
+        self.skipping = false;
+        if let Some(c) = self.controls.as_mut()
+            && c.set_pressed(&self.held)
+            && !self.pad_active
+        {
+            Self::draw_controls(c);
+        }
+    }
+
     fn fingers(&mut self, points: &[(f32, f32)]) {
         use divax_boot::devices;
         if self.pad_active && !points.is_empty() {
@@ -758,12 +771,34 @@ unsafe extern "C" fn view_touches(
 }
 
 unsafe extern "C" fn app_will_resign_active(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
-    divax_native::sound::set_audible(false);
+    boot_log("willResignActive");
+    divax_cli::window::set_backgrounded(true);
+    divax_gpu::set_present_paused(true);
+    if let Some(rt_lock) = RUNTIME.get() {
+        rt_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_touches();
+    }
     divax_boot::devices::release_buttons();
+    divax_boot::devices::pause_song_for_background();
+    divax_native::sound::set_audible(false);
+    divax_native::sound::suspend_output();
 }
 
 unsafe extern "C" fn app_did_become_active(_this: &AnyObject, _cmd: Sel, _app: *mut AnyObject) {
+    boot_log("didBecomeActive");
+    divax_boot::devices::release_buttons();
+    if let Some(rt_lock) = RUNTIME.get() {
+        rt_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_touches();
+    }
+    divax_native::sound::resume_output();
     divax_native::sound::set_audible(true);
+    divax_gpu::set_present_paused(false);
+    divax_cli::window::set_backgrounded(false);
 }
 
 unsafe extern "C" fn app_did_finish_launching(
