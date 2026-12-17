@@ -774,7 +774,7 @@ impl Renderer11 {
     }
 
     pub fn set_scale_q(&mut self, scale_q: u32) {
-        let scale_q = scale_q.clamp(4, 32);
+        let scale_q = scale_q.clamp(2, 32);
         if scale_q != self.scale_q {
             self.finish();
             self.surfaces.clear();

@@ -619,6 +619,8 @@ struct Pacer {
     fast_since: Option<Instant>,
     /// Measured work per quarter-step scale, and when.
     seen: BTreeMap<u32, (f32, Instant)>,
+    /// Decaying count of frames that crossed a vsync deadline (micro-stutters).
+    drops: u32,
 }
 
 impl Pacer {
@@ -669,6 +671,7 @@ impl Pacer {
         self.started = None;
         self.slow_since = None;
         self.fast_since = None;
+        self.drops = 0;
     }
 
     /// Predicted render work at `to` from `seconds` at `from`: the measured time at `to` when
@@ -714,14 +717,22 @@ impl Pacer {
         if self.frames < 6 || now - started < Duration::from_millis(250) {
             return None;
         }
+        // A frame that took over 1.5 budgets missed a vsync. Sporadic spikes decay away; a
+        // steady stream of micro-stutters counts up and asks for more GPU headroom.
+        if frame_seconds > budget * 1.5 {
+            self.drops = self.drops.saturating_add(2);
+        } else if frame_seconds > 0.0 {
+            self.drops = self.drops.saturating_sub(1);
+        }
         let average = self.average;
         let frame_average = self.frame_average;
         self.seen.insert(scale_q, (average, now));
         let work_slow = average > budget * Self::HIGH;
         let frame_slow = frame_average > budget * Self::GAP_HIGH;
-        let slow = work_slow || frame_slow;
+        let drop_slow = self.drops >= 3;
+        let slow = work_slow || frame_slow || drop_slow;
         self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
-        let patience = if average > budget * 1.15 || frame_average > budget * 1.25 {
+        let patience = if average > budget * 1.15 || frame_average > budget * 1.25 || drop_slow {
             0.12
         } else {
             0.25
@@ -732,7 +743,11 @@ impl Pacer {
             // Time follows pixels, scale squared: straight to the scale aimed for. When only
             // the frame interval is over budget (render work itself is fast), step down one
             // quarter-step at a time rather than jumping to the minimum.
-            let basis = average.max(if frame_slow { budget * Self::HIGH } else { 0.0 });
+            let basis = average.max(if frame_slow || drop_slow {
+                budget * Self::HIGH
+            } else {
+                0.0
+            });
             let factor = (budget * Self::AIM / basis).sqrt();
             let next = ((scale_q as f32 * factor) as u32).clamp(min, scale_q - 1);
             self.restart();
@@ -997,6 +1012,17 @@ pub fn render_gpu(
     let mut last_made: Option<Instant> = None;
     let mut last_frame_made: Option<Instant> = None;
     let mut suspended = false;
+    // Low-frequency frame health line in the phone log: cadence, spikes, CPU/GPU waits.
+    let log_stats = cfg!(target_os = "ios")
+        || std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0");
+    let mut stats_started = Instant::now();
+    let mut stats_frames = 0u32;
+    let mut stats_sum_ms = 0.0f64;
+    let mut stats_max_ms = 0.0f64;
+    let mut stats_late = 0u32;
+    let mut stats_cpu_max_ms = 0.0f64;
+    let mut stats_gpu_max_ms = 0.0f64;
+    let mut stats_wait_max_ms = 0.0f64;
     // Keep 2 requested frames ahead so the guest records frame N+1 while frame N renders,
     // preventing alternating dropped frames (~30.1 fps) and swapchain flicker.
     divax_boot::capture::request_live_min(2);
@@ -1194,8 +1220,44 @@ pub fn render_gpu(
         let seconds = started.elapsed().as_secs_f32();
         let (wgpu, wimg) = divax_gpu::last_waits().unwrap_or((0.0, 0.0));
         let cpu_work = (seconds - (wgpu + wimg) * 0.001).max(0.0);
-        let work_secs = renderer.gpu_seconds().unwrap_or(cpu_work).max(cpu_work);
+        let gpu_seconds = renderer.gpu_seconds();
+        let work_secs = gpu_seconds.unwrap_or(cpu_work).max(cpu_work);
         divax_boot::devices::note_render_time((work_secs * 1e9) as u64);
+        if log_stats {
+            stats_frames += 1;
+            let gap_ms = frame_seconds as f64 * 1000.0;
+            stats_sum_ms += gap_ms;
+            stats_max_ms = stats_max_ms.max(gap_ms);
+            if frame_seconds > 1.5 / 60.0 {
+                stats_late += 1;
+            }
+            stats_cpu_max_ms = stats_cpu_max_ms.max(cpu_work as f64 * 1000.0);
+            stats_gpu_max_ms =
+                stats_gpu_max_ms.max(gpu_seconds.unwrap_or(0.0) as f64 * 1000.0);
+            stats_wait_max_ms = stats_wait_max_ms.max(f64::from(wgpu.max(wimg)));
+            if stats_started.elapsed() >= Duration::from_secs(5) && stats_frames > 0 {
+                eprintln!(
+                    "[perf] {} frames in {:.1} s · avg {:.1} ms · max {:.1} ms · late {} · cpu max {:.1} ms · gpu max {:.1} ms · wait max {:.1} ms · scale {}",
+                    stats_frames,
+                    stats_started.elapsed().as_secs_f32(),
+                    stats_sum_ms / f64::from(stats_frames),
+                    stats_max_ms,
+                    stats_late,
+                    stats_cpu_max_ms,
+                    stats_gpu_max_ms,
+                    stats_wait_max_ms,
+                    divax_core::resolution::format_scale_q(renderer.scale_q()),
+                );
+                stats_started = Instant::now();
+                stats_frames = 0;
+                stats_sum_ms = 0.0;
+                stats_max_ms = 0.0;
+                stats_late = 0;
+                stats_cpu_max_ms = 0.0;
+                stats_gpu_max_ms = 0.0;
+                stats_wait_max_ms = 0.0;
+            }
+        }
         // With `DIVAX_TRACE_FRAMES=1`, each frame's timeline: how long after the last one the game
         // handed it over, how long it waited for this thread, how long drawing and presenting it
         // took here, and the GPU's time for a frame. A frame missed on screen shows which of them
@@ -1261,10 +1323,12 @@ pub fn render_gpu(
                 pacer.step_q(work_secs, frame_seconds, renderer.scale_q(), ceiling_q)
             {
                 eprintln!(
-                    "[window] dynamic resolution: {} → {} (work {:.1} ms, frame {:.1} ms)",
+                    "[window] dynamic resolution: {} → {} (work {:.1} ms: cpu {:.1}, gpu {}; frame {:.1} ms)",
                     divax_core::resolution::format_scale_q(renderer.scale_q()),
                     divax_core::resolution::format_scale_q(next_q),
                     work * 1000.0,
+                    cpu_work * 1000.0,
+                    gpu_seconds.map_or("?".into(), |s| format!("{:.1} ms", s * 1000.0)),
                     gap * 1000.0,
                 );
                 renderer.set_scale_q(next_q);

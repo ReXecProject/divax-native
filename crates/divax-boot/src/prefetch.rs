@@ -122,10 +122,8 @@ pub(crate) fn read_end(bytes: u64) {
 
 /// True while the game is in a heavy read burst (e.g. unpacking `.psarc`/`.farc` assets on a
 /// loading screen) so `wait_vblank` can run at full CPU/NVMe speed instead of spinning on 60 Hz.
+/// A lone small read while browsing menus must not flip the frame pacing into a burst.
 pub(crate) fn loading_io_active() -> bool {
-    if ACTIVE.load(Ordering::Acquire) > 0 {
-        return true;
-    }
     let now = now_ms();
     let recent = now.saturating_sub(BURST_WINDOW_MS.load(Ordering::Relaxed)) <= 120;
     recent && BURST_BYTES.load(Ordering::Acquire) >= (512 << 10)
@@ -266,6 +264,7 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
         crate::platform::background_thread();
     }
     let (run_bytes, quiet_ms, workers) = match kind {
+        StorageKind::Nvme if cfg!(target_os = "ios") => (NVME_RUN, 0, 2usize),
         StorageKind::Nvme => (NVME_RUN, 0, 4usize),
         StorageKind::Ssd => (SSD_RUN, SSD_QUIET_MS, 2usize),
         StorageKind::Hdd => (HDD_RUN, HDD_QUIET_MS, 1usize),
@@ -305,9 +304,14 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
     let next_idx = AtomicUsize::new(0);
     if !spans.is_empty() {
         let worker_count = workers.min(spans.len());
+        let throttle = kind == crate::platform::StorageKind::Hdd
+            || cfg!(target_os = "ios");
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| {
+                    if throttle {
+                        crate::platform::background_thread();
+                    }
                     let mut buf = Vec::new();
                     loop {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);

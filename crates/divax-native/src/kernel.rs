@@ -143,16 +143,16 @@ fn tls_slot(c: &Cpu, key: u32) -> u32 {
 /// libc's dynamic TLS block: its slot, its generation counter, and the function that brings a
 /// thread's block up to date.
 const LIBC_TLS_KEY: u32 = 0x8c;
-const LIBC_TLS_GENERATION: u32 = 0xd005_3768 + 8;
-const LIBC_TLS_UPDATE: u32 = 0xd000_8d0a;
+const LIBC_TLS_GENERATION: u32 = 0xc005_3768 + 8;
+const LIBC_TLS_UPDATE: u32 = 0xc000_8d0a;
 
-/// libc's `__tls_get_addr(tls_index *)` (`0xd0008e9c`): the module's block from the thread's
+/// libc's `__tls_get_addr(tls_index *)` (`0xc0008e9c`): the module's block from the thread's
 /// vector, plus the offset.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_d0008e9c(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn g_c0008e9c(c: &mut Cpu, m: &mut GuestMemory) {
     let index = c.r[0];
     c.r[0] = 0;
     let block = tls_slot(c, LIBC_TLS_KEY);
@@ -170,12 +170,12 @@ pub unsafe fn g_d0008e9c(c: &mut Cpu, m: &mut GuestMemory) {
         r32(m, vector.wrapping_add(r32(m, index).wrapping_mul(4))).wrapping_add(r32(m, index + 4));
 }
 
-/// libfios2's thread id (`0xd01225a4`).
+/// libfios2's thread id (`0xc01225a4`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_d01225a4(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_c01225a4(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = thread_id();
 }
 
@@ -335,22 +335,22 @@ pub unsafe fn g_8135cefa(c: &mut Cpu, m: &mut GuestMemory) {
     };
 }
 
-/// `sceKernelGetTLSAddr(key)`'s link in libc (`0xd003c20c`; errno and libc's other per-thread
+/// `sceKernelGetTLSAddr(key)`'s link in libc (`0xc003c20c`; errno and libc's other per-thread
 /// words): the calling thread's kernel TLS slot.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_d003c20c(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_c003c20c(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = tls_slot(c, c.r[0]);
 }
 
-/// libfios2's link to `sceKernelGetTLSAddr` (`0xd0123d38`); see [`g_d003c20c`].
+/// libfios2's link to `sceKernelGetTLSAddr` (`0xc0123d38`); see [`g_c003c20c`].
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_d0123d38(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_c0123d38(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = tls_slot(c, c.r[0]);
 }
 
@@ -374,13 +374,13 @@ pub unsafe fn g_81336dec(c: &mut Cpu, _: &mut GuestMemory) {
 }
 
 /// libfios2's link to the kernel clock (`sceKernelGetProcessTimeWide`'s import stub,
-/// `0xd0123d28`), bound to the native clock. libfios2 reads it in the middle of its I/O
+/// `0xc0123d28`), bound to the native clock. libfios2 reads it in the middle of its I/O
 /// scheduler (about 250 times a second), so the link, not a wrapper, is what is replaced.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_d0123d28(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_c0123d28(c: &mut Cpu, _: &mut GuestMemory) {
     now(c);
 }
 
@@ -424,7 +424,7 @@ pub unsafe fn g_81449470(c: &mut Cpu, _: &mut GuestMemory) {
 // kernel through these links; the platform runs each guest thread on a host thread of its own.
 
 /// `sceKernelCreateThread(name, entry, priority, stackSize, attr, affinity, opt)`: the engine's
-/// link (`0x81449490`) and libfios2's (`0xd0123d68`). Priority and affinity are the host's.
+/// link (`0x81449490`) and libfios2's (`0xc0123d68`). Priority and affinity are the host's.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
@@ -434,7 +434,7 @@ pub unsafe fn g_81449490(c: &mut Cpu, m: &mut GuestMemory) {
 }
 
 /// `sceKernelStartThread(uid, argSize, argBlock)`: the engine's link (`0x814494e0`) and
-/// libfios2's (`0xd0123dd8`).
+/// libfios2's (`0xc0123dd8`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
@@ -472,13 +472,13 @@ pub unsafe fn g_814495b0(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-/// `sceKernelChangeThreadVfpException(clear, set)`: libfios2's link (`0xd0123ea8`). Host threads
+/// `sceKernelChangeThreadVfpException(clear, set)`: libfios2's link (`0xc0123ea8`). Host threads
 /// keep the default floating-point exception mask.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
-pub unsafe fn g_d0123ea8(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn g_c0123ea8(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
@@ -500,18 +500,18 @@ const SYSMODULE_ERROR_INVALID_VALUE: u32 = 0x805a_1000;
 pub static ENGINE: &[(u32, divax_rt::exec::GuestFn)] = &[
     (0x8144_7850, sysmodule),
     (0x8144_7840, sysmodule),
-    (0xd000_8e9c, g_d0008e9c),
-    (0xd012_25a4, g_d01225a4),
-    (0xd012_3d28, g_d0123d28),
+    (0xc000_8e9c, g_c0008e9c),
+    (0xc012_25a4, g_c01225a4),
+    (0xc012_3d28, g_c0123d28),
     (0x8144_9320, g_81449320),
     (0x8144_9490, g_81449490),
-    (0xd012_3d68, g_81449490),
+    (0xc012_3d68, g_81449490),
     (0x8144_94e0, g_814494e0),
-    (0xd012_3dd8, g_814494e0),
+    (0xc012_3dd8, g_814494e0),
     (0x8144_94b0, g_814494b0),
     (0x8144_9590, g_81449590),
     (0x8144_95b0, g_814495b0),
-    (0xd012_3ea8, g_d0123ea8),
+    (0xc012_3ea8, g_c0123ea8),
     (0x8144_93c0, g_814493c0),
     (0x8144_9470, g_81449470),
     (0x8135_c406, g_8135c406),
@@ -520,8 +520,8 @@ pub static ENGINE: &[(u32, divax_rt::exec::GuestFn)] = &[
     (0x8135_c4e6, g_8135c4e6),
     (0x8133_ec88, g_8133ec88),
     (0x8135_cefa, g_8135cefa),
-    (0xd003_c20c, g_d003c20c),
-    (0xd012_3d38, g_d0123d38),
+    (0xc003_c20c, g_c003c20c),
+    (0xc012_3d38, g_c0123d38),
     (0x8133_6dec, g_81336dec),
 ];
 

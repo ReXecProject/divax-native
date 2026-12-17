@@ -322,7 +322,7 @@ struct Arena {
 const CHUNK: usize = if cfg!(target_os = "ios") { 4 << 20 } else { 8 << 20 };
 /// Frames the CPU may be ahead of the GPU (triple buffered).
 const IN_FLIGHT: usize = 3;
-const CACHED_TEXTURES: usize = if cfg!(target_os = "ios") { 512 } else { 1024 };
+const CACHED_TEXTURES: usize = if cfg!(target_os = "ios") { 1024 } else { 1024 };
 const DEFAULT_MAX_STATIC_BYTES: usize = if cfg!(target_os = "ios") { 16 << 20 } else { 64 << 20 };
 const STATIC_BUFFER_THRESHOLD: usize = 4096;
 
@@ -884,7 +884,8 @@ impl Renderer {
         static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let base = self.scale_q as f32 / 4.0;
         let game = *GAME.get_or_init(|| {
-            std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
+            cfg!(target_os = "ios")
+                || std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
         });
         let (sw, sh) = (960, 544);
         if game || width >= sw || height >= sh || width * 2 < sw || height * 2 < sh {
@@ -900,7 +901,7 @@ impl Renderer {
     /// Set the internal render scale in quarter-steps (`4..=32`), preserving existing
     /// surfaces in `rescaled` so they stretch smoothly on next use instead of turning black.
     pub fn set_scale_q(&mut self, scale_q: u32) {
-        let scale_q = scale_q.clamp(4, 32);
+        let scale_q = scale_q.clamp(2, 32);
         if self.scale_q != scale_q {
             self.scale_q = scale_q;
             let old = std::mem::take(&mut self.surfaces);
@@ -2992,12 +2993,28 @@ fragment float4 fyvu709(O in [[stage_in]], texture2d<float> y [[texture(0)]], te
         // Geometry in front of the near plane must go: clamped instead, what passes behind the
         // camera becomes screen-sized triangles over everything.
         e.setDepthClipMode(MTLDepthClipMode::Clip);
+        let mut last_pipeline = usize::MAX;
+        let mut last_depth: Option<usize> = None;
+        let mut last_cull: Option<MTLCullMode> = None;
         for r in batch {
-            e.setRenderPipelineState(&r.pipeline);
-            if let Some(d) = &r.depth {
-                e.setDepthStencilState(Some(d));
+            let pipe = &*r.pipeline as *const ProtocolObject<dyn MTLRenderPipelineState>
+                as *const () as usize;
+            if pipe != last_pipeline {
+                e.setRenderPipelineState(&r.pipeline);
+                last_pipeline = pipe;
             }
-            e.setCullMode(r.cull);
+            let depth_id = r
+                .depth
+                .as_ref()
+                .map_or(0, |d| &**d as *const ProtocolObject<dyn MTLDepthStencilState> as *const () as usize);
+            if last_depth != Some(depth_id) {
+                e.setDepthStencilState(r.depth.as_deref());
+                last_depth = Some(depth_id);
+            }
+            if last_cull != Some(r.cull) {
+                e.setCullMode(r.cull);
+                last_cull = Some(r.cull);
+            }
             e.setScissorRect(r.scissor);
             // SAFETY: the pointers live across the call and the lengths are theirs; buffers are
             // kept alive by the arena until the GPU is done.
@@ -3549,7 +3566,10 @@ fragment float4 fshow(O in [[stage_in]], texture2d<float> x [[texture(0)]]) {
   float lb = luma(b);
   return float4((lb < lmin || lb > lmax) ? a : b, 1.0f);
 }";
-        let fxaa = std::env::var_os("DIVAX_FXAA").is_none_or(|v| v != "0");
+        // FXAA is a full output-resolution post pass with nine taps per pixel: on a phone the
+        // GPU budget is better spent on the game's own picture. `DIVAX_FXAA=1` re-enables it.
+        let fxaa = std::env::var_os("DIVAX_FXAA").is_some_and(|v| v != "0")
+            || (std::env::var_os("DIVAX_FXAA").is_none() && !cfg!(target_os = "ios"));
         let src = if fxaa { SOURCE_FXAA } else { SOURCE };
         let d = MTLRenderPipelineDescriptor::new();
         let (vertex, fragment) = (

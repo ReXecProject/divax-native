@@ -15,14 +15,14 @@ pub struct Overlay {
 /// Scale a framebuffer dimension by quarter-steps (`scale_q / 4`), rounded to the nearest pixel.
 #[inline]
 pub fn scale_dim(dim: u32, scale_q: u32) -> u32 {
-    let q = scale_q.clamp(4, 32);
+    let q = scale_q.clamp(2, 32);
     ((u64::from(dim) * u64::from(q) + 2) / 4).max(1) as u32
 }
 
 /// Scale a scissor/viewport origin coordinate by quarter-steps (`scale_q / 4`).
 #[inline]
 pub fn scale_coord(coord: u32, scale_q: u32) -> u32 {
-    let q = scale_q.clamp(4, 32);
+    let q = scale_q.clamp(2, 32);
     ((u64::from(coord) * u64::from(q)) / 4) as u32
 }
 

@@ -1053,7 +1053,7 @@ impl Renderer {
 
     /// Set the internal render scale in quarter-steps (`4..=32`), reallocating render targets on change.
     pub fn set_scale_q(&mut self, scale_q: u32) {
-        let scale_q = scale_q.clamp(4, 32);
+        let scale_q = scale_q.clamp(2, 32);
         if self.scale_q != scale_q {
             self.scale_q = scale_q;
             self.surfaces.clear();

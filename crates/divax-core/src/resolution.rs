@@ -16,8 +16,9 @@ pub const VITA_WIDTH: u32 = 960;
 pub const VITA_HEIGHT: u32 = 544;
 /// Quarter-step denominator (`4` = `1.0x`, `8` = `2.0x`).
 pub const SCALE_SUBSTEPS: u32 = 4;
-/// Smallest quarter-step render scale (`4` = `1.0x` = 960 × 544).
-pub const MIN_SCALE_Q: u32 = 4;
+/// Smallest quarter-step render scale (`2` = `0.5x` = 480 × 272): phones can go below the
+/// Vita's 1x when a heavy scene needs the headroom to hold 60 FPS.
+pub const MIN_SCALE_Q: u32 = 2;
 /// Largest quarter-step render scale (`32` = `8.0x` = 7680 × 4352, 8K).
 pub const MAX_SCALE_Q: u32 = 32;
 

@@ -121,22 +121,31 @@ impl GuestMemory {
     #[cfg(target_os = "ios")]
     fn new_ios_compact() -> Option<Self> {
         // Without `extended-virtual-addressing` (2 GB iPhone 7, sideloaded profiles), the
-        // usable address space is fragmented and the upper free range is only 1.375 GiB
-        // (10 GiB .. 11.375 GiB). With the module base and stack at 0xD000_0000, PS Vita
-        // userland addresses live in `[0x8000_0000 .. 0xD020_0000)` (~1.25 GiB), which fits.
-        const UPPER_BASE: usize = 0x8000_0000;
-        for span in [0x5400_0000usize, 0x5200_0000, 0x5100_0000, 0x5040_0000] {
-            if let Ok(mem) = Self::new_upper_window(UPPER_BASE, span) {
+        // usable address space is fragmented and the largest free range is ~1.375 GiB.
+        // With the module base and stack at 0xC000_0000 and no guest address below the
+        // game's 0x8100_0000 load address, PS Vita userland addresses live in
+        // `[0x8100_0000 .. 0xC014_0000)` (~1 GiB), leaving room for the app's own segments.
+        const UPPER_BASE: usize = 0x8100_0000;
+        // The libc and libfios2 modules end by 0xC014_0000; keep a small guard above them.
+        const SPAN: usize = 0x3F40_0000;
+        match Self::new_upper_window(UPPER_BASE, SPAN) {
+            Ok(mem) => {
                 eprintln!(
                     "[memory] iOS compact guest map: 0x{:08x}..0x{:08x} ({} MiB)",
                     UPPER_BASE,
-                    UPPER_BASE + span,
-                    span >> 20
+                    UPPER_BASE + SPAN,
+                    SPAN >> 20
                 );
-                return Some(mem);
+                Some(mem)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[memory] iOS compact guest map of {} MiB failed: {e}",
+                    SPAN >> 20
+                );
+                None
             }
         }
-        None
     }
 
     /// Give the whole host pages inside `[addr, addr + len)` back to the system: they stop
