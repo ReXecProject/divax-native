@@ -215,6 +215,32 @@ fn put(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// Tighten inclusive AET 2D loop-boundary checks (`<=` / `>=`) to exclusive (`<` / `>`) so
+/// looping HUD elements (e.g. the difficulty badge) never linger on the exclusive end frame and
+/// blink at 60 FPS (`dt = 0.5`).
+fn patch_aet_loop(title_id: &str, address: u32, source: &str) -> String {
+    let rules: &[(&str, &str)] = match (title_id, address) {
+        ("PCSB00419", 0x8100_242e) => &[
+            ("if p1 <= w1 {\nbreak 'b12;\n}", "if p1 < w1 {\nbreak 'b12;\n}"),
+            ("if p1 >= w1 {\nbreak 'b16;\n}", "if p1 > w1 {\nbreak 'b16;\n}"),
+        ],
+        ("PCSB00554", 0x8120_e6be) => &[
+            ("if p1 <= w1 {\nbreak 'b10;\n}", "if p1 < w1 {\nbreak 'b10;\n}"),
+            ("if p1 >= w1 {\nbreak 'b14;\n}", "if p1 > w1 {\nbreak 'b14;\n}"),
+        ],
+        ("PCSB01007", 0x8120_efde) => &[
+            ("if p2 <= w2 {\nbreak 'b36;\n}", "if p2 < w2 {\nbreak 'b36;\n}"),
+            ("if p2 >= w2 {\nbreak 'b40;\n}", "if p2 > w2 {\nbreak 'b40;\n}"),
+        ],
+        _ => return source.to_string(),
+    };
+    let mut out = source.to_string();
+    for (from, to) in rules {
+        out = out.replace(from, to);
+    }
+    out
+}
+
 fn write(all: &mut Vec<Function>, out: &Path, game: GameId) -> std::io::Result<usize> {
     // Engine functions with a native replacement are linked from `divax-native` instead.
     let replaced: HashSet<u32> =
@@ -269,7 +295,8 @@ fn write(all: &mut Vec<Function>, out: &Path, game: GameId) -> std::io::Result<u
         }
         text.push_str("}\n\n");
         for f in mine {
-            text.push_str(&f.source);
+            let patched = patch_aet_loop(game.spec().title_id, f.address, &f.source);
+            text.push_str(&patched);
             text.push('\n');
         }
         text.push_str("pub static FUNCTIONS: &[(u32, divax_rt::exec::GuestFn)] = &[\n");
