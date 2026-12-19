@@ -669,10 +669,21 @@ impl Gen {
             self.body.push_str("}\n");
         }
         steps_at.push(steps);
+        let steps_observed = |start: usize| -> bool {
+            for inst in &code.0[start..] {
+                match &inst.op {
+                    Op::Smlsi { .. } | Op::Smbo { .. } => return false,
+                    Op::Branch { .. } => return true,
+                    _ if inst.repeat.count > 1 => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
         for (pc, inst) in code.0.iter().enumerate() {
             if let Op::Branch { offset, .. } = inst.op {
                 let t = target(pc, offset)?;
-                if t < count && steps_at[t] != steps_at[pc] {
+                if t < count && steps_at[t] != steps_at[pc] && steps_observed(t) {
                     return Err(unsupported("steps that vary by branch"));
                 }
             }

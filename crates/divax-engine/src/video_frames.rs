@@ -51,7 +51,8 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 static FOUND: AtomicU64 = AtomicU64::new(0);
 /// Published pictures none of which was found before giving up.
-const UNSEEN_LIMIT: u64 = 30;
+/// Keep short so unaliased games fall back to CPU copies quickly instead of showing black frames.
+const UNSEEN_LIMIT: u64 = 12;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -162,11 +163,23 @@ pub fn alias(src: u32, dest: u32, bytes: u32) -> bool {
     let Some(&key) = r.at.get(&src) else {
         return false;
     };
-    let whole = r
-        .recent
-        .iter()
-        .find(|f| f.key == key)
-        .is_some_and(|f| f.surface.width * f.surface.height * 3 / 2 == bytes);
+    let whole = r.recent.iter().find(|f| f.key == key).is_some_and(|f| {
+        let s = &f.surface;
+        let row = s.width * 3 / 2;
+        let max_bytes = row * s.height;
+        if bytes == max_bytes {
+            return true;
+        }
+        // Hardware decoders pad surface height up to a 16-pixel macroblock boundary
+        // (e.g. 720x408 inside a 720x416 VA-API surface). Accept whole-plane copies
+        // whose row stride matches and whose height falls inside that padding window.
+        s.width.is_multiple_of(2)
+            && s.height >= 16
+            && s.height.is_multiple_of(16)
+            && bytes < max_bytes
+            && bytes >= row * (s.height - 15)
+            && bytes.is_multiple_of(row)
+    });
     if whole {
         r.at.insert(dest, key);
     }
@@ -217,5 +230,33 @@ mod tests {
         assert_eq!(key_at(0x2000), Some(last));
         forget(0x1000);
         assert_eq!(key_at(0x1000), None);
+    }
+
+    #[test]
+    fn aliases_macroblock_aligned_surface_height() {
+        LIVE.store(1, Ordering::Relaxed);
+        FOUND.store(1, Ordering::Relaxed);
+        let fd = || OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let padded = Arc::new(Surface {
+            id: surface_id(),
+            width: 720,
+            height: 416,
+            modifier: 0,
+            luma: Plane {
+                fd: fd(),
+                offset: 0,
+                pitch: 720,
+            },
+            chroma: Plane {
+                fd: fd(),
+                offset: 720 * 416,
+                pitch: 720,
+            },
+        });
+        let key = publish(0x97b0_0000, padded, Box::new(())).unwrap();
+        assert!(alias(0x97b0_0000, 0x9265_e000, 1080 * 408));
+        assert_eq!(key_at(0x9265_e000), Some(key));
+        assert!(!alias(0x97b0_0000, 0x9265_f000, 1080 * 400));
+        assert!(!alias(0x97b0_0000, 0x9265_f000, 1080 * 408 + 1));
     }
 }

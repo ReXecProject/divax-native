@@ -429,6 +429,13 @@ fn capture() -> MutexGuard<'static, Capture> {
     .unwrap_or_else(|e| e.into_inner())
 }
 
+static DUMP_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// Ask for the next full frame to be dumped to `DIVAX_DUMP_DIR` (bound to F12).
+pub fn dump_next_frame() {
+    DUMP_NEXT.store(true, Ordering::Relaxed);
+}
+
 fn dump_dir() -> PathBuf {
     std::env::var_os("DIVAX_DUMP_DIR")
         .map(PathBuf::from)
@@ -1030,6 +1037,10 @@ pub(crate) fn end_frame(index: u64, displayed: u32) {
             "[gxm] frame {index}: {draws} draws, {new} new programs ({} in all)",
             c.seen_programs.len()
         );
+    }
+    if DUMP_NEXT.swap(false, Ordering::Relaxed) {
+        c.dump.insert(index + 1);
+        eprintln!("[gxm] F12: scheduled dump of frame {} -> {}", index + 1, dump_dir().display());
     }
     if c.dump.contains(&index)
         && let Err(e) = dump(&c, &frame)

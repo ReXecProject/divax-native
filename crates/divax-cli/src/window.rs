@@ -585,6 +585,10 @@ impl ApplicationHandler<Event> for App {
                         crate::mods::toggle_custom_songs();
                         return;
                     }
+                    if down && key_name == "F12" {
+                        divax_boot::capture::dump_next_frame();
+                        return;
+                    }
                     if crate::mods::has_active_scene() {
                         crate::mods::handle_key(&key_name, down);
                         return;

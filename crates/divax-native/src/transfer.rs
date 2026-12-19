@@ -109,6 +109,29 @@ pub fn copy(c: &mut Cpu, m: &mut GuestMemory) {
     let aliased = false;
     #[cfg(unix)]
     if !aliased {
+        if std::env::var_os("DIVAX_TRACE_VIDEO").is_some_and(|v| v != "0")
+            && divax_engine::video_frames::key_at(src.address).is_some()
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                eprintln!(
+                    "[video] transfer miss: {}x{} fmt=0x{src_format:x}->0x{dest_format:x} kind=0x{:x}->0x{:x} \
+                     src=0x{:08x}({},{}) stride={} -> dst=0x{:08x}({},{}) stride={}",
+                    width,
+                    height,
+                    src.kind,
+                    dest.kind,
+                    src.address,
+                    src.x,
+                    src.y,
+                    src.stride,
+                    dest.address,
+                    dest.x,
+                    dest.y,
+                    dest.stride,
+                );
+            }
+        }
         divax_engine::video_frames::forget(dest.address);
     }
     c.r[0] = if aliased {

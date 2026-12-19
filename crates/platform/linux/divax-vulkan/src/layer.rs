@@ -350,7 +350,7 @@ fn screen_stats(now: u64) {
     let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let gap = now.saturating_sub(s.last);
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TRACE.get_or_init(|| std::env::var_os("DIVAX_TRACE_PRESENT").is_some()) {
+    if s.last != 0 && *TRACE.get_or_init(|| std::env::var_os("DIVAX_TRACE_PRESENT").is_some()) {
         eprintln!("[present] {:.3}", gap as f64 / 1e6);
     }
     if s.last != 0 && gap < 100_000_000 {

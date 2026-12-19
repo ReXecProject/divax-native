@@ -42,20 +42,6 @@ fn set_time_scale(c: &mut Cpu) {
     c.set_s(0, (60.0 / rate()).to_bits());
 }
 
-/// Replace engine step helpers that multiply `base_mul(this) * (60 / 30) * *(f32*)(this + 4)`
-/// with a hardcoded `2.0f32` so they scale by the live `60 / fps` clock instead.
-fn scaled_step(c: &mut Cpu, m: &mut GuestMemory, mul_helper: u32) {
-    let this = c.r[0];
-    crate::guest::call(c, m, mul_helper | 1, &[this]);
-    let mul = f32::from_bits(c.s(0));
-    let field4 = m
-        .read_u32(this.wrapping_add(4))
-        .map(f32::from_bits)
-        .unwrap_or(0.0);
-    let scale = 60.0 / rate();
-    c.set_s(0, (mul * scale * field4).to_bits());
-}
-
 /// Project DIVA X: `Engine::getFps()` (`0x81042d2e`).
 ///
 /// # Safety
@@ -92,13 +78,88 @@ pub unsafe fn g_8100c54a(c: &mut Cpu, _: &mut GuestMemory) {
     set_time_scale(c);
 }
 
+/// Read a title's raw engine delta multiplier from its global timing struct (`+0xc`, `+0x18`, `+0x1c`, `+0x20`).
+fn raw_delta(m: &GuestMemory, base: u32) -> f32 {
+    let base_dt = m.read_u32(base + 0xc).map(f32::from_bits).unwrap_or(0.0);
+    if m.read_u8(base + 0x18).unwrap_or(0) == 0 {
+        return base_dt;
+    }
+    let num = m.read_u32(base + 0x1c).map(f32::from_bits).unwrap_or(0.0);
+    let den = m.read_u32(base + 0x20).map(f32::from_bits).unwrap_or(1.0);
+    let ratio = num / den;
+    let mult = if ratio >= 1.0 { ratio } else { 1.0 };
+    mult * base_dt
+}
+
+/// Project DIVA F 2nd: `getDelta()` (`0x8100_ae7a`) scaled from its native 30 FPS step to the
+/// live frame rate (`30 / fps`), fixing 2× speed timers and cutscenes at 60 FPS.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_8100ae7a(c: &mut Cpu, m: &mut GuestMemory) {
+    let dt = raw_delta(m, 0x8178_7b18) * (30.0 / rate());
+    c.set_s(0, dt.to_bits());
+}
+
+/// Project DIVA F 2nd: `g_8158e31c` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4)`.
+/// Use the raw delta so it is not double-scaled by our `g_8100ae7a` hook.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_8158e31c(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    let mul = raw_delta(m, 0x8178_7b18);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    c.set_s(0, (mul * scale * field4).to_bits());
+}
+
 /// Project DIVA F 2nd: delta-step helper (`0x8158e368`) that hardcoded `2.0f32` (`60 / 30`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_8158e368(c: &mut Cpu, m: &mut GuestMemory) {
-    scaled_step(c, m, 0x8100_ae7a);
+    let this = c.r[0];
+    let mul = raw_delta(m, 0x8178_7b18);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    c.set_s(0, (mul * scale * field4).to_bits());
+}
+
+/// Project DIVA F 2nd: `g_8158e3a8` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4) *
+/// (g_8100c5e6() / g_8100ae6c())`. Use the raw delta so it is not double-scaled.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_8158e3a8(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    crate::guest::call(c, m, 0x8100_ae6c | 1, &[this]);
+    let denom = f32::from_bits(c.s(0));
+    if denom < 0.001 {
+        c.set_s(0, 0.0f32.to_bits());
+        return;
+    }
+    let mul = raw_delta(m, 0x8178_7b18);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    crate::guest::call(c, m, 0x8100_c5e6 | 1, &[this]);
+    let num = f32::from_bits(c.s(0));
+    crate::guest::call(c, m, 0x8100_ae6c | 1, &[this]);
+    let denom = f32::from_bits(c.s(0));
+    c.set_s(0, (mul * scale * field4 * (num / denom)).to_bits());
 }
 
 /// Project DIVA f: `Engine::getFps()` (`0x810156a6`).
@@ -119,13 +180,53 @@ pub unsafe fn g_810156b4(c: &mut Cpu, _: &mut GuestMemory) {
     set_time_scale(c);
 }
 
+/// Project DIVA f: read the raw engine delta multiplier (`0x8101_3d00`) from `0x816e_7228`.
+fn raw_delta_81013d00(m: &GuestMemory) -> f32 {
+    raw_delta(m, 0x816e_7228)
+}
+
+/// Project DIVA f: `getDelta()` (`0x8101_3d00`) scaled from its native 30 FPS step to the live
+/// frame rate (`30 / fps`), fixing 2× speed fades and cutscenes at 60 FPS.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_81013d00(c: &mut Cpu, m: &mut GuestMemory) {
+    let dt = raw_delta_81013d00(m) * (30.0 / rate());
+    c.set_s(0, dt.to_bits());
+}
+
+/// Project DIVA f: `g_814de7e4` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4)`.
+/// Use the raw delta so it is not double-scaled by our `g_81013d00` hook.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_814de7e4(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    let mul = raw_delta_81013d00(m);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    c.set_s(0, (mul * scale * field4).to_bits());
+}
+
 /// Project DIVA f: delta-step helper (`0x814de848`) that hardcoded `2.0f32` (`60 / 30`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_814de848(c: &mut Cpu, m: &mut GuestMemory) {
-    scaled_step(c, m, 0x8101_3d00);
+    let this = c.r[0];
+    let mul = raw_delta_81013d00(m);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    c.set_s(0, (mul * scale * field4).to_bits());
 }
 
 /// The timing accessors each title uses, keyed by title ID.
@@ -138,11 +239,16 @@ pub fn engine_for(title_id: &str) -> &'static [(u32, divax_rt::exec::GuestFn)] {
         "PCSB00554" => &[
             (0x8100_c53c, g_8100c53c),
             (0x8100_c54a, g_8100c54a),
+            (0x8100_ae7a, g_8100ae7a),
+            (0x8158_e31c, g_8158e31c),
             (0x8158_e368, g_8158e368),
+            (0x8158_e3a8, g_8158e3a8),
         ],
         "PCSB00419" => &[
             (0x8101_56a6, g_810156a6),
             (0x8101_56b4, g_810156b4),
+            (0x8101_3d00, g_81013d00),
+            (0x814d_e7e4, g_814de7e4),
             (0x814d_e848, g_814de848),
         ],
         _ => &[],

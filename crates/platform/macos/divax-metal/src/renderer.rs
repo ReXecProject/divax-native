@@ -1511,6 +1511,12 @@ impl Renderer {
             znear: 0.0,
             zfar: 1.0,
         });
+        e.setScissorRect(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: w as usize,
+            height: h as usize,
+        });
         e.setRenderPipelineState(&pipeline);
         // SAFETY: the textures outlive the encoding; the draw is a bare triangle.
         unsafe {

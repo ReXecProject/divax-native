@@ -72,7 +72,7 @@ fn fb(b: u32) -> f32 { return bitcast<f32>(b); }
 fn nan(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
 fn fin(v: f32) -> f32 { return select(v, 0.0, (bitcast<u32>(v) & 0x7f800000u) == 0x7f800000u); }
 fn uf16(b: u32) -> f32 { return unpack2x16float(b & 0xFFFFu).x; }
-fn h16(v: f32) -> f32 { return select(clamp(v, -65504.0, 65504.0), 0.0, nan(v)); }
+fn h16(v: f32) -> f32 { return select(clamp(v, -65504.0, 65504.0), 0.0, nan(v) || bitcast<u32>(v) == 0x7f800000u); }
 fn pf16(v: f32) -> u32 { return pack2x16float(vec2<f32>(h16(v), 0.0)) & 0xFFFFu; }
 fn uc10(b: u32) -> f32 { return max(f32(extractBits(bitcast<i32>(b), 0u, 10u)) / 255.0, -2.0); }
 fn pc10(v: f32) -> u32 {
@@ -797,10 +797,21 @@ impl Gen {
             }
         }
         steps_at.push(steps);
+        let steps_observed = |start: usize| -> bool {
+            for inst in &code.0[start..] {
+                match &inst.op {
+                    Op::Smlsi { .. } | Op::Smbo { .. } => return false,
+                    Op::Branch { .. } => return true,
+                    _ if inst.repeat.count > 1 => return true,
+                    _ => {}
+                }
+            }
+            false
+        };
         for (pc, inst) in code.0.iter().enumerate() {
             if let Op::Branch { offset, .. } = inst.op {
                 let t = target(pc, offset)?;
-                if t < count && steps_at[t] != steps_at[pc] {
+                if t < count && steps_at[t] != steps_at[pc] && steps_observed(t) {
                     return Err(unsupported("steps that vary by branch"));
                 }
             }
@@ -853,8 +864,8 @@ fn binary(op: Alu, a: &str, b: &str) -> Result<String, String> {
         Alu::Min => format!("min({a}, {b})"),
         Alu::Max => format!("max({a}, {b})"),
         Alu::Rcp => format!("(1.0 / {a})"),
-        Alu::Rsq => format!("(1.0 / sqrt({a}))"),
-        Alu::Log => format!("log2({a})"),
+        Alu::Rsq => format!("(1.0 / sqrt(max({a}, 0.0)))"),
+        Alu::Log => format!("log2(max({a}, 0.0))"),
         Alu::Exp => format!("texp({a})"),
         Alu::Mov => a.to_string(),
         _ => return Err(format!("operation {op:?}")),
@@ -1246,7 +1257,7 @@ fn exact_f16() -> bool {
     *EXACT.get_or_init(|| std::env::var_os("DIVAX_SHADER_EXACT").is_some_and(|v| v != "0"))
 }
 
-const H16: &str = "fn h16(v: f32) -> f32 { return select(clamp(v, -65504.0, 65504.0), 0.0, nan(v)); }";
+const H16: &str = "fn h16(v: f32) -> f32 { return select(clamp(v, -65504.0, 65504.0), 0.0, nan(v) || bitcast<u32>(v) == 0x7f800000u); }";
 
 /// `DIVAX_SHADER_FAST=1` (the default on Android, `0` turns it off): fragment shaders stop
 /// clamping each half-precision result to the f16 range and turning NaN into 0. The colour

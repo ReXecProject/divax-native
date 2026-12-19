@@ -3083,17 +3083,20 @@ impl Renderer {
                 h
             );
         }
-        // With `DIVAX_YUV_DEBUG=1`: what the planes hold, once, to tell a bad frame from a bad copy.
+        // With `DIVAX_YUV_DEBUG=1`: log plane means and guest address so we can tell
+        // a pre-decode black frame from a bad copy or a mismatched zero-copy address.
         if std::env::var_os("DIVAX_YUV_DEBUG").is_some_and(|v| v != "0") {
-            static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            if SAID.set(()).is_ok() {
+            static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            if n < 5 || n.is_multiple_of(120) {
                 let mean = |s: &[u8]| {
                     s.iter().map(|&b| u32::from(b)).sum::<u32>() as f64 / s.len().max(1) as f64
                 };
                 let uv = &bytes[luma_len..total];
                 let half = uv.len() / 2;
                 eprintln!(
-                    "[yuv] {w}x{h} aligned={h_aligned} stride={stride} guest_stride={} total={total} y_mean={:.1} uv_top_mean={:.1} uv_bottom_mean={:.1} uv_len={}",
+                    "[yuv] #{n} data=0x{:08x} {w}x{h} aligned={h_aligned} stride={stride} guest_stride={} total={total} y_mean={:.1} uv_top_mean={:.1} uv_bottom_mean={:.1} uv_len={}",
+                    t.data,
                     t.stride,
                     mean(&bytes[..luma_len]),
                     mean(&uv[..half]),
@@ -3283,11 +3286,20 @@ impl Renderer {
                     max_depth: 1.0,
                 }],
             );
+            cx.device.cmd_set_scissor(commands, 0, &[area]);
             cx.device.cmd_bind_pipeline(
                 commands,
                 vk::PipelineBindPoint::GRAPHICS,
                 pipeline,
             );
+            self.bound = pipeline;
+            if cx.dynamic {
+                cx.device
+                    .cmd_set_cull_mode(commands, vk::CullModeFlags::NONE);
+                cx.device.cmd_set_front_face(commands, self.front);
+                cx.device.cmd_set_depth_test_enable(commands, false);
+                cx.device.cmd_set_depth_write_enable(commands, false);
+            }
             cx.device.cmd_bind_descriptor_sets(
                 commands,
                 vk::PipelineBindPoint::GRAPHICS,
