@@ -356,6 +356,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Target display frame rate (`0` = unlimited, `30` = native Vita, `60` = 60 fps, ...).
 static TARGET_FPS: AtomicU32 = AtomicU32::new(60);
 static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(60.0f32.to_bits());
+static FRAME_CLOCK: std::sync::Mutex<divax_engine::clock::FrameClock> =
+    std::sync::Mutex::new(divax_engine::clock::FrameClock::new());
+static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
 
@@ -411,6 +414,11 @@ fn note_frame_vblanks() {
 pub fn set_target_fps(fps: u32) {
     TARGET_FPS.store(fps, Ordering::Relaxed);
     LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+    LOCKED_TARGET.store(0, Ordering::Relaxed);
+    LOCKED_IDEAL.store(0, Ordering::Relaxed);
+    if let Ok(mut clock) = FRAME_CLOCK.lock() {
+        clock.set_mode(fps);
+    }
 }
 
 /// Current target display frame rate (`0` = unlimited).
@@ -471,13 +479,16 @@ fn vsync_display_hz() -> Option<f32> {
     Some((1_000_000_000.0 / period as f64) as f32).map(|hz| hz.clamp(24.0, UNLIMITED_CAP as f32))
 }
 
-/// The frame rate the guest is actually ticking at now (Hz). Fixed targets use their exact rate;
-/// unlimited follows the measured present cadence, which is what the games' per-frame timing
-/// accumulators must step by to stay in real time.
+/// The frame rate the guest is actually ticking at now (Hz). Uses [`divax_engine::clock::FrameClock`]
+/// so unlimited FPS follows the median-filtered real-time cadence, 30 FPS keeps the native Vita
+/// clock, and 60 / 120 FPS lock exactly to target when within ±3% while seamlessly tracking real
+/// rate underneath target (no slow motion under load or after returning from a menu).
 pub fn game_frame_rate() -> f32 {
-    match effective_fps(boot_time().elapsed().as_nanos() as u64) {
-        0 => measured_fps(),
-        fps => fps as f32,
+    let eff = effective_fps(boot_time().elapsed().as_nanos() as u64);
+    let ceiling = vsync_display_hz().unwrap_or(UNLIMITED_CAP as f32);
+    match FRAME_CLOCK.lock() {
+        Ok(clock) => clock.game_rate(eff, ceiling),
+        Err(e) => e.into_inner().game_rate(eff, ceiling),
     }
 }
 
@@ -940,7 +951,11 @@ pub(crate) fn wait_vblank(count: u32) {
         // Surfaces are kept for a time, counted in frames at this rate.
         divax_engine::raster::set_frame_rate(fps);
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        LOCKED_TARGET.store(0, Ordering::Relaxed);
         LOCKED_IDEAL.store(0, Ordering::Relaxed);
+        if let Ok(mut clock) = FRAME_CLOCK.lock() {
+            clock.set_mode(effective_fps(now));
+        }
     }
     let count = count_u64;
     VBLANKS_SINCE_FRAME.fetch_add(count as u32, Ordering::Relaxed);
@@ -955,7 +970,6 @@ pub(crate) fn wait_vblank(count: u32) {
     } else {
         display_lock(now, fps)
     };
-    static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
     static LOCKED: AtomicBool = AtomicBool::new(false);
     if !fast_load && LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {
         match lock {
@@ -1025,22 +1039,13 @@ pub(crate) fn wait_vblank(count: u32) {
 pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
     if param != 0 {
         let now_ns = boot_time().elapsed().as_nanos() as u64;
-        let prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
-        if prev_ns > 0 && now_ns > prev_ns {
-            let dt = (now_ns - prev_ns) as f32 / 1_000_000_000.0;
-            let ceiling = vsync_display_hz().unwrap_or(UNLIMITED_CAP as f32);
-            let inst_fps = (1.0 / dt).clamp(10.0, ceiling);
-            // The first real interval replaces the placeholder (60) outright; later intervals
-            // smooth, so an unlimited run does not spend its first frames ramping up from 60.
-            static SAMPLES: AtomicU64 = AtomicU64::new(0);
-            let ema = if SAMPLES.fetch_add(1, Ordering::Relaxed) == 0 {
-                inst_fps
-            } else {
-                let old = f32::from_bits(MEASURED_FPS_BITS.load(Ordering::Relaxed));
-                old + (inst_fps - old) * 0.15
-            };
-            MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
-        }
+        let _prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
+        let ceiling = vsync_display_hz().unwrap_or(UNLIMITED_CAP as f32);
+        let ema = match FRAME_CLOCK.lock() {
+            Ok(mut clock) => clock.note_frame(now_ns, ceiling),
+            Err(e) => e.into_inner().note_frame(now_ns, ceiling),
+        };
+        MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
         if crate::video::trace_video() && crate::video::movie_playing(now_ns) {
             eprintln!("[frame] t={:.4}", now_ns as f64 / 1e9);
         }

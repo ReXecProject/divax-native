@@ -1457,13 +1457,10 @@ impl Renderer {
             );
         }
         let csc1 = ((t.format >> 13) & 1) as usize;
-        let variant = if !two {
-            2 + csc1
-        } else if yvu {
-            4 + csc1
-        } else {
-            csc1
-        };
+        // Decoded video planes are written as NV12 (U, V) even when the guest format sets bit 12
+        // (`yvu`), matching Vulkan's `convert_yuv`; swapping U/V turns opening movies yellow.
+        let _ = yvu;
+        let variant = if !two { 2 + csc1 } else { csc1 };
         let pipeline = self.yuv_pipeline(variant)?;
         let (luma, first, second, out) = {
             let slot = self

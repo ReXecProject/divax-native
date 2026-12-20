@@ -9,6 +9,7 @@
 //!   to SPIR-V for Vulkan on Linux).
 //! - [`shader_cache`]: the shader variants seen before, compiled before the first frame.
 
+pub mod clock;
 pub mod gxp;
 pub mod msl;
 pub mod png;
