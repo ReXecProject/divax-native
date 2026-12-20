@@ -147,17 +147,16 @@ fn candidates() -> Vec<(String, bool)> {
             }
         }
     }
-    // Prefer the analog hardware PCM, then the system default (PipeWire/PulseAudio). Other
-    // hardware PCMs (HDMI/DisplayPort) are only tried directly when no analog output exists, so
-    // a busy analog device never silently moves the game's sound to a monitor.
+    // Prefer the system default (PipeWire / PulseAudio / dmix) so the game shares the sound card
+    // with Firefox and other desktop apps instead of locking `hw:CARD,DEV` exclusively. Hardware
+    // PCMs remain as fallbacks when no sound server is running, or via `DIVAX_ALSA_DEVICE`.
+    let mut out = vec![("default".into(), false)];
     if analog.is_empty() {
-        let mut out = other;
-        out.push(("default".into(), false));
-        out
+        out.extend(other);
     } else {
-        analog.push(("default".into(), false));
-        analog
+        out.extend(analog);
     }
+    out
 }
 
 fn latency_us() -> c_uint {

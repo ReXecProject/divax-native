@@ -481,12 +481,11 @@ impl ApplicationHandler<Event> for App {
                         .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
                     {
                         self.last_title = Some(now);
-                        window.set_title(&format!(
-                            "{} · {fps:.0} FPS · {:.1} ms · {}",
-                            crate::active_game().spec().short_title,
-                            self.pace * 1000.0,
-                            divax_core::resolution::format_scale_q(shown.scale_q),
-                        ));
+                        // Keep the window title clean across all platforms (no `2.5x` scale text);
+                        // live FPS is rendered in the translucent top-right in-game overlay (`F10`).
+                        window.set_title(crate::active_game().spec().short_title);
+                        OVERLAY_FPS_BITS.store((fps as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        OVERLAY_MS_BITS.store((self.pace as f32 * 1000.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
                     }
                     if self.log_fps
                         && self
@@ -585,6 +584,10 @@ impl ApplicationHandler<Event> for App {
                         crate::mods::toggle_custom_songs();
                         return;
                     }
+                    if down && key_name == "F10" {
+                        toggle_fps_overlay();
+                        return;
+                    }
                     if down && key_name == "F12" {
                         divax_boot::capture::dump_next_frame();
                         return;
@@ -630,19 +633,18 @@ struct Pacer {
 impl Pacer {
     /// The frame's budget at 60 FPS, and the share of it the renderer should aim for.
     const BUDGET: f32 = 1.0 / 60.0;
-    /// Render work over this share of the budget for a while: step down.
-    const HIGH: f32 = 0.92;
-    /// Actual frame interval over this share: frames are being dropped (FPS < 60).
-    const GAP_HIGH: f32 = 1.10;
-    /// Aim of a step down: keep the picture as sharp as the 60 FPS budget allows.
-    const AIM: f32 = 0.85;
-    /// The most a step up may be predicted to take: leave headroom for heavier scenes while
-    /// still climbing back to the quality scale when there is room.
-    const UP: f32 = 0.86;
+    /// Render work over this share of the budget for a sustained moment: step down gently.
+    const HIGH: f32 = 0.97;
+    /// Actual frame interval over this share: sustained dropped frames.
+    const GAP_HIGH: f32 = 1.18;
+    /// Aim of a step down: keep the picture sharp (targeting 1080p @ 60 FPS on capable GPUs).
+    const AIM: f32 = 0.90;
+    /// The most a step up may be predicted to take: leave headroom while climbing back steadily.
+    const UP: f32 = 0.85;
     /// What a measured scale stays good for: scenes change.
     const MEMORY: Duration = Duration::from_secs(60);
-    /// Headroom required before stepping back up (longer than a scene transition).
-    const UP_HOLD: Duration = Duration::from_millis(1800);
+    /// Headroom required before stepping back up.
+    const UP_HOLD: Duration = Duration::from_millis(1200);
 
     fn budget() -> f32 {
         static ENV_MS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -656,12 +658,11 @@ impl Pacer {
         if let Some(ms) = env {
             return ms;
         }
-        // Follow the configured target: 60 FPS at 60 (a floor of 60), 120 FPS at 120 and in
-        // unlimited mode (at least 120, capped by the game). This prevents the scale from
-        // climbing at 120 FPS to a size that breaks the 120 FPS cadence and then dropping
-        // back every couple of seconds.
+        // Only target an 8.33 ms budget when the user explicitly selects 120 FPS (or higher).
+        // For 60 FPS and unlimited mode (0), optimize around a balanced 1080p @ 60 FPS budget so
+        // Intel UHD and mid-range GPUs do not collapse resolution trying to hit an unreachable 120.
         match divax_boot::devices::target_fps() {
-            0 | 120 => 1.0 / 120.0,
+            120 => 1.0 / 120.0,
             fps if fps > 60 => 1.0 / fps as f32,
             _ => Self::BUDGET,
         }
@@ -707,22 +708,22 @@ impl Pacer {
         } else if self.frames < 12 {
             0.25
         } else {
-            0.15
+            0.12
         };
         // One wild frame (a scene load, a stall) must not move the average by more
-        // than a sustained overload would: cap its say at three times the budget.
-        let seconds = seconds.min(budget * 3.0);
+        // than a sustained overload would: cap its say at 2.5× the budget.
+        let seconds = seconds.min(budget * 2.5);
         self.average += (seconds - self.average) * alpha;
         if frame_seconds > 0.0 {
-            let gap = frame_seconds.min(budget * 4.0);
+            let gap = frame_seconds.min(budget * 3.0);
             self.frame_average += (gap - self.frame_average) * alpha;
         }
         // Shader compilation, scene loads and the change itself spike: judge once settled.
-        if self.frames < 6 || now - started < Duration::from_millis(250) {
+        if self.frames < 10 || now - started < Duration::from_millis(450) {
             return None;
         }
-        // A frame that took over 1.5 budgets missed a vsync. Sporadic spikes decay away; a
-        // steady stream of micro-stutters counts up and asks for more GPU headroom.
+        // A frame that took over 1.5 budgets missed a vsync. Sporadic spikes decay away; only a
+        // sustained stream of GPU-bound misses asks to lower resolution.
         if frame_seconds > budget * 1.5 {
             self.drops = self.drops.saturating_add(2);
         } else if frame_seconds > 0.0 {
@@ -732,28 +733,29 @@ impl Pacer {
         let frame_average = self.frame_average;
         self.seen.insert(scale_q, (average, now));
         let work_slow = average > budget * Self::HIGH;
-        let frame_slow = frame_average > budget * Self::GAP_HIGH;
-        let drop_slow = self.drops >= 3;
+        // If GPU/render work is comfortably below 75% of budget, the slowdown is CPU-bound;
+        // lowering resolution will not fix it and only blurs the image.
+        let gpu_busy = average > budget * 0.75;
+        let frame_slow = gpu_busy && frame_average > budget * Self::GAP_HIGH;
+        let drop_slow = gpu_busy && self.drops >= 6;
         let slow = work_slow || frame_slow || drop_slow;
         self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
-        let patience = if average > budget * 1.15 || frame_average > budget * 1.25 || drop_slow {
-            0.12
-        } else {
-            0.25
-        };
+        let severe = average > budget * 1.35 || (gpu_busy && frame_average > budget * 1.45);
+        let patience = if severe { 0.25 } else { 0.50 };
         if scale_q > min
             && self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
         {
-            // Time follows pixels, scale squared: straight to the scale aimed for. When only
-            // the frame interval is over budget (render work itself is fast), step down one
-            // quarter-step at a time rather than jumping to the minimum.
+            // Step down gently (at most 1 quarter-step, or 2 when severely overloaded) instead of
+            // plunging straight to the floor on a transient heavy scene.
+            let max_step = if severe { 2 } else { 1 };
+            let floor = scale_q.saturating_sub(max_step).max(min);
             let basis = average.max(if frame_slow || drop_slow {
                 budget * Self::HIGH
             } else {
                 0.0
             });
             let factor = (budget * Self::AIM / basis).sqrt();
-            let next = ((scale_q as f32 * factor) as u32).clamp(min, scale_q - 1);
+            let next = ((scale_q as f32 * factor) as u32).clamp(floor, scale_q - 1);
             self.restart();
             return Some(next);
         }
@@ -1165,8 +1167,18 @@ pub fn render_gpu(
             divax_boot::capture::frame_done(live.frame.index);
             continue;
         };
-        if let Some(hook) = OVERLAY_HOOK.get() {
-            renderer.set_overlay(hook());
+        {
+            let mod_ov = OVERLAY_HOOK.get().and_then(|hook| hook());
+            let fps_ov = fps_overlay_cached();
+            let final_ov = match (mod_ov, fps_ov) {
+                (Some(base), Some(top)) => {
+                    Some(std::sync::Arc::new(divax_engine::screen::composite_overlay(&base, &top)))
+                }
+                (Some(base), None) => Some(base),
+                (None, Some(top)) => Some(top),
+                (None, None) => None,
+            };
+            renderer.set_overlay(final_ov);
         }
         let started = Instant::now();
         let (index, shown) = (live.frame.index, live.frame.displayed);
@@ -1408,6 +1420,49 @@ static SHADERS_READY: (std::sync::Mutex<bool>, std::sync::Condvar) =
 /// desktop/mod custom scenes); the window draws what it returns.
 static OVERLAY_HOOK: std::sync::OnceLock<fn() -> Option<std::sync::Arc<divax_gpu::Overlay>>> =
     std::sync::OnceLock::new();
+static SHOW_FPS_OVERLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static OVERLAY_FPS_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static OVERLAY_MS_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Toggle the translucent top-right in-game FPS overlay (`F10`).
+pub fn toggle_fps_overlay() -> bool {
+    let next = !SHOW_FPS_OVERLAY.load(std::sync::atomic::Ordering::Relaxed);
+    SHOW_FPS_OVERLAY.store(next, std::sync::atomic::Ordering::Relaxed);
+    next
+}
+
+/// Cached top-right FPS overlay, rebuilt only when the rounded FPS or 0.1 ms value changes.
+fn fps_overlay_cached() -> Option<std::sync::Arc<divax_gpu::Overlay>> {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        if std::env::var_os("DIVAX_SHOW_FPS").is_some_and(|v| v == "0") {
+            SHOW_FPS_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    if !SHOW_FPS_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let fps = f32::from_bits(OVERLAY_FPS_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    let ms = f32::from_bits(OVERLAY_MS_BITS.load(std::sync::atomic::Ordering::Relaxed));
+    if fps <= 0.0 || !fps.is_finite() {
+        return None;
+    }
+    let key = (
+        fps.round().clamp(0.0, 999.0) as u32,
+        (ms * 10.0).round().clamp(0.0, 9999.0) as u32,
+    );
+    static CACHE: std::sync::Mutex<Option<((u32, u32), std::sync::Arc<divax_gpu::Overlay>)>> =
+        std::sync::Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, ov)) = guard.as_ref()
+        && *k == key
+    {
+        return Some(ov.clone());
+    }
+    let ov = std::sync::Arc::new(divax_engine::screen::fps_overlay(fps, ms));
+    *guard = Some((key, ov.clone()));
+    Some(ov)
+}
 
 static LOADING_HOOK: std::sync::OnceLock<fn(u32, u32, usize, usize) -> Vec<u8>> =
     std::sync::OnceLock::new();
