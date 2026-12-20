@@ -60,6 +60,7 @@ pub mod timing;
 pub mod transfer;
 pub mod ult;
 
+pub use divax_sound::ngs::music_playing;
 pub use divax_sound::set_mod_audio_hook;
 pub use syslib::set_cross_save_hook;
 

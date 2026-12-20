@@ -393,12 +393,47 @@ pub unsafe fn g_81449320(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = divax_rt::system::thread_id();
 }
 
+/// `DIVAX_TRACE_REFRESH=1`: count `sceKernelGetProcessTime(Wide)` calls by return
+/// address, to learn which engine clocks read the process clock (and how often)
+/// per game — the PV clock that only runs during a song is the song signal F/F2nd lack.
+fn trace_process_time(lr: u32) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_REFRESH").is_some()) {
+        return;
+    }
+    static COUNTS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let counts = COUNTS.get_or_init(|| Mutex::new(HashMap::new()));
+    *counts.lock().unwrap_or_else(|e| e.into_inner()).entry(lr & !1).or_insert(0) += 1;
+    if n % 5000 == 0 {
+        let mut v: Vec<(u32, u64)> = counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, c)| (*k, *c))
+            .collect();
+        v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        let top: Vec<String> = v
+            .iter()
+            .take(8)
+            .map(|(a, c)| format!("{a:#010x}:{c}"))
+            .collect();
+        eprintln!("[time-trace] total={n} top {}", top.join(" "));
+    }
+}
+
 /// The engine's link to `sceKernelGetProcessTime(SceKernelSysClock *)` (`0x814493c0`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
 pub unsafe fn g_814493c0(c: &mut Cpu, m: &mut GuestMemory) {
+    trace_process_time(c.r[14]);
     let out = c.r[0];
     let t = now(c);
     if out != 0 {
@@ -414,6 +449,7 @@ pub unsafe fn g_814493c0(c: &mut Cpu, m: &mut GuestMemory) {
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
 pub unsafe fn g_81449470(c: &mut Cpu, _: &mut GuestMemory) {
+    trace_process_time(c.r[14]);
     now(c);
 }
 

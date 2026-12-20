@@ -49,11 +49,9 @@ pub fn song_playing() -> bool {
     last != 0 && process_micros().saturating_sub(last) < 500_000
 }
 
-/// F/F2nd have no PV-clock refresh query to tick from (their engines never call
-/// `sceDisplayGetRefreshRate` per frame, traced), so the song gate that holds
-/// menus at 60 would cap their songs there too. For those games the target
-/// rate applies everywhere instead; their UI animation is delta-timed, unlike
-/// DivaX's frame-stepped menus.
+/// Overrides the song gate in [`song_playing`]: while set, a song is always considered
+/// playing. Kept for tests/tools; the games themselves no longer force it (F/F2nd are
+/// detected from their music voice instead, see `divax-boot` devices).
 static FORCE_SONG_FPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_force_song_fps(on: bool) {

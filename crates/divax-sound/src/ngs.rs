@@ -18,6 +18,18 @@ const VOICE_DEF_MASTER_BUSS: u32 = 0x5ce6_0002;
 const DEFAULT_RATE: u32 = 48_000;
 const DEFAULT_GRANULARITY: usize = 512;
 
+/// Whether a music voice has been playing continuously for over two seconds, as of the
+/// last `system_update`: the host's song signal for titles whose PV clock never queries
+/// the refresh rate (F/F2nd). Short sound effects never reach the threshold; the song
+/// BGM and its preview do. Read by the frame pacing (`divax-boot` devices) to run menus
+/// at the native 60 FPS cadence and songs at the target rate.
+static MUSIC_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether music (a long-running voice) is playing right now.
+pub fn music_playing() -> bool {
+    MUSIC_PLAYING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `SceNgsPlayerParams` struct size in bytes.
 const PLAYER_PARAMS_SIZE: u32 = 0x54;
 
@@ -992,6 +1004,11 @@ pub unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
             .map(|(h, _)| *h)
             .collect();
         active.sort_unstable();
+        // Two seconds of continuous playback: music, not a sound effect.
+        let music = s.voices.values().any(|v| {
+            !v.is_master && v.playing && !v.paused && v.samples_since_key_on > 2 * DEFAULT_RATE as u64
+        });
+        MUSIC_PLAYING.store(music, std::sync::atomic::Ordering::Relaxed);
         (gran, rate, active)
     };
 

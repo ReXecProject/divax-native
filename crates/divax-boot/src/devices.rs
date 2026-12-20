@@ -431,19 +431,22 @@ pub fn target_fps() -> u32 {
 /// clocks run off real time (the music), not off the vblank count; a movie
 /// too, its pictures spaced by [`align_movie_frame`] at any rate. Everywhere
 /// else — menus, previews, results — the guest ticks at its native cadence
-/// (60 guest frames a second): DivaX steps that
-/// animation per guest frame, so ticking it at the target rate would run it
-/// at the target's speed (the Phase 1 artefact), and the host simply shows
-/// each guest frame for as many refreshes as the display gives it. F/F2nd
-/// never tick the song clock, so `song_playing` is always true for them and
-/// their delta-timed UI keeps the target rate everywhere. The game's own
+/// (60 guest frames a second): menu and transition animations step per guest
+/// frame, so ticking them at the target rate would run them at the target's
+/// speed (the Phase 1 artefact), and the host simply shows each guest frame
+/// for as many refreshes as the display gives it. F/F2nd never tick the PV
+/// song clock, so for them a long-running music voice (the song BGM) is the
+/// song signal instead ([`divax_native::music_playing`]). The game's own
 /// 30 fps setting always means its native clock.
 fn effective_fps(now: u64) -> u32 {
     let fps = target_fps();
     if fps == 30 {
         return 30;
     }
-    if divax_rt::system::song_playing() || crate::video::movie_playing(now) {
+    if divax_rt::system::song_playing()
+        || divax_native::music_playing()
+        || crate::video::movie_playing(now)
+    {
         fps
     } else {
         // Guest frames a second, whatever the waits-per-frame rhythm: the
