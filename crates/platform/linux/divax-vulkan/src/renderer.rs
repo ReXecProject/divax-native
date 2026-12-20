@@ -5884,6 +5884,9 @@ impl Renderer {
         self.feedback_target = feedback.then_some(desc.data);
         // Held apart from `self`, which the draws below change.
         let guest = self.guest.clone();
+        // One bounded wait per scene for worker-built pipelines/textures (see below).
+        let compile_deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(4);
         for draw in &scene.draws {
             // A draw that samples the surface being drawn to, after earlier draws wrote to it:
             // the pass so far goes first, so the copy in `bound` has those writes.
@@ -5902,7 +5905,21 @@ impl Renderer {
                 guest: guest.as_deref(),
                 frame: frame.index,
             };
-            match self.ready(&data, scene, &mut copied, outcome) {
+            // A draw whose pipeline or texture is still being built on a worker is
+            // skipped — briefly. At a transition (menu change, character select) many
+            // programs arrive at once and skipping whole elements for the seconds the
+            // queues take to drain reads as a graphics glitch. Wait a short bounded
+            // time for the workers instead, then skip only if still not ready.
+            let ready = loop {
+                match self.ready(&data, scene, &mut copied, outcome) {
+                    Ok(r) => break Ok(r),
+                    Err(e) if e == COMPILING && std::time::Instant::now() < compile_deadline => {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            match ready {
                 Ok(r) => {
                     outcome.draws += 1;
                     batch.extend(r);

@@ -41,8 +41,15 @@ const BTN_TL2: u16 = 0x138;
 const BTN_TR2: u16 = 0x139;
 const BTN_SELECT: u16 = 0x13a;
 const BTN_START: u16 = 0x13b;
+const BTN_MODE: u16 = 0x13c;
 const BTN_THUMBL: u16 = 0x13d;
 const BTN_THUMBR: u16 = 0x13e;
+/// Steam Deck rear grips and the "..." quick-access button (`hid-steam`).
+const BTN_TRIGGER_HAPPY1: u16 = 0x2c0;
+const BTN_TRIGGER_HAPPY2: u16 = 0x2c1;
+const BTN_TRIGGER_HAPPY3: u16 = 0x2c2;
+const BTN_TRIGGER_HAPPY4: u16 = 0x2c3;
+const BTN_TRIGGER_HAPPY5: u16 = 0x2c4;
 const BTN_DPAD_UP: u16 = 0x220;
 const BTN_DPAD_DOWN: u16 = 0x221;
 const BTN_DPAD_LEFT: u16 = 0x222;
@@ -314,11 +321,16 @@ impl Pad {
             right_shoulder: self.key(BTN_TR),
             left_trigger: if self.key(BTN_TL2) { 1.0 } else { lt },
             right_trigger: if self.key(BTN_TR2) { 1.0 } else { rt },
-            menu: self.key(BTN_START),
-            options: self.key(BTN_SELECT),
+            menu: self.key(BTN_START) || self.key(BTN_MODE),
+            options: self.key(BTN_SELECT) || self.key(BTN_TRIGGER_HAPPY5),
             left_stick_btn: self.key(BTN_THUMBL),
             right_stick_btn: self.key(BTN_THUMBR),
             touchpad_btn: false,
+            // Steam Deck rear grips (`hid-steam`): upper/lower on each side.
+            paddle_left_1: self.key(BTN_TRIGGER_HAPPY1),
+            paddle_left_2: self.key(BTN_TRIGGER_HAPPY3),
+            paddle_right_1: self.key(BTN_TRIGGER_HAPPY2),
+            paddle_right_2: self.key(BTN_TRIGGER_HAPPY4),
             // evdev's +y is down; RawGamepad's (GameController's) is up.
             lx: self.axis(ABS_X),
             ly: -self.axis(ABS_Y),

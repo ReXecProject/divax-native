@@ -231,6 +231,17 @@ mod tests {
     }
 
     #[test]
+    fn submission_rate_above_panel_rate_is_not_clamped() {
+        // A 120 FPS target on a 60 Hz panel: the guest still submits 120 frames/s
+        // (half dropped at present). The measured rate must stay 120, or the game's
+        // delta scale (30 / fps) doubles and characters run at 2x speed.
+        let mut c = FrameClock::new();
+        c.set_mode(120);
+        push_hz(&mut c, 1_000_000, 120.0, 30, 480.0);
+        assert_eq!(c.game_rate(120, 60.0), 120.0);
+    }
+
+    #[test]
     fn mode_switch_resets_origin_cleanly() {
         let mut c = FrameClock::new();
         assert!(c.set_mode(120));

@@ -45,6 +45,12 @@ pub struct RawGamepad {
     pub left_stick_btn: bool,
     pub right_stick_btn: bool,
     pub touchpad_btn: bool,
+    /// Rear paddle buttons where the pad has them (Steam Deck L4/L5/R4/R5 grips,
+    /// Xbox Elite paddles): left_1/left_2, right_1/right_2 (upper, lower).
+    pub paddle_left_1: bool,
+    pub paddle_left_2: bool,
+    pub paddle_right_1: bool,
+    pub paddle_right_2: bool,
     pub lx: f32,
     pub ly: f32,
     pub rx: f32,
@@ -148,6 +154,10 @@ pub fn pressed_inputs(raw: &RawGamepad, kind: ControllerKind) -> Vec<&'static st
         (raw.menu, "menu"),
         (raw.options, "options"),
         (raw.touchpad_btn, "touchpad"),
+        (raw.paddle_left_1, "paddle-left-1"),
+        (raw.paddle_left_2, "paddle-left-2"),
+        (raw.paddle_right_1, "paddle-right-1"),
+        (raw.paddle_right_2, "paddle-right-2"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))

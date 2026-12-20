@@ -831,12 +831,14 @@ fn movie_frames(fps: u32) -> (u64, u64) {
 pub(crate) fn align_movie_frame() {
     mark_frame_thread();
     let now = boot_time().elapsed().as_nanos() as u64;
+    // Always align on a 60 Hz slot grid (two slots per 29.97 fps picture): at 120 FPS or
+    // unlimited the picture's slots would be 5 ms or less apart, closer than a frame's
+    // work, so scheduling slips and the guest's own 16.667 ms picture threshold fires at
+    // the wrong slot — the movie desyncs, stutters, or runs fast. On the 60 Hz grid the
+    // slots are 15 ms and 18.4 ms apart, either side of that threshold, at any target.
     let fps = match effective_fps(now) {
         30 => 0,
-        0 => vsync_display_hz()
-            .map(|hz| (hz.round() as u32).clamp(30, UNLIMITED_CAP))
-            .unwrap_or(UNLIMITED_CAP),
-        fps => fps,
+        _ => 60,
     };
     if fps == 0 || !crate::video::movie_playing(now) {
         MOVIE_PICTURE.store(0, Ordering::Relaxed);
@@ -1040,10 +1042,13 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
     if param != 0 {
         let now_ns = boot_time().elapsed().as_nanos() as u64;
         let _prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
-        let ceiling = vsync_display_hz().unwrap_or(UNLIMITED_CAP as f32);
+        // Submission cadence, not the panel's: at a 120 FPS target on a 60 Hz panel the
+        // guest still submits 120 frames a second (half are dropped at present), and
+        // clamping the measurement to the panel rate would report 60 FPS, doubling the
+        // guest's delta scale (2x character speed). The cap is the pacing ceiling only.
         let ema = match FRAME_CLOCK.lock() {
-            Ok(mut clock) => clock.note_frame(now_ns, ceiling),
-            Err(e) => e.into_inner().note_frame(now_ns, ceiling),
+            Ok(mut clock) => clock.note_frame(now_ns, UNLIMITED_CAP as f32),
+            Err(e) => e.into_inner().note_frame(now_ns, UNLIMITED_CAP as f32),
         };
         MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
         if crate::video::trace_video() && crate::video::movie_playing(now_ns) {

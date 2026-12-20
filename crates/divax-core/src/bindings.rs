@@ -81,6 +81,10 @@ pub const GAMEPAD_INPUTS: &[&str] = &[
     "menu",
     "options",
     "touchpad",
+    "paddle-left-1",
+    "paddle-left-2",
+    "paddle-right-1",
+    "paddle-right-2",
 ];
 
 /// Which family a controller belongs to, for naming its buttons.
@@ -149,6 +153,10 @@ pub fn gamepad_label(input: &str, family: PadFamily) -> String {
         ("menu", Switch) => "+",
         ("options", Switch) => "−",
         ("touchpad", _) => "Touchpad",
+        ("paddle-left-1", _) => "Left paddle 1",
+        ("paddle-left-2", _) => "Left paddle 2",
+        ("paddle-right-1", _) => "Right paddle 1",
+        ("paddle-right-2", _) => "Right paddle 2",
         (other, _) => other,
     };
     s.to_string()
