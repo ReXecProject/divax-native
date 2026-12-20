@@ -1,5 +1,5 @@
 //! Real-time, drift-free frame-rate estimator shared across all platforms (`Linux`, `macOS`,
-//! `Windows`, `iOS`, `Android`, `Xbox One`).
+//! `Windows`, `Android`).
 //!
 //! Solves three problems seen at 60 / 120 / unlimited FPS:
 //! - **Menu / pause / load spikes:** Intervals longer than [`PAUSE_THRESHOLD_NS`] are ignored

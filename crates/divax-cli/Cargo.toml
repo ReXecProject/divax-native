@@ -15,12 +15,10 @@ name = "divaxctl"
 path = "src/main.rs"
 
 [features]
-default = ["android-package", "ios-package", "windows-package", "game-divax"]
+default = ["android-package", "windows-package", "game-divax"]
 # `divaxctl install --android`: the APK writer (its own crate under `crates/platform/android`).
 # The games themselves build without the packaging crates.
 android-package = ["dep:divax-android-package"]
-# `divaxctl install --ios`: the iOS IPA builder (`crates/platform/ios`).
-ios-package = ["dep:divax-ios-package"]
 # `divaxctl install --windows`: cross-build a Windows .exe (`crates/platform/windows`).
 windows-package = ["dep:divax-windows-package"]
 # Link Project DIVA X (PCSB01007) native engine replacements by guest address.
@@ -47,18 +45,15 @@ toml.workspace = true
 png = "0.18"
 # Platform packaging, each in its own crate under `crates/platform/`.
 divax-android-package = { workspace = true, optional = true }
-divax-ios-package = { workspace = true, optional = true }
 divax-windows-package = { workspace = true, optional = true }
 
-# Desktop & Android windowing (`winit` / `softbuffer`), excluded on iOS.
-[target.'cfg(not(target_os = "ios"))'.dependencies]
 winit.workspace = true
 softbuffer.workspace = true
 
 # Assembly SHA-2 wherever a GNU-style assembler is the C compiler (Linux, macOS, Android).
 # MSVC's cl.exe cannot assemble sha2-asm's .S files (D9024/D9027 -> LNK1181), which broke
-# scripts/bundle-windows.ps1 outright; iOS uses pure-Rust SHA-2 without `cc`/Xcode SDK at check time.
-[target.'cfg(not(any(all(windows, target_env = "msvc"), target_os = "ios")))'.dependencies]
+# scripts/bundle-windows.ps1 outright.
+[target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]

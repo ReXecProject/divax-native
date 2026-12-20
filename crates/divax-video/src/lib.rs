@@ -86,7 +86,7 @@ pub struct GpuPicture {
 }
 
 /// A platform H.264 decoder: the thin interface every `HostDecoder` implements over its OS
-/// native decode API (libavcodec/VA-API on Linux, VideoToolbox on macOS/iOS, Media
+/// native decode API (libavcodec/VA-API on Linux, VideoToolbox on macOS, Media
 /// Foundation on Windows, MediaCodec on Android). Decoded pictures reach the renderer as
 /// shared NV12 textures with no extra copy layer (`DecodedFrame::gpu` on Linux).
 ///

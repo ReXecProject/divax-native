@@ -1336,6 +1336,8 @@ pub struct Renderer {
     shader_cache: Option<ShaderCache>,
     cache_dir: Option<std::path::PathBuf>,
     pipeline_cache: vk::PipelineCache,
+    /// Pipeline-cache saves still running: joined before the cache is destroyed.
+    cache_saves: Vec<std::thread::JoinHandle<()>>,
     pipelines_made: usize,
     completed: Option<Completed>,
     set_layout: vk::DescriptorSetLayout,
@@ -2194,6 +2196,7 @@ impl Renderer {
             shader_cache: None,
             cache_dir: None,
             pipeline_cache: vk::PipelineCache::null(),
+            cache_saves: Vec::new(),
             pipelines_made: 0,
             completed: None,
             set_layout,
@@ -3941,25 +3944,37 @@ impl Renderer {
         }
     }
 
-    fn save_pipeline_cache(&self) {
+    fn save_pipeline_cache(&mut self) {
         let Some(dir) = &self.cache_dir else { return };
         if self.pipeline_cache == vk::PipelineCache::null() {
             return;
         }
+        // Reap saves that already finished so the list stays short.
+        let mut i = 0;
+        while i < self.cache_saves.len() {
+            if self.cache_saves[i].is_finished() {
+                let _ = self.cache_saves.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
         // Serializing the cache takes milliseconds for megabytes of pipelines: both
-        // the copy out and the write happen off the frame's thread.
+        // the copy out and the write happen off the frame's thread. The handle is kept
+        // and joined in `Drop` before the cache object is destroyed (a save thread
+        // reading a destroyed cache crashes inside the driver).
         let device = self.cx.device.clone();
         let cache = self.pipeline_cache;
         let file = dir.join("vulkan-pipelines.bin");
         let partial = dir.join("vulkan-pipelines.bin.part");
-        std::thread::spawn(move || {
-            // SAFETY: a pipeline cache of this device.
+        let handle = std::thread::spawn(move || {
+            // SAFETY: a pipeline cache of this device, alive until the join in `Drop`.
             if let Ok(data) = unsafe { device.get_pipeline_cache_data(cache) } {
                 if std::fs::write(&partial, data).is_ok() {
                     let _ = std::fs::rename(partial, file);
                 }
             }
         });
+        self.cache_saves.push(handle);
     }
 
     /// Compile every variant the shader cache holds (with `seed`'s), before the game draws, so
@@ -6733,6 +6748,11 @@ impl Drop for Renderer {
             let _ = cx.device.device_wait_idle();
         }
         self.save_pipeline_cache();
+        // Wait for every save thread before destroying pipelines or the cache itself:
+        // a thread still serializing a destroyed cache crashes in the driver.
+        for handle in self.cache_saves.drain(..) {
+            let _ = handle.join();
+        }
         divax_engine::shader_cache::flush_writes();
         for a in &mut self.arenas {
             a.destroy(cx);

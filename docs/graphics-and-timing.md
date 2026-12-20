@@ -8,12 +8,11 @@ aspect fitter, and `divax_gpu` frontend trait:
 | Platform | Primary GPU Backend | Fallback | Shader Pipeline |
 | :--- | :--- | :--- | :--- |
 | macOS | Vulkan via KosmicKrisp (`divax-vulkan`) | Software | USSE → WGSL → SPIR-V (`naga`) |
-| iOS | Metal (`divax-metal`) | Software | USSE → MSL |
 | Linux / Steam Deck | Vulkan 1.3 (`divax-vulkan`) | Software | USSE → WGSL → SPIR-V (`naga`) |
 | Android | Vulkan 1.1+ (`divax-vulkan`) | OpenGL ES 3.0 (`gles`) | USSE → WGSL → SPIR-V / GLSL (`naga`) |
 | Windows Desktop | Vulkan 1.3 (`divax-vulkan`) | Software | USSE → WGSL → SPIR-V (`naga`) |
 
-- **Direct guest memory access:** On Metal (iOS), Vulkan (`DIVAX_ZERO_COPY=1`), the GPU reads vertex, index, and uniform data straight from guest memory; upload arenas handle hardware/targets where coherent host-import isn't available.
+- **Direct guest memory access:** On Vulkan (`DIVAX_ZERO_COPY=1`), the GPU reads vertex, index, and uniform data straight from guest memory; upload arenas handle hardware/targets where coherent host-import isn't available.
 - **Partial surface updates:** Self-referencing render targets track dirty scissor rectangles so only modified regions copy per draw.
 - **Few GPU allocations (Vulkan):** textures and surfaces share 64 MiB device-memory blocks instead of one allocation each. Intel's driver passes every allocation to the kernel with each queue submission, so several hundred of them cost ~0.25 ms per submit; with the blocks a submit takes ~0.05 ms.
 - **Compressed textures:** BC1–3 textures stay compressed on every GPU that can sample them, swizzled ones included (only block order is rewritten at upload), so memory and texture bandwidth stay at the console's quarter/half of an RGBA8 expansion.
@@ -38,7 +37,7 @@ game would, with no integer `1×`/`2×` presets:
   composite passes) by default; `DIVAX_STRIP_DOF=1` remains as a diagnostic switch that drops
   it for comparison.
 - **Dynamic resolution** (launcher switch; `--dynamic-resolution on|off`,
-  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **always on for Android, iOS
+  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **always on for Android
   and Xbox One** (fixed handheld/console targets), and opt-in (off by default) on desktop with
   a launcher switch. It follows the configured FPS target (60, 120 or unlimited), stepping down
   when the measured render work or frame interval cannot hold the target and climbing back with
@@ -77,12 +76,12 @@ reported to the game follows the measured rate):
 - **Known artefact:** a 30 FPS game run at 60 steps its animations by half frames. DIVA X's
   difficulty plate over a song blinks out for one frame every 16 frames this way; at 30 FPS it
   does not.
-- **Display-locked VSync:** Uses platform presentation timestamps (`addPresentedHandler` on Metal/iOS, `VK_KHR_present_wait` on Vulkan) to align frame pacing to real refresh boundaries.
+- **Display-locked VSync:** Uses platform presentation timestamps (`VK_KHR_present_wait` on Vulkan) to align frame pacing to real refresh boundaries.
 
 ## Sound & movies
 
 - **Audio:** `divax-sound` (native `sceNgs`/`sceAudioOut` HLE; the DivaX mixer only as a build-time fallback) decodes PCM and HEVAG ADPCM, mixes at 48 kHz stereo `f32`, and feeds lock-free rings driven by real-time device callbacks (Core Audio, ALSA hardware, WASAPI, AAudio). On Linux the backend opens the analog hardware PCM (`hw:CARD,DEV`) directly with no userspace server or resampler and a ~4 ms hardware buffer, falling back to `default` (PipeWire/PulseAudio) only when hardware cannot be opened; the mixer runs a 128-frame (2.67 ms) quantum so end-to-end audio latency stays in the low tens of milliseconds without underruns. `DIVAX_ALSA_DEVICE`, `DIVAX_AUDIO_DEVICE` and `DIVAX_AUDIO_LATENCY_US` override device selection and buffer latency.
-- **Video:** `sceAvcdec` routes H.264 Annex B streams to VideoToolbox (macOS/iOS), Vulkan video decode (`VK_KHR_video_decode_h264`, in the renderer's device; Linux/Windows/Android where offered, VA-API on Linux where not), bundled H.264-only LGPL `libavcodec` (Linux fallback), or `AMediaCodec` (Android fallback), reordering B-frames into display order (`avc_order`). On Vulkan, NV12/I420 frames go up as their planes and are converted to RGB8 by a full-screen pass on the GPU (BT.601/BT.709 studio swing), so no frame takes a CPU pass over its pixels.
+- **Video:** `sceAvcdec` routes H.264 Annex B streams to VideoToolbox (macOS), Vulkan video decode (`VK_KHR_video_decode_h264`, in the renderer's device; Linux/Windows/Android where offered, VA-API on Linux where not), bundled H.264-only LGPL `libavcodec` (Linux fallback), or `AMediaCodec` (Android fallback), reordering B-frames into display order (`avc_order`). On Vulkan, NV12/I420 frames go up as their planes and are converted to RGB8 by a full-screen pass on the GPU (BT.601/BT.709 studio swing), so no frame takes a CPU pass over its pixels.
 
   Hardware H.264 decode is used when the FFmpeg in use has the hwaccel: the H.264 decoder's hardware configurations are tried in order (VA-API, which covers Intel and AMD through their Mesa/Intel drivers and NVIDIA through nvidia-vaapi-driver; then NVDEC for NVIDIA's own driver; then Quick Sync), the first whose device comes up is used and `get_format` asks for its frames; a decoder that refuses the stream falls back to the CPU automatically (`DIVAX_HW_VIDEO=0` forces the CPU). DivaX's bundled libavcodec is software-only, so a build with `--enable-vaapi` placed in `DIVAX_FFMPEG_DIR` or the game's `lib/ffmpeg-hw` folder is preferred over the system one. The system's FFmpeg is opened by full path from the system library folders: by name, `dlopen` would search the program's `RUNPATH` (`$ORIGIN/lib`) first and find the bundled software-only pair instead (the Linux AppImage builds that pair into `usr/lib/ffmpeg-hw` whenever libva's headers are present, and falls back to its software pair where the driver cannot load it).
   With VA-API and the Vulkan renderer, decoded pictures never leave the GPU: each decoder surface is exported once as DMA-BUFs (`vaExportSurfaceHandle`, luma and chroma layers apart), published under the game's NV12 buffer address (`divax_engine::video_frames`), and imported by Vulkan with its DRM format modifier (`VK_EXT_image_drm_format_modifier`); the usual GPU YUV→RGB pass samples it in place. The game's `sceGxmTransferCopy` of a whole picture into its own texture only renames the picture. Nothing is copied back to the CPU or written to the game's memory. A picture the renderer cannot import, or pictures no renderer finds within 30 (a game copying them some other way), turn this off for the session and the pictures are copied out as before; `DIVAX_VIDEO_ZERO_COPY=0` turns it off from the start.

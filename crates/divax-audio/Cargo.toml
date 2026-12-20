@@ -10,9 +10,6 @@ description = "Plays the game's audio ports on the host"
 [target.'cfg(target_os = "macos")'.dependencies]
 divax-audio-macos = { workspace = true }
 
-[target.'cfg(target_os = "ios")'.dependencies]
-divax-audio-ios = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 divax-audio-linux = { workspace = true }
 

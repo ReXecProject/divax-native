@@ -8,31 +8,31 @@
 //! draws them, far slower.
 // Android has its own window loop (`android.rs`) and uses only the
 // renderer thread from here.
-#![cfg_attr(any(target_os = "android", target_os = "ios", target_vendor = "uwp"), allow(dead_code, unused_imports))]
+#![cfg_attr(any(target_os = "android", target_vendor = "uwp"), allow(dead_code, unused_imports))]
 
 use divax_boot::capture::LiveFrame;
 use divax_boot::devices;
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use softbuffer::{Context, Surface};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use winit::application::ApplicationHandler;
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use winit::event::{ElementState, MouseButton, WindowEvent};
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use winit::keyboard::PhysicalKey;
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 use winit::window::{Window, WindowId};
 
 /// What the other threads tell the window.
@@ -51,7 +51,7 @@ static LOGO: &[u8] = include_bytes!("../../../assets/logo.png");
 pub fn use_icon_of(_app0: &Path) {}
 
 /// The window icon: the DivaX Native logo (macOS shows the app's icon instead).
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 fn game_icon() -> Option<winit::window::Icon> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
@@ -202,14 +202,14 @@ fn blit(picture: &Picture, buffer: &mut [u32], window: (u32, u32)) {
     }
 }
 
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 enum Screen {
     Software(Surface<OwnedDisplayHandle, Rc<Window>>),
     Gpu(Sender<Target>),
 }
 
 /// How [`App`] makes its [`Screen`].
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 enum Backend {
     Software(Context<OwnedDisplayHandle>),
     Gpu(Sender<Target>),
@@ -218,7 +218,7 @@ enum Backend {
 /// The monitor's refresh rate in Hz: winit's monitor metadata when it has one; on Linux also
 /// `xrandr --current`, since some Wayland sessions report no refresh rate through winit. Frame
 /// pacing uses this nominal period so dropped frames never teach it a false 30/20 Hz display.
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 fn monitor_refresh_hz(window: &Window) -> Option<f32> {
     if let Some(mhz) = window
         .current_monitor()
@@ -261,7 +261,7 @@ fn monitor_refresh_hz(window: &Window) -> Option<f32> {
     None
 }
 
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 impl Backend {
     fn screen(&self, window: &Rc<Window>) -> Result<Screen, String> {
         if let Some(hz) = monitor_refresh_hz(window) {
@@ -286,7 +286,7 @@ impl Backend {
     }
 }
 
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 struct App {
     backend: Backend,
     screen: Option<(Rc<Window>, Screen)>,
@@ -321,7 +321,7 @@ pub fn pointer_to_vita(pos: (f64, f64), win: (u32, u32)) -> (u16, u16) {
     ((nx * 1919.0).round() as u16, (ny * 1087.0).round() as u16)
 }
 
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 impl App {
     fn sync_mouse_touch(&self) {
         let fingers = if self.mouse_right {
@@ -413,7 +413,7 @@ impl App {
     }
 }
 
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.screen.is_some() {
@@ -860,7 +860,7 @@ fn max_behind(_gpu: Option<f32>) -> usize {
 }
 
 /// [`render`] on the GPU, into the window's layer.
-/// The app is in the background (iOS/Android lifecycle): the renderer hands frames straight
+/// The app is in the background (Android lifecycle): the renderer hands frames straight
 /// back instead of asking the layer for drawables and presenting, which can block while the
 /// app is not visible and stall the guest's frame queue.
 static BACKGROUNDED: AtomicBool = AtomicBool::new(false);
@@ -905,7 +905,7 @@ pub fn render_gpu(
         .map(|(w, h)| divax_core::resolution::native_scale_q(w, h));
     let initial_scale_q = if let Some(q) = chosen_q {
         q
-    } else if cfg!(any(target_os = "android", target_os = "ios", target_vendor = "uwp")) {
+    } else if cfg!(any(target_os = "android", target_vendor = "uwp")) {
         // Handheld and console windows are full screen from the start.
         divax_core::resolution::native_scale_q(display.width_px, display.height_px)
     } else {
@@ -917,9 +917,9 @@ pub fn render_gpu(
     renderer.set_scale_q(initial_scale_q);
     // The window, when it comes while the shaders are built (a phone shows a loading screen in
     // it), and the sizes it was given meanwhile.
-    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(unused_mut))]
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
     let mut layer: Option<divax_gpu::WindowLayer> = None;
-    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(unused_mut))]
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
     let mut early: Vec<Target> = Vec::new();
     // Every shader variant seen before (and the seed list) is compiled now, not mid-frame.
     if let Some(dir) = crate::shader_cache_dir() {
@@ -927,7 +927,7 @@ pub fn render_gpu(
         renderer.set_shader_cache(&dir);
         // Phones' shader compilers are slow: say how far it is, every few seconds.
         let mut last = Instant::now();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
+        #[cfg(target_os = "android")]
         let mut drawn: Option<Instant> = None;
         let ready = renderer.warm_with(crate::shader_seed(), |_renderer, done, all| {
             if last.elapsed() > Duration::from_secs(3) {
@@ -937,7 +937,7 @@ pub fn render_gpu(
                     started.elapsed().as_secs_f32()
                 );
             }
-            #[cfg(any(target_os = "android", target_os = "ios"))]
+            #[cfg(target_os = "android")]
             loading_screen(_renderer, target, (&mut layer, &mut early), &mut drawn, (done, all));
         });
         let msg = format!(
@@ -990,9 +990,6 @@ pub fn render_gpu(
     macro_rules! reset_device {
         ($renderer:ident, $layer:ident, $ceiling:expr, $direct:expr) => {{
             $renderer.finish();
-            if let Some(l) = &mut $layer {
-                l.reset_swapchain();
-            }
             drop($renderer);
             divax_gpu::reset_context();
             $renderer = divax_gpu::Renderer::new()?;
@@ -1011,8 +1008,7 @@ pub fn render_gpu(
     let mut last_frame_made: Option<Instant> = None;
     let mut suspended = false;
     // Low-frequency frame health line in the phone log: cadence, spikes, CPU/GPU waits.
-    let log_stats = cfg!(target_os = "ios")
-        || std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0");
+    let log_stats = std::env::var_os("DIVAX_LOG_FPS").is_some_and(|v| v != "0");
     let mut stats_started = Instant::now();
     let mut stats_frames = 0u32;
     let mut stats_sum_ms = 0.0f64;
@@ -1031,7 +1027,7 @@ pub fn render_gpu(
         if backgrounded() {
             // The app is not visible: never block on a drawable or present. Wait for work
             // already committed, then hand the guest's frames straight back so it keeps running
-            // (and can open its pause menu) until iOS suspends it; timing restarts cleanly when
+            // (and can open its pause menu) until the OS suspends it; timing restarts cleanly when
             // it returns.
             if !suspended {
                 renderer.finish();
@@ -1302,7 +1298,7 @@ pub fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Dynamic resolution, when on (always on Android and iOS, a setting elsewhere),
+        // Dynamic resolution, when on (always on Android, a setting elsewhere),
         // adapts in every scene of every supported game. It holds a 60 FPS target by lowering
         // the internal scale while the measured work or the actual interval between frames
         // stays over budget, and climbs back once the higher scale has headroom.
@@ -1355,10 +1351,9 @@ pub fn render_gpu(
 
 /// The loading screen while the shader cache is built (`done` of `all` variants): takes the
 /// window when it comes, and redraws at most ten times a second.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 fn loading_screen(
     #[cfg(target_os = "android")] renderer: &mut divax_gpu::WarmRenderer<'_>,
-    #[cfg(target_os = "ios")] renderer: &mut divax_gpu::Renderer,
     target: &Receiver<Target>,
     (layer, early): (&mut Option<divax_gpu::WindowLayer>, &mut Vec<Target>),
     drawn: &mut Option<Instant>,
@@ -1464,7 +1459,7 @@ pub fn set_loading_hook(f: fn(u32, u32, usize, usize) -> Vec<u8>) {
     let _ = LOADING_HOOK.set(f);
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 fn loading_hook(width: u32, height: u32, done: usize, all: usize) -> Option<Vec<u8>> {
     LOADING_HOOK
         .get()
@@ -1481,7 +1476,7 @@ fn overlay_hook() -> Option<std::sync::Arc<divax_gpu::Overlay>> {
     OVERLAY_HOOK.get().and_then(|f| f())
 }
 
-/// Custom platform window-loop runner (used by native iOS UIKit host).
+/// Custom platform window-loop runner.
 pub type WindowRunner = fn(
     WindowOptions,
     &divax_core::InputSettings,
@@ -1509,7 +1504,7 @@ pub fn shaders_ready() {
 
 /// Wait for [`shaders_ready`].
 #[cfg_attr(
-    not(any(target_os = "android", target_os = "ios", target_vendor = "uwp")),
+    not(any(target_os = "android", target_vendor = "uwp")),
     allow(dead_code)
 )]
 pub fn wait_for_shaders() {
@@ -1528,7 +1523,7 @@ fn trace_frames() -> bool {
 
 /// Run `guest` on its own thread behind a window. Ends the process: guest threads cannot be
 /// stopped from outside.
-#[cfg(not(any(target_vendor = "uwp", target_os = "ios")))]
+#[cfg(not(target_vendor = "uwp"))]
 pub fn run(
     options: WindowOptions,
     input: &divax_core::InputSettings,

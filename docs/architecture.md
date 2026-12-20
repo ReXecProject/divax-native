@@ -41,12 +41,11 @@ your decrypted game folder (app0/ + exec/eboot.elf)
 | `divax-native` | Shared PS Vita OS/library HLE plus optional isolated per-game native fast paths (`game-divax`) |
 | `divax-boot` | Process bootstrap, module loader, host thread/file/display/input/video platform table, frame pacer, slow-storage prefetcher |
 | `divax-engine` | GXP shader parser, PowerVR USSE → MSL/WGSL translators, software rasterizer, Vita texture decoders, wide-screen compositor, shader cache |
-| `divax-gpu` | Common renderer frontend selecting Vulkan (Linux, Windows, macOS/KosmicKrisp, Android), Metal (iOS), OpenGL ES 3.0 (Android fallback), or software |
-| `crates/platform/macos/divax-metal` | Apple Metal renderer for iOS (`naga`-free direct MSL translation) |
+| `divax-gpu` | Common renderer frontend selecting Vulkan (Linux, Windows, macOS/KosmicKrisp, Android), OpenGL ES 3.0 (Android fallback), or software |
 | `divax-sound` | Shared sound layer: `sceNgs`/`sceAudioOut` HLE, HEVAG/PCM DSP, direct device output (per-OS audio backends) |
 | `crates/platform/linux/divax-vulkan` | Vulkan 1.3/1.1 + OpenGL ES 3.0 renderer (WGSL → SPIR-V / GLSL via `naga`) for Linux, Steam Deck, Windows, macOS (KosmicKrisp), and Android |
 | `crates/platform/<os>/divax-platform-<os>` | Boot-layer OS services per platform (frame-pacer clock, thread policy, file advice): macOS, Linux/Android, Windows |
-| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform behind the shared `divax_video::VideoDecoder` trait: VideoToolbox (macOS/iOS), Vulkan video decode in the renderer device (Linux/Windows/Android where offered), libavcodec/VA-API (Linux fallback), MediaCodec (Android fallback) |
+| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform behind the shared `divax_video::VideoDecoder` trait: VideoToolbox (macOS), Vulkan video decode in the renderer device (Linux/Windows/Android where offered), libavcodec/VA-API (Linux fallback), MediaCodec (Android fallback) |
 | `crates/platform/android/divax-android-game` | Per-platform game entry host (NativeActivity) driving the shared window in `divax-cli` |
 | `crates/platform/android/divax-android-package` · `crates/platform/windows/divax-windows-package` | Host-side packaging per target: signed APK, Windows `.exe` |
 | `divax-audio` | Core Audio (macOS), ALSA/PipeWire (Linux), WASAPI (Windows desktop & UWP), AAudio (Android) |

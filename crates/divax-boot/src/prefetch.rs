@@ -264,7 +264,6 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
         crate::platform::background_thread();
     }
     let (run_bytes, quiet_ms, workers) = match kind {
-        StorageKind::Nvme if cfg!(target_os = "ios") => (NVME_RUN, 0, 2usize),
         StorageKind::Nvme => (NVME_RUN, 0, 4usize),
         StorageKind::Ssd => (SSD_RUN, SSD_QUIET_MS, 2usize),
         StorageKind::Hdd => (HDD_RUN, HDD_QUIET_MS, 1usize),
@@ -304,8 +303,7 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
     let next_idx = AtomicUsize::new(0);
     if !spans.is_empty() {
         let worker_count = workers.min(spans.len());
-        let throttle = kind == crate::platform::StorageKind::Hdd
-            || cfg!(target_os = "ios");
+        let throttle = kind == crate::platform::StorageKind::Hdd;
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| {

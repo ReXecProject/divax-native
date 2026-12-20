@@ -23,9 +23,6 @@ zune-core = "0.5"
 [target.'cfg(target_os = "macos")'.dependencies]
 divax-video-macos.workspace = true
 
-[target.'cfg(target_os = "ios")'.dependencies]
-divax-video-ios.workspace = true
-
 [target.'cfg(target_os = "linux")'.dependencies]
 divax-video-linux.workspace = true
 

@@ -36,13 +36,10 @@ pub fn native_scale_q(width: u32, height: u32) -> u32 {
     q_for(width, VITA_WIDTH).min(q_for(height, VITA_HEIGHT))
 }
 
-/// Whether this build always adapts its resolution (Android, iOS): no setting turns
-/// it off. Handhelds and consoles have fixed hardware, so they always trade resolution for the
+/// Whether this build always adapts its resolution (Android): no setting turns
+/// it off. Handhelds have fixed hardware, so they always trade resolution for the
 /// frame-rate target; desktop builds keep it as an explicit opt-in setting.
-pub const DYNAMIC_ALWAYS: bool = cfg!(any(
-    target_os = "android",
-    target_os = "ios"
-));
+pub const DYNAMIC_ALWAYS: bool = cfg!(target_os = "android");
 
 /// Render resolutions offered for a monitor of `width` × `height`: the common 16:9 sizes it can
 /// show, from the PS Vita's own up, and the monitor's own size last.

@@ -91,10 +91,6 @@ fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
 mod host {
     pub use divax_video_macos::HostDecoder;
 }
-#[cfg(target_os = "ios")]
-mod host {
-    pub use divax_video_ios::HostDecoder;
-}
 #[cfg(target_os = "linux")]
 mod host {
     pub use divax_video_linux::HostDecoder;
@@ -611,6 +607,8 @@ mod tests {
             y_plane: vec![0x55; 640 * 352],
             uv_plane: vec![0x99; 640 * 352 / 2],
             pts: (10, 1),
+            #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+            gpu: None,
         };
         write_decoded_or_black(&mut mem, array, 960, 544, Some(&frame), (u32::MAX, u32::MAX));
 
@@ -665,6 +663,8 @@ mod tests {
                 y_plane: vec![0; 32 * 32],
                 uv_plane: vec![0x80; 32 * 16],
                 pts: (1, 0),
+                #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+                gpu: None,
             });
         }
         assert_eq!(avc_stop(&mut mem, ctrl, array), 0);

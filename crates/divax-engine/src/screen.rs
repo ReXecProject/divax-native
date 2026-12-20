@@ -111,7 +111,7 @@ fn text_width(text: &str, scale: i32) -> i32 {
 }
 
 /// Build a modern, translucent, rounded-pill FPS overlay anchored in the top-right corner of a
-/// `960×544` logical canvas (shared across Linux, Android, macOS, iOS, Windows, and Xbox One).
+/// `960×544` logical canvas (shared across Linux, Android, macOS, and Windows).
 /// Shows only `FPS` and frame time in `ms` — never resolution multipliers like `2.5x`.
 pub fn fps_overlay(fps: f32, frame_ms: f32) -> Overlay {
     const W: u32 = 960;

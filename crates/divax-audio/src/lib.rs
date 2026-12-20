@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[cfg(target_os = "macos")]
 use divax_audio_macos as os;
-#[cfg(target_os = "ios")]
-use divax_audio_ios as os;
 #[cfg(target_os = "linux")]
 use divax_audio_linux as os;
 #[cfg(target_os = "android")]
@@ -35,14 +33,10 @@ static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Pause the audio output while the app is in the background.
 pub fn suspend() {
     SUSPENDED.store(true, Ordering::Release);
-    #[cfg(target_os = "ios")]
-    os::suspend();
 }
 
 /// Resume the audio output when the app returns to the foreground.
 pub fn resume() {
-    #[cfg(target_os = "ios")]
-    os::resume();
     SUSPENDED.store(false, Ordering::Release);
 }
 

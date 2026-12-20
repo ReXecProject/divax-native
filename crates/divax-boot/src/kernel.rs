@@ -46,11 +46,10 @@ pub struct Kernel {
 }
 
 /// Host stack of a guest thread. Desktop hosts give every guest thread 64 MiB;
-/// iOS caps the usable virtual address space (~3.4 GiB on a 2 GB phone) and the
-/// guest space is a compact window inside it, so 8 MiB (the same order as the
-/// 1 MiB guest stack) keeps dozens of guest threads affordable.
+/// 64 MiB on desktop hosts is far above the 1 MiB guest stack, so dozens of
+/// guest threads stay affordable.
 fn guest_host_stack() -> usize {
-    if cfg!(target_os = "ios") { 8 << 20 } else { 64 << 20 }
+    64 << 20
 }
 
 fn kernel() -> &'static (Mutex<Kernel>, Condvar) {

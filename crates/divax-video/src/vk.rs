@@ -2,7 +2,7 @@
 //! renderer's own `VkDevice`: one access unit in, one NV12 `VkImage` out, sampled in place
 //! by the renderer — no staging copy layer between decode and presentation. Used on Linux
 //! (when the device offers it; VA-API remains the path where it does not, e.g. older Intel
-//! integrated GPUs), Windows, and Android. macOS/iOS decode through VideoToolbox instead.
+//! integrated GPUs), Windows, and Android. macOS decodes through VideoToolbox instead.
 
 use crate::{DecodedFrame, GpuPicture};
 use ash::vk;

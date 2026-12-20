@@ -84,10 +84,6 @@ pub fn command(
         Some("install") if args.iter().any(|a| a == "--android") => {
             divax_android_package::command(&args[1..])
         }
-        #[cfg(feature = "ios-package")]
-        Some("install") if args.iter().any(|a| a == "--ios") => {
-            divax_ios_package::command(&args[1..])
-        }
         #[cfg(feature = "windows-package")]
         Some("install") if args.iter().any(|a| a == "--windows") => {
             divax_windows_package::command(&args[1..])
@@ -130,9 +126,6 @@ fn help() {
          \x20   install --rebuild                Recompile and rebuild the installed game\n\
          \x20   install --android [--jobs <n>]  Build the installed game as a signed arm64 APK\n\
          \x20                                    (the NDK is downloaded and set up as needed)\n\
-         \x20   install --ios [--jobs <n>] [--no-data] [--sign <id>] [--profile <file>]\n\
-         \x20                                    Build the installed game as an arm64 iOS .ipa\n\
-         \x20                                    (iOS 15–27, Metal + pre-shader cache + touch controls)\n\
          \x20   install --windows [--jobs <n>]  Build the installed game as a Windows .exe bundle\n\
          \x20                                    (cross-built with cargo-xwin off Windows;\n\
          \x20                                     runs on Windows or under Proton/Wine)\n\
@@ -1606,18 +1599,15 @@ fn run_guest(args: &[String]) -> ExitCode {
         if let Some(runner) = window::window_runner() {
             runner(win_opts, &saved.input, Box::new(move || boot_guest(path, config)));
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        #[cfg(not(target_os = "android"))]
         use window::run as run_window;
         #[cfg(target_os = "android")]
         use android::run as run_window;
-        #[cfg(not(target_os = "ios"))]
         run_window(
             win_opts,
             &saved.input,
             move || boot_guest(path, config),
         );
-        #[cfg(target_os = "ios")]
-        unreachable!("iOS entry must register a window runner via window::set_window_runner");
     }
     ExitCode::from(boot_guest(path, config))
 }
@@ -1698,9 +1688,7 @@ fn precache(args: &[String]) -> ExitCode {
 /// Boot on a thread of its own, report how it ended, and give the process's exit code.
 fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
     let started = std::time::Instant::now();
-    let stack = if cfg!(target_os = "ios") {
-        8 << 20
-    } else if cfg!(target_vendor = "uwp") {
+    let stack = if cfg!(target_vendor = "uwp") {
         32 << 20
     } else {
         256 << 20

@@ -169,10 +169,67 @@ const SURFACE_EXTENSIONS: [&CStr; 7] = [
 ];
 
 impl Context {
+    /// Load the Vulkan loader. On macOS the app bundles its own loader and KosmicKrisp
+    /// driver under `Contents/Frameworks` (see `scripts/bundle-macos.sh`); besides that,
+    /// a Vulkan SDK or Homebrew loader is honoured. Everywhere else the system loader
+    /// entry point is used.
+    unsafe fn load_entry() -> Result<ash::Entry, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Some(loader) = std::env::var_os("DIVAX_VULKAN_LOADER") {
+                candidates.push(loader.into());
+            }
+            if let Some(dir) = &exe_dir {
+                candidates.push(dir.join("../Frameworks/libvulkan.dylib"));
+                candidates.push(dir.join("libvulkan.dylib"));
+                candidates.push(dir.join("../Frameworks/libvulkan.1.dylib"));
+            }
+            if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+                candidates.push(std::path::PathBuf::from(sdk).join("lib/libvulkan.dylib"));
+            }
+            candidates.push("/opt/homebrew/lib/libvulkan.dylib".into());
+            candidates.push("/usr/local/lib/libvulkan.dylib".into());
+
+            let mut last_err = String::new();
+            for candidate in candidates {
+                if !candidate.is_file() {
+                    continue;
+                }
+                // Point the loader at the bundled KosmicKrisp ICD when there is one and the
+                // user has not chosen drivers themselves.
+                if std::env::var_os("VK_ICD_FILENAMES").is_none()
+                    && let Some(dir) = candidate.parent()
+                {
+                    for json in ["libkosmickrisp_icd.json", "moltenvk_icd.json"] {
+                        let path = dir.join(json);
+                        if path.is_file() {
+                            // SAFETY: set once, before any Vulkan entry point is loaded.
+                            unsafe { std::env::set_var("VK_ICD_FILENAMES", &path) };
+                            break;
+                        }
+                    }
+                }
+                // SAFETY: `candidate` is a Vulkan loader library path.
+                match unsafe { ash::Entry::load_from(candidate.as_os_str()) } {
+                    Ok(entry) => return Ok(entry),
+                    Err(e) => last_err = format!("{}: {e:?}", candidate.display()),
+                }
+            }
+            if !last_err.is_empty() {
+                return Err(format!("no Vulkan loader ({last_err})"));
+            }
+        }
+        // SAFETY: loads the system Vulkan loader and its entry points.
+        unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader (libvulkan): {e}"))
+    }
+
     unsafe fn new() -> Result<Self, String> {
-        // SAFETY: loads libvulkan.so.1 (the system's loader) and its entry points.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|e| format!("no Vulkan loader (libvulkan.so.1): {e}"))?;
+        // SAFETY: loads the Vulkan loader and its entry points.
+        let entry = unsafe { Self::load_entry() }?;
         let available: Vec<vk::ExtensionProperties> =
             unsafe { entry.enumerate_instance_extension_properties(None) }
                 .map_err(|e| format!("Vulkan: {e}"))?;
