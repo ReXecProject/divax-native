@@ -41,15 +41,14 @@ your decrypted game folder (app0/ + exec/eboot.elf)
 | `divax-native` | Shared PS Vita OS/library HLE plus optional isolated per-game native fast paths (`game-divax`) |
 | `divax-boot` | Process bootstrap, module loader, host thread/file/display/input/video platform table, frame pacer, slow-storage prefetcher |
 | `divax-engine` | GXP shader parser, PowerVR USSE → MSL/WGSL translators, software rasterizer, Vita texture decoders, wide-screen compositor, shader cache |
-| `divax-gpu` | Common renderer frontend selecting Metal, Vulkan, OpenGL ES 3.0, Direct3D 12, Direct3D 11, or software |
-| `crates/platform/macos/divax-metal` | Apple Metal renderer (`naga`-free direct MSL translation) |
-| `crates/platform/linux/divax-vulkan` | Vulkan 1.3/1.1 + OpenGL ES 3.0 renderer (WGSL → SPIR-V / GLSL via `naga`) for Linux, Steam Deck, and Android |
-| `crates/platform/windows/divax-d3d12` | Direct3D 12 renderer (with desktop Direct3D 11 fallback; **pure D3D12 only** on Xbox One UWP) |
-| `crates/platform/xbox/divax-xbone` | Xbox One UWP (`xbone`) host shell (`CoreApplication`, `BackRequested` B-button guard, dedicated Xbox bindings, `AppxManifest.xml` + MSIX icon generator) |
+| `divax-gpu` | Common renderer frontend selecting Vulkan (Linux, Windows, macOS/KosmicKrisp, Android), Metal (iOS), OpenGL ES 3.0 (Android fallback), or software |
+| `crates/platform/macos/divax-metal` | Apple Metal renderer for iOS (`naga`-free direct MSL translation) |
+| `divax-sound` | Shared sound layer: `sceNgs`/`sceAudioOut` HLE, HEVAG/PCM DSP, direct device output (per-OS audio backends) |
+| `crates/platform/linux/divax-vulkan` | Vulkan 1.3/1.1 + OpenGL ES 3.0 renderer (WGSL → SPIR-V / GLSL via `naga`) for Linux, Steam Deck, Windows, macOS (KosmicKrisp), and Android |
 | `crates/platform/<os>/divax-platform-<os>` | Boot-layer OS services per platform (frame-pacer clock, thread policy, file advice): macOS, Linux/Android, Windows |
-| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform over the shared `divax-video` picture types: VideoToolbox (macOS), libavcodec (Linux), Media Foundation (Windows), MediaCodec (Android) |
-| `crates/platform/android/divax-android-game` · `crates/platform/xbox/divax-xbone-game` | Per-platform game entry hosts (NativeActivity / UWP `CoreApplication`) driving the shared window in `divax-cli` |
-| `crates/platform/android/divax-android-package` · `crates/platform/windows/divax-windows-package` · `crates/platform/xbox/divax-xbone-package` | Host-side packaging per target: signed APK, Windows `.exe`, signed Xbox One `.msix` |
+| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform behind the shared `divax_video::VideoDecoder` trait: VideoToolbox (macOS/iOS), Vulkan video decode in the renderer device (Linux/Windows/Android where offered), libavcodec/VA-API (Linux fallback), MediaCodec (Android fallback) |
+| `crates/platform/android/divax-android-game` | Per-platform game entry host (NativeActivity) driving the shared window in `divax-cli` |
+| `crates/platform/android/divax-android-package` · `crates/platform/windows/divax-windows-package` | Host-side packaging per target: signed APK, Windows `.exe` |
 | `divax-audio` | Core Audio (macOS), ALSA/PipeWire (Linux), WASAPI (Windows desktop & UWP), AAudio (Android) |
 | `divax-input` | Native controllers & haptics (`GameController`, `evdev` + Steam Deck, XInput + HID `RawGameController`, WinRT Xbox `Gamepad`, Android input + JNI vibrators) |
 | `divax-cli` | `divaxctl` CLI, game host `main_with_game`, installer, shared game window; dispatches packaging to the per-platform crates above |

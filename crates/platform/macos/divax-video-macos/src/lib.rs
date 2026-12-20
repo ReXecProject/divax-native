@@ -34,3 +34,15 @@ mod stub {
         }
     }
 }
+
+impl divax_video::VideoDecoder for HostDecoder {
+    const DISPLAY_ORDER: bool = Self::DISPLAY_ORDER;
+
+    fn new_decoder() -> Self {
+        Self::new()
+    }
+
+    fn decode(&mut self, es: &[u8], pts: (u32, u32)) -> Option<divax_video::DecodedFrame> {
+        self.decode(es, pts)
+    }
+}

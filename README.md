@@ -5,7 +5,7 @@
 <h1 align="center">DivaX Native</h1>
 
 <p align="center">
-  <strong>Hatsune Miku: Project DIVA X, Project DIVA F 2nd, and Project DIVA f as native programs for macOS, Windows, Linux (including Steam Deck), Android, and Xbox One (UWP).</strong><br>
+  <strong>Hatsune Miku: Project DIVA X, Project DIVA F 2nd, and Project DIVA f as native programs for macOS, Windows, Linux (including Steam Deck), and Android.</strong><br>
   Static ARMv7 Thumb-2 recompiler and native Rust runtime. No emulator.
 </p>
 
@@ -13,7 +13,7 @@
   <a href="https://github.com/ReXecProject/divax-native/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/ReXecProject/divax-native"></a>
   <img alt="platforms" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Steam%20Deck%20%C2%B7%20Android%20%C2%B7%20Xbox%20One-lightgrey">
   <img alt="language" src="https://img.shields.io/badge/made%20with-Rust-orange">
-  <a href="LICENSE"><img alt="licence" src="https://img.shields.io/badge/licence-GPL--2.0-green"></a>
+  <a href="LICENSE"><img alt="licence" src="https://img.shields.io/badge/licence-AGPL--3.0-green"></a>
 </p>
 
 ---
@@ -54,12 +54,7 @@ native controllers and audio devices.
 | **Windows** 10 / 11 · x86-64 | Direct3D 12 (D3D11 fallback) | WASAPI | Media Foundation | Native `.exe` build |
 | **Linux / Steam Deck** · x86-64 | Vulkan 1.3 | ALSA / PipeWire | FFmpeg (`libavcodec`, LGPL) | `.AppImage` |
 | **Android** 9+ · arm64 | Vulkan 1.1 (OpenGL ES 3.0 fallback) | AAudio | MediaCodec | Signed `.apk` built by the PC launcher |
-| **Xbox One (UWP)** · Dev Mode | Direct3D 12 | WASAPI (UWP) | Media Foundation | Signed `.msix` built from a **Windows PC** |
 
-> [!NOTE]
-> Native **Windows builds** are provided. Building the **Xbox One UWP** `.msix` requires a Windows
-> PC with Microsoft C++ Build Tools and the Windows 10/11 SDK (`makeappx.exe`, `signtool.exe`),
-> plus Rust nightly and `rust-src`. See [Xbox One](docs/xbox-one.md).
 
 ---
 
@@ -72,10 +67,10 @@ native controllers and audio devices.
   full screen); only song gameplay adapts its internal resolution to hold 60 FPS. The frame rate
   — 60 / 120 / unlimited — applies everywhere, menus and movies included.
 - **Native controllers:** macOS `GameController`, Windows XInput + `RawGameController`, Linux
-  `evdev`, Android input, and Xbox One WinRT `Gamepad`.
+  `evdev`, Android input.
 - **Desktop launcher:** sets up build tools, installs games (into the data folder, a custom
   folder, or an external disk), manages per-game saves and backups, detects games on connected
-  disks with a direct Play button, and builds Android APKs and Xbox One MSIX packages.
+  disks with a direct Play button, and builds Android APKs.
 - **Optional hardware video decoding:** VA-API or NVDEC on Linux (Intel, AMD, NVIDIA), VideoToolbox on macOS, Media Foundation
   on Windows, and MediaCodec on Android, with a software fallback.
 
@@ -89,10 +84,9 @@ native controllers and audio devices.
 | **Windows** | XInput + WinRT HID (`RawGameController`) | Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck, 8BitDo, GameSir, generic USB/Bluetooth |
 | **Linux / Steam Deck** | Kernel `evdev` + `FF_RUMBLE` | Steam Deck, DualSense, DualShock 4, Xbox, Switch Pro, 8BitDo, generic HID |
 | **Android** | Activity input events + touch pad | Xbox, DualSense, DualShock 4, Switch Pro, Steam Deck (Bluetooth), Backbone, Razer Kishi, GameSir, 8BitDo, generic HID |
-| **Xbox One (UWP)** | WinRT `Gamepad` | Xbox One / Series controllers |
 
 On desktop, Android, and Steam Deck, buttons are matched by physical position and can be rebound
-under **Controls**. Rumble is tuned per controller model. Xbox One uses its dedicated Xbox profile.
+under **Controls**. Rumble is tuned per controller model.
 
 | Vita input | Default keyboard |
 | :--- | :--- |
@@ -120,8 +114,6 @@ under **Controls**. Rumble is tuned per controller model. Xbox One uses its dedi
 5. **Optional targets:**
    - **Android:** open **Install → Android**, press **Build APK**, and copy the signed APK to the
      phone ([Android](docs/android.md)).
-   - **Xbox One (Windows PC only):** open **Install → Xbox One (UWP)**, press **Build MSIX**, and
-     deploy to Xbox Dev Mode ([Xbox One](docs/xbox-one.md)).
 
 ---
 
@@ -147,8 +139,7 @@ DivaX/
 
 ## Building from source
 
-Requires Rust **1.88 or newer** (plus Rust nightly and `rust-src` for Xbox One UWP packages on
-Windows).
+Requires Rust **1.88 or newer**.
 
 ```sh
 git clone https://github.com/ReXecProject/divax-native.git
@@ -173,12 +164,6 @@ Install a game from the command line:
 ./target/release/divaxctl install --android --game divax
 ```
 
-On Windows, package an installed game for Xbox One UWP:
-
-```powershell
-.\target\release\divaxctl.exe install --xbone --game divax
-```
-
 ---
 
 ## Documentation
@@ -186,7 +171,7 @@ On Windows, package an installed game for Xbox One UWP:
 Full documentation is in [docs/README.md](docs/README.md): the recompilation pipeline, runtime,
 graphics and timing, installation, development, and every platform backend
 ([Windows](docs/windows.md), [Linux / Steam Deck](docs/linux.md),
-[Android](docs/android.md), [Xbox One](docs/xbox-one.md)).
+[Android](docs/android.md)).
 
 ---
 
@@ -208,4 +193,4 @@ DivaX Native is not affiliated with or endorsed by Sony Interactive Entertainmen
 Future Media. Use it only with game copies and licences you legally own. All trademarks belong to
 their respective owners.
 
-Licensed under [GPL-2.0-or-later](LICENSE).
+Licensed under [AGPL-3.0-only](LICENSE).

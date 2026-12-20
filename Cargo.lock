@@ -1333,21 +1333,18 @@ dependencies = [
  "divax-boot",
  "divax-codegen",
  "divax-core",
- "divax-d3d12",
  "divax-engine",
  "divax-gpu",
  "divax-input",
  "divax-ios-package",
  "divax-loader",
- "divax-metal",
  "divax-native",
  "divax-platform",
  "divax-rt",
  "divax-sdk",
  "divax-translate",
+ "divax-vulkan",
  "divax-windows-package",
- "divax-xbone",
- "divax-xbone-package",
  "naga",
  "png 0.18.1",
  "serde_json",
@@ -1376,17 +1373,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "divax-d3d12"
-version = "0.3.0"
-dependencies = [
- "divax-engine",
- "divax-xbone",
- "naga",
- "raw-window-handle",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "divax-debug"
 version = "0.3.0"
 dependencies = [
@@ -1411,7 +1397,6 @@ dependencies = [
 name = "divax-gpu"
 version = "0.3.0"
 dependencies = [
- "divax-d3d12",
  "divax-engine",
  "divax-metal",
  "divax-vulkan",
@@ -1546,6 +1531,7 @@ dependencies = [
  "divax-audio",
  "divax-engine",
  "divax-rt",
+ "divax-sound",
  "zune-core",
  "zune-jpeg",
 ]
@@ -1609,6 +1595,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "divax-sound"
+version = "0.3.0"
+dependencies = [
+ "divax-audio",
+ "divax-rt",
+]
+
+[[package]]
 name = "divax-translate"
 version = "0.3.0"
 dependencies = [
@@ -1641,7 +1635,9 @@ dependencies = [
 name = "divax-video"
 version = "0.3.0"
 dependencies = [
+ "ash",
  "divax-engine",
+ "divax-vulkan",
 ]
 
 [[package]]
@@ -1680,7 +1676,6 @@ name = "divax-video-windows"
 version = "0.3.0"
 dependencies = [
  "divax-video",
- "windows 0.62.2",
 ]
 
 [[package]]
@@ -1701,36 +1696,6 @@ name = "divax-windows-package"
 version = "0.3.0"
 dependencies = [
  "divax-core",
-]
-
-[[package]]
-name = "divax-xbone"
-version = "0.3.0"
-dependencies = [
- "png 0.18.1",
- "raw-window-handle",
- "windows 0.62.2",
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "divax-xbone-game"
-version = "0.3.0"
-dependencies = [
- "divax-cli",
- "divax-core",
- "divax-rt",
- "divax-xbone",
-]
-
-[[package]]
-name = "divax-xbone-package"
-version = "0.3.0"
-dependencies = [
- "divax-core",
- "divax-translate",
- "divax-windows-package",
- "divax-xbone",
 ]
 
 [[package]]

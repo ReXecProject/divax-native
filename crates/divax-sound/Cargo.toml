@@ -1,0 +1,12 @@
+[package]
+name = "divax-sound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The sound layer shared by all titles: SceNgs/SceAudio HLE, HEVAG/pcm DSP, and direct output through divax-audio (ALSA on Linux)."
+
+[dependencies]
+divax-rt.workspace = true
+divax-audio.workspace = true

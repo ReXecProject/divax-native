@@ -325,16 +325,12 @@ fn run(layout: GamepadLayout, deadzone: f32, mapping: &Mapping, rumble: Option<f
                 if label != announced {
                     let msg = format!("[gamepad] connected: {label}");
                     eprintln!("{msg}");
-                    #[cfg(target_vendor = "uwp")]
-                    divax_xbone::log::line(&msg);
                     announced = label;
                 }
             }
             None if had => {
                 announced.clear();
                 eprintln!("[gamepad] disconnected");
-                #[cfg(target_vendor = "uwp")]
-                divax_xbone::log::line("[gamepad] disconnected");
             }
             None => {}
         }

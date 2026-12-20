@@ -3,6 +3,7 @@
 
 use ash::{ext, khr, vk};
 use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,14 @@ impl GpuVendor {
     }
 }
 
+/// Whether the device exposes `VK_KHR_video_decode_h264` (set at device creation).
+static VIDEO_DECODE: AtomicBool = AtomicBool::new(false);
+
+/// Whether this device can decode H.264 through Vulkan video (`VK_KHR_video_decode_h264`).
+pub fn video_decode_supported() -> bool {
+    VIDEO_DECODE.load(Ordering::Relaxed)
+}
+
 pub struct Context {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -98,6 +107,12 @@ pub struct Context {
     pub dynamic: bool,
     /// Timeline semaphores through `VK_KHR_timeline_semaphore`, on devices older than 1.2.
     timeline_khr: Option<khr::timeline_semaphore::Device>,
+    /// Queue family that decodes video (`VK_KHR_video_decode_queue`), when the device has one.
+    pub video_queue_family: Option<u32>,
+    /// `VK_KHR_video_decode_h264` enabled on this device.
+    pub video_decode: bool,
+    /// The video queue, when its family differs from the graphics queue's.
+    pub video_queue: Option<Mutex<vk::Queue>>,
 }
 
 // SAFETY: Vulkan handles may be used from any thread; the queue is behind a mutex, and the
@@ -120,13 +135,37 @@ pub fn get() -> Result<&'static Context, String> {
         .map_err(Clone::clone)
 }
 
+/// The process's Vulkan context, made the first time it is asked for (see [`get`]).
+pub fn shared() -> Result<&'static Context, String> {
+    get()
+}
+
+/// The GPU's name, once the context exists.
+pub fn adapter_name() -> Option<String> {
+    get().ok().map(|c| c.name.clone())
+}
+
+impl Context {
+    /// The queue video decode submits to (the graphics queue when video shares its family).
+    pub fn video_queue_lock(&self) -> &Mutex<vk::Queue> {
+        self.video_queue.as_ref().unwrap_or(&self.queue)
+    }
+
+    /// The family video decode submits to.
+    pub fn video_family(&self) -> u32 {
+        self.video_queue_family.unwrap_or(self.queue_family)
+    }
+}
+
 /// Instance extensions for presenting to a window, those the loader has.
-const SURFACE_EXTENSIONS: [&CStr; 5] = [
+const SURFACE_EXTENSIONS: [&CStr; 7] = [
     vk::KHR_SURFACE_NAME,
     vk::KHR_XLIB_SURFACE_NAME,
     vk::KHR_XCB_SURFACE_NAME,
     vk::KHR_WAYLAND_SURFACE_NAME,
     vk::KHR_ANDROID_SURFACE_NAME,
+    vk::KHR_WIN32_SURFACE_NAME,
+    vk::EXT_METAL_SURFACE_NAME,
 ];
 
 impl Context {
@@ -238,6 +277,9 @@ impl Context {
         let mut f_f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut f_16bit = vk::PhysicalDevice16BitStorageFeatures::default();
         let mut f_feedback = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default();
+        let video_exts = has_extension(vk::KHR_VIDEO_QUEUE_NAME)
+            && has_extension(vk::KHR_VIDEO_DECODE_QUEUE_NAME)
+            && has_extension(vk::KHR_VIDEO_DECODE_H264_NAME);
         let feedback_ext = has_extension(vk::EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_NAME);
         // Only structures the device knows go in the chain.
         let mut features = vk::PhysicalDeviceFeatures2::default();
@@ -269,6 +311,18 @@ impl Context {
             "[vulkan] {name}: half-precision arithmetic {}, 16-bit inputs and outputs {}",
             if float16 { "yes" } else { "no" },
             if f_16bit.storage_input_output16 != 0 { "yes" } else { "no" }
+        );
+        // VK_QUEUE_VIDEO_DECODE_BIT_KHR (0x400): not in ash's core QueueFlags.
+        let video_family = unsafe { instance.get_physical_device_queue_family_properties(physical) }
+            .iter()
+            .position(|p| p.queue_flags.contains(vk::QueueFlags::from_raw(0x0000_0400)))
+            .map(|i| i as u32);
+        let video_decode = video_exts && video_family.is_some(); // ash 0.38 has no VkPhysicalDeviceVideoDecodeH264FeaturesEXT; the decoder probes capabilities first.
+        VIDEO_DECODE.store(video_decode, Ordering::Relaxed);
+        eprintln!(
+            "[vulkan] VK_KHR_video_decode_h264: {}{}",
+            if video_decode { "supported" } else { "absent" },
+            video_family.map_or(String::new(), |f| format!(" (queue family {f})"))
         );
         let timeline = if v12 {
             f12.timeline_semaphore != 0
@@ -317,9 +371,19 @@ impl Context {
         let mut enable_timeline =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let priorities = [1.0f32];
-        let queues = [vk::DeviceQueueCreateInfo::default()
+        let mut queues = vec![vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&priorities)];
+        if video_decode
+            && let Some(vf) = video_family
+            && vf != queue_family
+        {
+            queues.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(vf)
+                    .queue_priorities(&priorities),
+            );
+        }
         let mut device_extensions = vec![vk::KHR_SWAPCHAIN_NAME.as_ptr()];
         if timing {
             device_extensions.push(vk::KHR_PRESENT_ID_NAME.as_ptr());
@@ -344,6 +408,14 @@ impl Context {
         }
         if feedback_loop {
             device_extensions.push(vk::EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_NAME.as_ptr());
+        }
+        if video_decode {
+            device_extensions.push(vk::KHR_VIDEO_QUEUE_NAME.as_ptr());
+            device_extensions.push(vk::KHR_VIDEO_DECODE_QUEUE_NAME.as_ptr());
+            device_extensions.push(vk::KHR_VIDEO_DECODE_H264_NAME.as_ptr());
+            if !v13 && has_extension(vk::KHR_SYNCHRONIZATION2_NAME) {
+                device_extensions.push(vk::KHR_SYNCHRONIZATION2_NAME.as_ptr());
+            }
         }
         let mut enable_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
         let mut enable_wait =
@@ -371,6 +443,16 @@ impl Context {
         let device = unsafe { instance.create_device(physical, &info, None) }
         .map_err(|e| format!("cannot open {name} with Vulkan: {e}"))?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let video_queue = if video_decode {
+            match video_family {
+                Some(vf) if vf != queue_family => {
+                    Some(Mutex::new(unsafe { device.get_device_queue(vf, 0) }))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let vendor = GpuVendor::from_id(properties.vendor_id);
         let intel_fp16 = vendor == GpuVendor::Intel && float16;
@@ -440,6 +522,9 @@ impl Context {
             foreign_queue,
             dynamic,
             timeline_khr,
+            video_queue_family: video_family,
+            video_decode,
+            video_queue,
         })
     }
 

@@ -4,8 +4,8 @@
 //! HEVAG ADPCM voices through `sceNgsSystemUpdate` + `MasterBuss` and play them on the host audio
 //! device via [`divax_audio::Output`].
 
-use crate::guest::{call, r32, w32, with_frame};
-use crate::sound::{hevag, is_audible};
+use crate::dsp::{hevag, mix_f32_to_i16};
+use crate::{alloc_space, call, is_audible, mix_mod_audio, r32, w32, with_frame};
 use divax_rt::{Cpu, GuestMemory};
 use divax_rt::exec::FastMap;
 use std::collections::HashMap;
@@ -51,11 +51,14 @@ fn audio_out() -> MutexGuard<'static, AudioOutState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) unsafe fn audio_out_open_port(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn audio_out_open_port(c: &mut Cpu, _: &mut GuestMemory) {
     // sceAudioOutOpenPort(type, len, freq, mode)
     let len = (c.r[1] as usize).max(64);
     let freq = if c.r[2] == 0 { DEFAULT_RATE } else { c.r[2] };
     let channels = if c.r[3] == 0 { 1 } else { 2 };
+    if std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
+        eprintln!("[audio] direct PCM port open: {freq} Hz, {channels} channels, len {len}");
+    }
     let output = if is_audible() {
         divax_audio::Output::open(freq, channels).map(Arc::new)
     } else {
@@ -78,17 +81,20 @@ pub(crate) unsafe fn audio_out_open_port(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = port;
 }
 
-pub(crate) unsafe fn audio_out_release_port(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn audio_out_release_port(c: &mut Cpu, _: &mut GuestMemory) {
     audio_out().ports.remove(&c.r[0]);
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn audio_out_set_volume(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn audio_out_set_volume(c: &mut Cpu, m: &mut GuestMemory) {
     // sceAudioOutSetVolume(port, flag, vol)
     let (port, flag, vol_ptr) = (c.r[0], c.r[1], c.r[2]);
     if vol_ptr != 0 {
         let l = (r32(m, vol_ptr) as i32 as f32 / 32768.0).clamp(0.0, 2.0);
         let r = (r32(m, vol_ptr + 4) as i32 as f32 / 32768.0).clamp(0.0, 2.0);
+        if trace_on() {
+            eprintln!("[ngs] AudioOut port {port:#x} volume flag {flag} -> [{l:.4} {r:.4}]");
+        }
         if let Some(p) = audio_out().ports.get_mut(&port) {
             if flag & 1 != 0 {
                 p.volume[0] = l;
@@ -104,7 +110,7 @@ pub(crate) unsafe fn audio_out_set_volume(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
     // sceAudioOutOutput(port, buf)
     let (port, buf) = (c.r[0], c.r[1]);
     let (len, rate, channels, output, sleep_dur) = {
@@ -152,15 +158,16 @@ pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
                 } else {
                     pcm.resize(sample_count, 0);
                 }
-                crate::sound::mix_mod_audio(&mut pcm, channels);
-                out.push(&pcm);
+                mix_mod_audio(&mut pcm, channels);
+                // Push in hardware-cycle chunks, pacing between them: the ring stays near
+                // two periods queued instead of a whole guest block ahead of the device.
+                let target = (out.cycle() * 2).max(128);
+                let chunk = (out.cycle().max(64) * channels).max(1);
+                for part in pcm.chunks(chunk) {
+                    out.push(part);
+                    out.wait_until_queued(target, Duration::from_millis(500));
+                }
             });
-            // Two hardware periods queued (~4 ms on the direct ALSA path): enough slack for a
-            // busy guest thread without putting a whole block's worth of delay into the ring.
-            let target = (out.cycle() * 2)
-                .max(rate as usize / 250)
-                .max(len.min(rate as usize / 250));
-            out.wait_until_queued(target, Duration::from_millis(500));
         } else {
             out.wait_until_queued(0, Duration::from_millis(100));
         }
@@ -174,7 +181,7 @@ pub(crate) unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
 
 // ── NGS (Next Generation Sound) ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct NgsBuffer {
     data: u32,
     bytes: u32,
@@ -182,7 +189,7 @@ struct NgsBuffer {
     next: i16,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct PlayerParams {
     buffers: [NgsBuffer; 4],
     rate: f32,
@@ -513,21 +520,21 @@ fn fire_callback(
 
 // ── Public HLE entry points ──────────────────────────────────────────────────────────────────────
 
-pub(crate) unsafe fn system_get_required_mem(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn system_get_required_mem(c: &mut Cpu, m: &mut GuestMemory) {
     if c.r[1] != 0 {
         w32(m, c.r[1], 4096);
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn rack_get_required_mem(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn rack_get_required_mem(c: &mut Cpu, m: &mut GuestMemory) {
     if c.r[2] != 0 {
         w32(m, c.r[2], 4096);
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn system_init(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn system_init(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsSystemInit(mem, size, params, outHandle)
     let params = c.r[2];
     let granularity = if params != 0 {
@@ -566,26 +573,44 @@ pub(crate) unsafe fn system_init(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn system_release(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn system_release(c: &mut Cpu, _: &mut GuestMemory) {
     ngs().systems.remove(&c.r[0]);
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_def_template1(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_def_template1(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = VOICE_DEF_TEMPLATE1;
 }
 
-pub(crate) unsafe fn voice_def_master_buss(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_def_master_buss(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = VOICE_DEF_MASTER_BUSS;
 }
 
-pub(crate) unsafe fn rack_init(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn rack_init(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsRackInit(sysHandle, bufInfo, rackDesc, outHandle)
     let desc = c.r[2];
     let (is_master, count, channels) = if desc != 0 {
         let def = r32(m, desc);
         let n = (r32(m, desc + 4) as usize).clamp(1, 256);
         let ch = (r32(m, desc + 8) as usize).clamp(1, 2);
+        if trace_on() {
+            let words: Vec<String> = (0..12)
+                .map(|i| {
+                    let w = r32(m, desc + 4 * i);
+                    format!("{}:{w}/{:.3}", 4 * i, f32::from_bits(w))
+                })
+                .collect();
+            eprintln!("[ngs] rack_init desc {desc:#x}: {}", words.join(" "));
+            if m.slice(def, 64).is_some() {
+                let dwords: Vec<String> = (0..16)
+                    .map(|i| {
+                        let w = r32(m, def + 4 * i);
+                        format!("{}:{w}/{:.3}", 4 * i, f32::from_bits(w))
+                    })
+                    .collect();
+                eprintln!("[ngs] rack_init def@{def:#x}: {}", dwords.join(" "));
+            }
+        }
         (def == VOICE_DEF_MASTER_BUSS, n, ch)
     } else {
         (false, 1, 2)
@@ -607,7 +632,7 @@ pub(crate) unsafe fn rack_init(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn rack_release(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn rack_release(c: &mut Cpu, _: &mut GuestMemory) {
     let mut s = ngs();
     if let Some(rack) = s.racks.remove(&c.r[0]) {
         for vh in rack.voices {
@@ -617,7 +642,7 @@ pub(crate) unsafe fn rack_release(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn rack_get_voice_handle(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn rack_get_voice_handle(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsRackGetVoiceHandle(rack, index, outHandle)
     let (rack, index, out) = (c.r[0], c.r[1] as usize, c.r[2]);
     let vh = ngs()
@@ -634,7 +659,7 @@ pub(crate) unsafe fn rack_get_voice_handle(c: &mut Cpu, m: &mut GuestMemory) {
     }
 }
 
-pub(crate) unsafe fn voice_init(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_init(c: &mut Cpu, _: &mut GuestMemory) {
     if let Some(v) = ngs().voices.get_mut(&c.r[0]) {
         v.stop();
         v.params = PlayerParams::default();
@@ -642,35 +667,35 @@ pub(crate) unsafe fn voice_init(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_play(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_play(c: &mut Cpu, _: &mut GuestMemory) {
     if let Some(v) = ngs().voices.get_mut(&c.r[0]) {
         v.start();
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_kill(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_kill(c: &mut Cpu, _: &mut GuestMemory) {
     if let Some(v) = ngs().voices.get_mut(&c.r[0]) {
         v.stop();
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_pause(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_pause(c: &mut Cpu, _: &mut GuestMemory) {
     if let Some(v) = ngs().voices.get_mut(&c.r[0]) {
         v.paused = true;
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_resume(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_resume(c: &mut Cpu, _: &mut GuestMemory) {
     if let Some(v) = ngs().voices.get_mut(&c.r[0]) {
         v.paused = false;
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_set_module_callback(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_set_module_callback(c: &mut Cpu, _: &mut GuestMemory) {
     // sceNgsVoiceSetModuleCallback(voice, module, cb, userData)
     let (voice, _module, cb, user) = (c.r[0], c.r[1], c.r[2], c.r[3]);
     if let Some(v) = ngs().voices.get_mut(&voice) {
@@ -679,7 +704,7 @@ pub(crate) unsafe fn voice_set_module_callback(c: &mut Cpu, _: &mut GuestMemory)
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_set_finished_callback(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn voice_set_finished_callback(c: &mut Cpu, _: &mut GuestMemory) {
     // sceNgsVoiceSetFinishedCallback(voice, cb, userData)
     let (voice, cb, user) = (c.r[0], c.r[1], c.r[2]);
     if let Some(v) = ngs().voices.get_mut(&voice) {
@@ -688,7 +713,7 @@ pub(crate) unsafe fn voice_set_finished_callback(c: &mut Cpu, _: &mut GuestMemor
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_lock_params(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn voice_lock_params(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsVoiceLockParams(voice, module, id, outBufInfo { ptr, size })
     let (voice, module, out) = (c.r[0], c.r[1], c.r[3]);
     let buf = {
@@ -701,7 +726,7 @@ pub(crate) unsafe fn voice_lock_params(c: &mut Cpu, m: &mut GuestMemory) {
             existing
         } else {
             drop(s);
-            let alloc = crate::memory::alloc_space(256).unwrap_or(0);
+            let alloc = alloc_space(256);
             if let Some(v) = ngs().voices.get_mut(&voice) {
                 v.params_guest = alloc;
                 v.locked_is_player = module == 0;
@@ -716,7 +741,14 @@ pub(crate) unsafe fn voice_lock_params(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_unlock_params(c: &mut Cpu, m: &mut GuestMemory) {
+/// `DIVAX_TRACE_SOUND=1`: gain-staging values the guest writes (player params, patch
+/// matrices, port volumes), so a too-loud mix can be blamed on the exact field.
+fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_SOUND").is_some())
+}
+
+pub unsafe fn voice_unlock_params(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsVoiceUnlockParams(voice, module)
     let (voice, module) = (c.r[0], c.r[1]);
     let (guest_ptr, apply_player) = ngs()
@@ -725,6 +757,28 @@ pub(crate) unsafe fn voice_unlock_params(c: &mut Cpu, m: &mut GuestMemory) {
         .map_or((0, false), |v| (v.params_guest, v.locked_is_player && module == 0));
     if guest_ptr != 0 && apply_player {
         let parsed = parse_player_params(m, guest_ptr);
+        // The guest re-unlocks these params on every stream refill: only report changes,
+        // or the trace itself becomes the load (a line per refill, on the sound thread).
+        let changed = ngs().voices.get(&voice).is_some_and(|v| v.params != parsed);
+        if trace_on() && changed {
+            let w = |off: u32| r32(m, guest_ptr + off);
+            eprintln!(
+                "[ngs] voice {voice:#x} player params: rate {:.1} scalar {:.4} w40 {} ({:.4}) w44 {} ({:.4}) start_byte {} ch {} kind {} buf0 {:#x}/{} buf1 {:#x}/{}",
+                parsed.rate,
+                parsed.scalar,
+                w(0x40),
+                f32::from_bits(w(0x40)),
+                w(0x44),
+                f32::from_bits(w(0x44)),
+                parsed.start_byte,
+                parsed.channels,
+                m.read_u8(guest_ptr + 0x4f).unwrap_or(0),
+                parsed.buffers[0].data,
+                parsed.buffers[0].bytes,
+                parsed.buffers[1].data,
+                parsed.buffers[1].bytes,
+            );
+        }
         if let Some(v) = ngs().voices.get_mut(&voice) {
             v.params = parsed;
             v.locked_is_player = false;
@@ -772,7 +826,7 @@ fn trace_ngs(kind: u8, lr: u32) {
     }
 }
 
-pub(crate) unsafe fn voice_get_state_data(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn voice_get_state_data(c: &mut Cpu, m: &mut GuestMemory) {
     trace_ngs(1, c.r[14]);
     // sceNgsVoiceGetStateData(voice, module, pMem, uMemSize)
     let (voice, module, mem_ptr, mem_size) = (c.r[0], c.r[1], c.r[2], c.r[3]);
@@ -822,7 +876,7 @@ pub(crate) unsafe fn voice_get_state_data(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn voice_get_info(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn voice_get_info(c: &mut Cpu, m: &mut GuestMemory) {
     trace_ngs(2, c.r[14]);
     // sceNgsVoiceGetInfo(voice, outInfo)
     let (voice, out) = (c.r[0], c.r[1]);
@@ -839,7 +893,7 @@ pub(crate) unsafe fn voice_get_info(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn patch_create_routing(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn patch_create_routing(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsPatchCreateRouting(setupInfo, outPatchHandle)
     // SceNgsPatchSetupInfo: +0x00 sourceVoice, +0x04 outIdx, +0x08 outSubIdx, +0x0c destVoice, +0x10 inIdx
     let (info, out) = (c.r[0], c.r[1]);
@@ -865,12 +919,12 @@ pub(crate) unsafe fn patch_create_routing(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn patch_remove_routing(c: &mut Cpu, _: &mut GuestMemory) {
+pub unsafe fn patch_remove_routing(c: &mut Cpu, _: &mut GuestMemory) {
     ngs().patches.remove(&c.r[0]);
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn patch_get_info(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn patch_get_info(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsPatchGetInfo(patch, outRouteInfo, outVolMatrix)
     let (patch, route_out, vol_out) = (c.r[0], c.r[1], c.r[2]);
     let s = ngs();
@@ -899,7 +953,7 @@ pub(crate) unsafe fn patch_get_info(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn patch_set_volume_matrix(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn patch_set_volume_matrix(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsPatchSetVolumeMatrix(patch, matrixPtr)
     let (patch, ptr) = (c.r[0], c.r[1]);
     if ptr != 0 {
@@ -908,13 +962,19 @@ pub(crate) unsafe fn patch_set_volume_matrix(c: &mut Cpu, m: &mut GuestMemory) {
             if v.is_finite() { v } else { 0.0 }
         });
         if let Some(p) = ngs().patches.get_mut(&patch) {
+            if trace_on() && p.matrix != matrix {
+                eprintln!(
+                    "[ngs] patch {patch:#x} {}->{} matrix [{:.4} {:.4} {:.4} {:.4}]",
+                    p.source_voice, p.dest_voice, matrix[0], matrix[1], matrix[2], matrix[3]
+                );
+            }
             p.matrix = matrix;
         }
     }
     c.r[0] = 0;
 }
 
-pub(crate) unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
+pub unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsSystemUpdate(sysHandle)
     let sys_handle = c.r[0];
     let (granularity, sample_rate, active_voices) = {
@@ -997,14 +1057,29 @@ pub(crate) unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
         }
     }
 
-    // Write mixed stereo i16 PCM into each MasterBuss voice.
+    // Write mixed stereo i16 PCM into each MasterBuss voice, through the master limiter:
+    // a loud hit summed over the mix (or a hot guest-decoded stream) otherwise hard-clips
+    // in the i16 conversion — heard as an explosion.
+    thread_local! {
+        static LIMITER_GAIN: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    }
     let mut s = ngs();
     for (vh, v) in s.voices.iter_mut() {
         if !v.is_master {
             continue;
         }
-        let buf = mixes.get(vh).unwrap_or(&default_mix);
-        crate::sound::mix_f32_to_i16(buf, &mut v.master_pcm);
+        let buf = mixes.get_mut(vh).unwrap_or(&mut default_mix);
+        let peak = buf
+            .iter()
+            .flat_map(|f| [f[0].abs(), f[1].abs()])
+            .fold(0.0f32, f32::max);
+        if trace_on() && peak > 1.0 {
+            eprintln!("[ngs] master limiter peak {peak:.2}");
+        }
+        let prev = LIMITER_GAIN.with(|g| g.get());
+        let gain = crate::dsp::limit_peak(buf, peak, prev);
+        LIMITER_GAIN.with(|g| g.set(gain));
+        mix_f32_to_i16(buf, &mut v.master_pcm);
     }
 
     c.r[0] = 0;

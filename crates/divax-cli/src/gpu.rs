@@ -1,4 +1,4 @@
-//! Checks of the GPU renderers: `msl` (macOS) translates and compiles every shader of a corpus;
+//! Checks of the GPU renderer: `translate` (macOS) translates and compiles every shader of a corpus (WGSL to SPIR-V via naga);
 //! `compare` renders a dumped frame on the GPU (Metal or Vulkan) and with the software renderer
 //! and compares the surfaces.
 
@@ -8,14 +8,28 @@ use divax_engine::gxp::{Kind, Program};
 #[cfg(target_os = "macos")]
 use divax_engine::stream::{Attribute, StreamLayout, VertexProgram};
 #[cfg(target_os = "macos")]
-use divax_engine::{msl, usse::exec::Code};
+use divax_engine::usse::exec::Code;
 use divax_engine::raster;
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
+/// Parse WGSL and emit SPIR-V (the Vulkan check; no HLSL/Metal compile any more).
+fn compile_wgsl(source: &str, _entry: &str) -> Result<(), String> {
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| format!("{e}"))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| format!("{e}"))?;
+    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+        .map(|_| ())
+        .map_err(|e| format!("{e}"))
+}
+
 #[cfg(target_os = "macos")]
-/// `msl --root <dir of .gxp>`: translate and compile each; report what fails and why.
+/// `translate --root <dir of .gxp>`: translate and compile each; report what fails and why.
 pub fn translate(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         return ExitCode::from(2);
@@ -24,13 +38,10 @@ pub fn translate(args: &[String]) -> ExitCode {
         eprintln!("--root is required");
         return ExitCode::from(2);
     };
-    let gpu = match divax_metal::Renderer::new() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    if let Err(e) = divax_vulkan::vulkan_context() {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     let Ok(dir) = std::fs::read_dir(&root) else {
         eprintln!("cannot read {}", root.display());
         return ExitCode::FAILURE;
@@ -50,16 +61,16 @@ pub fn translate(args: &[String]) -> ExitCode {
                 let program = Program::parse(&bytes).map_err(|e| e.to_string())?;
                 let code = Code::decode(&program.primary, false).map_err(|e| e.to_string())?;
                 let (function, name) = match program.kind {
-                    Kind::Vertex => (msl::vertex(&program, &code, &layout(&program))?, "vmain"),
-                    Kind::Fragment => (msl::fragment(&program, &code, 0)?, "fmain"),
+                    Kind::Vertex => (divax_engine::wgsl::vertex(&program, &code, &layout(&program))?, "vmain"),
+                    Kind::Fragment => (divax_engine::wgsl::fragment(&program, &code, 0)?, "fmain"),
                 };
                 if let Some(dir) = &options.json {
-                    let name = path.with_extension("metal");
+                    let name = path.with_extension("wgsl");
                     if let Some(name) = name.file_name() {
                         let _ = std::fs::write(dir.join(name), &function.source);
                     }
                 }
-                gpu.compile(&function.source, name).map(|_| ())
+                compile_wgsl(&function.source, name)
             });
         match result {
             Ok(()) => good += 1,
@@ -73,7 +84,7 @@ pub fn translate(args: &[String]) -> ExitCode {
         "{} programs · {good} translated and compiled · {:.1} s ({})",
         files.len(),
         started.elapsed().as_secs_f32(),
-        gpu.device_name()
+        divax_vulkan::adapter_name().unwrap_or_default()
     );
     for (what, (n, example)) in &errors {
         println!("  {n:5} {what}\n        {example}");
@@ -300,17 +311,9 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
         .find(|w| w[0] == "--dir")
         .map(|w| std::path::PathBuf::from(&w[1]))
         .or_else(crate::shader_cache_dir);
-    #[cfg(windows)]
-    {
-        match divax_d3d12::adapter_info() {
-            Ok(info) => println!("Direct3D 12: {info}"),
-            Err(e) => println!("Direct3D 12: {e}"),
-        }
-        #[cfg(not(target_vendor = "uwp"))]
-        match divax_d3d12::adapter_info_d3d11() {
-            Ok(info) => println!("Direct3D 11: {info}"),
-            Err(e) => println!("Direct3D 11: {e}"),
-        }
+    match divax_vulkan::adapter_name() {
+        Some(info) => println!("Vulkan: {info}"),
+        None => println!("Vulkan: unavailable"),
     }
     let Some(dir) = dir else {
         eprintln!("no shader cache (install the game, or pass --dir)");
@@ -336,27 +339,8 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
             let name = format!("{entry}-{:016x}.wgsl", divax_engine::hash64(wgsl.source.as_bytes()));
             let _ = std::fs::write(out.join(name), &wgsl.source);
         }
-        let (hlsl, _name) = divax_d3d12::hlsl::translate(&wgsl.source, entry, stage)?;
-        let (hlsl50, _name50) = divax_d3d12::hlsl::translate_sm50(&wgsl.source, entry, stage)?;
-        // `DIVAX_DUMP_HLSL=<dir>`: every translated shader, to read or to compile by hand.
-        if let Some(out) = std::env::var_os("DIVAX_DUMP_HLSL") {
-            let out = std::path::PathBuf::from(out);
-            let _ = std::fs::create_dir_all(&out);
-            let name = format!("{entry}-{:016x}.hlsl", divax_engine::hash64(hlsl.as_bytes()));
-            let _ = std::fs::write(out.join(name), &hlsl);
-        }
-        #[cfg(windows)]
-        {
-            let (profile51, profile50) = match stage {
-                naga::ShaderStage::Vertex => ("vs_5_1", "vs_5_0"),
-                _ => ("ps_5_1", "ps_5_0"),
-            };
-            divax_d3d12::compile(&hlsl, &_name, profile51)?;
-            divax_d3d12::compile(&hlsl50, &_name50, profile50)?;
-        }
-        #[cfg(not(windows))]
-        let _ = (hlsl, hlsl50);
-        Ok(())
+        let _ = stage;
+        compile_wgsl(&wgsl.source, entry)
     };
     let (mut done, mut missing) = (0usize, 0usize);
     let mut failed: Vec<String> = Vec::new();
@@ -401,7 +385,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
         } else {
             naga::ShaderStage::Fragment
         };
-        divax_d3d12::hlsl::translate(divax_engine::wgsl::SHOW, entry, stage).map(|_| ())
+        compile_wgsl(divax_engine::wgsl::SHOW, entry)
     });
     for (entry, r) in ["vshow", "fshow"].iter().zip(show) {
         if let Err(e) = r {
@@ -410,11 +394,7 @@ pub fn gpu_check(args: &[String]) -> ExitCode {
     }
     println!(
         "{done} shaders {} in {:.1} s, {} failed, {missing} not in the cache yet",
-        if cfg!(windows) {
-            "translated to HLSL and compiled"
-        } else {
-            "translated to HLSL"
-        },
+        "translated to SPIR-V and compiled",
         started.elapsed().as_secs_f32(),
         failed.len()
     );

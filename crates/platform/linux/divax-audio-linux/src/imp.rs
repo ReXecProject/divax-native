@@ -117,6 +117,7 @@ fn candidates() -> Vec<(String, bool)> {
     }
     let mut analog = Vec::new();
     let mut other = Vec::new();
+    let mut hdmi = Vec::new();
     if let Ok(text) = std::fs::read_to_string("/proc/asound/pcm") {
         for line in text.lines() {
             // `00-00: ALC233 Analog : ALC233 Analog : playback 1 : capture 1`
@@ -135,7 +136,7 @@ fn candidates() -> Vec<(String, bool)> {
             let name = format!("hw:{},{}", card.trim(), dev.trim());
             let label = rest.to_ascii_lowercase();
             if label.contains("hdmi") || label.contains("displayport") {
-                other.push((name, true));
+                hdmi.push((name, true));
             } else if label.contains("analog")
                 || label.contains("speaker")
                 || label.contains("headphone")
@@ -147,15 +148,15 @@ fn candidates() -> Vec<(String, bool)> {
             }
         }
     }
-    // Prefer the system default (PipeWire / PulseAudio / dmix) so the game shares the sound card
-    // with Firefox and other desktop apps instead of locking `hw:CARD,DEV` exclusively. Hardware
-    // PCMs remain as fallbacks when no sound server is running, or via `DIVAX_ALSA_DEVICE`.
-    let mut out = vec![("default".into(), false)];
-    if analog.is_empty() {
-        out.extend(other);
-    } else {
-        out.extend(analog);
-    }
+    // Latency first: the analog hardware PCM (no userspace server, no resampler) is opened
+    // directly; `default` (PipeWire/PulseAudio/dmix) is the fallback when the hardware device
+    // is unavailable (e.g. held by a sound server), and HDMI last. `DIVAX_ALSA_DEVICE` /
+    // `DIVAX_AUDIO_DEVICE` overrides all of this.
+    let mut out = Vec::new();
+    out.extend(analog);
+    out.extend(other);
+    out.push(("default".into(), false));
+    out.extend(hdmi);
     out
 }
 
@@ -201,7 +202,16 @@ impl Device {
             let mut pcm: Pcm = std::ptr::null_mut();
             let name = std::ffi::CString::new(device.clone()).ok()?;
             // SAFETY: opens the named playback device into `pcm`.
-            let status = unsafe { (alsa.open)(&mut pcm, name.as_ptr(), STREAM_PLAYBACK, 0) };
+            let mut status = unsafe { (alsa.open)(&mut pcm, name.as_ptr(), STREAM_PLAYBACK, 0) };
+            // A hardware PCM held by a sound server (or a closing previous run) answers
+            // EBUSY: give it a moment before falling back to the userspace server path.
+            let mut tries = 0;
+            while (status < 0 || pcm.is_null()) && status == -16 && hardware && tries < 20 {
+                std::thread::sleep(Duration::from_millis(100));
+                pcm = std::ptr::null_mut();
+                status = unsafe { (alsa.open)(&mut pcm, name.as_ptr(), STREAM_PLAYBACK, 0) };
+                tries += 1;
+            }
             if status < 0 || pcm.is_null() {
                 if std::env::var_os("DIVAX_TRACE_AUDIO").is_some() {
                     eprintln!("[audio] ALSA {device}: {}", error(alsa, status));

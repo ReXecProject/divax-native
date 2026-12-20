@@ -5,15 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Windows H.264 decoding for DivaX Native: Media Foundation."
+description = "Windows H.264 decoding for DivaX Native: Vulkan video in the renderer device."
 
 [target.'cfg(windows)'.dependencies]
 divax-video.workspace = true
-windows = { version = "0.62", features = [
-  "Win32_Foundation",
-  "Win32_Media_MediaFoundation",
-  "Win32_System_Com",
-] }
 
 [target.'cfg(not(windows))'.dependencies]
 divax-video.workspace = true

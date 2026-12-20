@@ -11,9 +11,8 @@ pub mod install;
 pub mod mods;
 mod recompile;
 pub mod setup;
-/// The game window (desktop and Android share it; the Android and Xbox One
-/// entry points live in `crates/platform/android/divax-android-game` and
-/// `crates/platform/xbox/divax-xbone-game` and drive it through this API).
+/// The game window (desktop and Android share it; the Android entry point lives in
+/// `crates/platform/android/divax-android-game` and drives it through this API).
 pub mod window;
 
 use divax_core::toolchain::toml_string;
@@ -89,10 +88,6 @@ pub fn command(
         Some("install") if args.iter().any(|a| a == "--ios") => {
             divax_ios_package::command(&args[1..])
         }
-        #[cfg(feature = "xbone-package")]
-        Some("install") if args.iter().any(|a| a == "--xbone") => {
-            divax_xbone_package::command(&args[1..])
-        }
         #[cfg(feature = "windows-package")]
         Some("install") if args.iter().any(|a| a == "--windows") => {
             divax_windows_package::command(&args[1..])
@@ -141,7 +136,6 @@ fn help() {
          \x20   install --windows [--jobs <n>]  Build the installed game as a Windows .exe bundle\n\
          \x20                                    (cross-built with cargo-xwin off Windows;\n\
          \x20                                     runs on Windows or under Proton/Wine)\n\
-         \x20   install --xbone [--no-data]      Build a signed Xbox One UWP .msix package (btver2,\n\
          \x20                                    pure Direct3D 12, 1080p @ 60 FPS)\n\
          \x20   precache --file <eboot.elf> --app <app0> --modules <dir>\n\
          \x20                                    Compile the game's Metal pipelines ahead of time\n\
@@ -1535,8 +1529,6 @@ fn run_guest(args: &[String]) -> ExitCode {
             .is_none()
         {
             eprintln!("{info}");
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line(&format!("[xbone] PANIC: {info}"));
         }
     }));
     // The application tree and bundled modules: the options, else the environment; the memory card
@@ -1614,12 +1606,10 @@ fn run_guest(args: &[String]) -> ExitCode {
         if let Some(runner) = window::window_runner() {
             runner(win_opts, &saved.input, Box::new(move || boot_guest(path, config)));
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios", target_vendor = "uwp")))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         use window::run as run_window;
         #[cfg(target_os = "android")]
         use android::run as run_window;
-        #[cfg(target_vendor = "uwp")]
-        use xbone::run as run_window;
         #[cfg(not(target_os = "ios"))]
         run_window(
             win_opts,
@@ -1745,26 +1735,18 @@ fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
         Ok(Ok(divax_boot::Outcome::Returned(value))) => {
             let msg = format!("module_start returned 0x{value:08x} ({elapsed:.2} s)");
             println!("{msg}");
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line(&format!("[xbone] {msg}"));
             0
         }
         Ok(Ok(divax_boot::Outcome::Stopped(stop))) => {
             let msg = format!("stopped: {stop} ({elapsed:.2} s)");
             println!("{msg}");
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line(&format!("[xbone] {msg}"));
             1
         }
         Ok(Err(error)) => {
             eprintln!("{error}");
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line(&format!("[xbone] boot error: {error}"));
             1
         }
         Err(_) => {
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line("[xbone] guest-main thread panicked");
             1
         }
     }

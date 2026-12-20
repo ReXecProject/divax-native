@@ -6,7 +6,7 @@
 //! Frames are drawn by the GPU straight into the window: Metal on macOS, Vulkan on Linux
 //! (`divax-gpu` picks). Without a GPU renderer, and with `--software`, the reference renderer
 //! draws them, far slower.
-// Android and Xbox One UWP have their own window loops (`android.rs`, `xbone.rs`) and use only the
+// Android has its own window loop (`android.rs`) and uses only the
 // renderer thread from here.
 #![cfg_attr(any(target_os = "android", target_os = "ios", target_vendor = "uwp"), allow(dead_code, unused_imports))]
 
@@ -783,8 +783,6 @@ impl Notes {
         if self.0.insert(what.to_string()) {
             let msg = format!("[window] frame {frame}: {what}");
             eprintln!("{msg}");
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line(&msg);
         }
     }
 }
@@ -947,8 +945,6 @@ pub fn render_gpu(
             started.elapsed().as_secs_f32()
         );
         eprintln!("{msg}");
-        #[cfg(target_vendor = "uwp")]
-        divax_xbone::log::line(&msg);
     }
     shaders_ready();
     let gpu_msg = format!(
@@ -959,8 +955,6 @@ pub fn render_gpu(
         if options.vsync { "on" } else { "off" }
     );
     eprintln!("{gpu_msg}");
-    #[cfg(target_vendor = "uwp")]
-    divax_xbone::log::line(&gpu_msg);
     let mut notes = Notes::default();
     let mut layer = match layer {
         Some(layer) => Some(layer),
@@ -1010,8 +1004,6 @@ pub fn render_gpu(
             if $direct {
                 $renderer.on_completed(divax_boot::capture::frame_done);
             }
-            #[cfg(target_vendor = "uwp")]
-            divax_xbone::log::line("[xbone] GPU device recreated");
         }};
     }
     let mut pacer = Pacer::default();
@@ -1310,7 +1302,7 @@ pub fn render_gpu(
                 seconds * 1000.0
             );
         }
-        // Dynamic resolution, when on (always on Android, iOS and Xbox One, a setting elsewhere),
+        // Dynamic resolution, when on (always on Android and iOS, a setting elsewhere),
         // adapts in every scene of every supported game. It holds a 60 FPS target by lowering
         // the internal scale while the measured work or the actual interval between frames
         // stays over budget, and climbs back once the higher scale has headroom.

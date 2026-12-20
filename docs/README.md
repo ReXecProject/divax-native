@@ -2,8 +2,8 @@
 
 DivaX Native translates your own PS Vita copies of the *Hatsune Miku: Project DIVA* trilogy
 (*Project DIVA X* `PCSB01007`, *Project DIVA F 2nd* `PCSB00554`, and *Project DIVA f* `PCSB00419`)
-into native Rust programs for **macOS**, **Windows**, **Linux / Steam Deck**, **Android**, and
-**Xbox One (UWP)**.
+into native Rust programs for **macOS**, **Windows**, **Linux / Steam Deck**, and
+**Android**.
 
 > [!IMPORTANT]
 > You must supply your own game files. DivaX Native does not include game data or decryption
@@ -17,10 +17,9 @@ into native Rust programs for **macOS**, **Windows**, **Linux / Steam Deck**, **
 | [Recompiler](recompiler.md) | ARMv7 Thumb-2 / VFPv3 / NEON discovery, IR, Rust emission, and verification |
 | [Native runtime](runtime.md) | Shared PS Vita system-library layer and optional per-game fast paths |
 | [Graphics, sound and timing](graphics-and-timing.md) | Metal, Vulkan, OpenGL ES, Direct3D 12/11, shader cache, audio, movies, and frame pacing |
-| [Windows](windows.md) | Desktop Windows builds and Xbox One host setup |
+| [Windows](windows.md) | Desktop Windows builds |
 | [Linux and Steam Deck](linux.md) | Vulkan, ALSA/PipeWire, FFmpeg, evdev, and AppImage packaging |
 | [Android](android.md) | APK packaging, Vulkan/GLES3 rendering, AAudio, touch controls, and controllers |
-| [Xbox One (UWP)](xbox-one.md) | Direct3D 12 port, 1080p/60 FPS, Xbox input, and MSIX packaging |
 | [Development](development.md) | Building, testing, packaging, scripted runs, and environment flags |
 | [History](history.md) | Engineering milestones and benchmark measurements |
 

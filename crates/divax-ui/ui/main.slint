@@ -519,7 +519,7 @@ export component MainWindow inherits Window {
     in property <[string]> resolution-options: ["Window / monitor native"];
     in-out property <int> resolution-choice: 0;
     in-out property <bool> dynamic-resolution: false;
-    // Android and Xbox One always adapt: no switch there.
+    // Android and iOS always adapt: no switch there.
     in property <bool> dynamic-resolution-shown: true;
 
     // Controls
@@ -564,8 +564,6 @@ export component MainWindow inherits Window {
     in property <string> android-apk-path;
     callback build-ios();
     in property <string> ios-ipa-path;
-    callback build-xbone();
-    in property <string> xbone-msix-path;
     callback build-windows();
     in property <string> windows-bundle-path;
     callback play();
@@ -1271,31 +1269,6 @@ export component MainWindow inherits Window {
                             label: "Folder";
                             value: root.windows-bundle-path;
                             open => { root.open-path(root.windows-bundle-path); }
-                        }
-                    }
-                    if root.page == 1: Section {
-                        title: "Xbox One UWP";
-                        subtitle: root.installed
-                            ? "Build " + root.selected-game-title + " for Xbox One Dev Mode (AMD Jaguar btver2, pure Direct3D 12, 1080p @ 60 FPS) as a signed .msix package. " + (root.platform == "Windows" ? "Required UWP tools are set up automatically." : "Cross-built here with cargo-xwin and packed/signed with open-source tools (makemsix + osslsigncode).")
-                            : "Install " + root.selected-game-title + " on this computer first, then build a signed Xbox One UWP .msix package here.";
-                        HorizontalLayout {
-                            spacing: 10px;
-                            alignment: start;
-                            Action {
-                                text: "Build signed MSIX (Xbox One UWP)";
-                                primary: root.installed;
-                                enabled: root.installed && !root.installing && !root.setting-up && !root.running && root.cargo-state == 1;
-                                clicked => { root.build-xbone(); }
-                            }
-                            if root.installing: Action {
-                                text: "Cancel";
-                                clicked => { root.cancel-install(); }
-                            }
-                        }
-                        if root.xbone-msix-path != "": InfoRow {
-                            label: "MSIX";
-                            value: root.xbone-msix-path;
-                            open => { root.open-path(root.xbone-msix-path); }
                         }
                     }
                     if root.page == 1 && (root.installing || root.install-progress > 0 || root.install-error != ""): Section {

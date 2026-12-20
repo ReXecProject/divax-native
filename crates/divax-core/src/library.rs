@@ -464,7 +464,7 @@ fn macos_volumes() -> Vec<Volume> {
 #[cfg(windows)]
 fn windows_volumes() -> Vec<Volume> {
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetLogicalDriveStringsW(n_buffer_length: u32, lp_buffer: *mut u16) -> u32;
         fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
     }

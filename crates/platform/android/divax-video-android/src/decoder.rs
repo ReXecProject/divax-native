@@ -298,6 +298,7 @@ impl HostDecoder {
             y_plane,
             uv_plane,
             pts,
+            gpu: None,
         });
     }
 

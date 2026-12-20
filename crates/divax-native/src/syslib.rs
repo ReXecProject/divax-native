@@ -751,6 +751,44 @@ pub static DEAD: &[(u32, GuestFn)] = &[
     (0x8144_9500, unreachable), // __sce_aeabi_ldiv0
 ];
 
+/// `SceNgs`/`SceAudio` imports, bound only in direct-PCM mode (`crate::direct_pcm`): the guest
+/// engine then runs its own sound system (its sound thread drives `sceNgsSystemUpdate`, module
+/// callbacks refill the streams) and the final mixed PCM handed to `sceAudioOutOutput` goes
+/// straight to the host device (`divax_sound::ngs`). In mixer mode the same stubs stay answered by
+/// the dead/unsupported entries above. Stub addresses are the eboot's own import table.
+pub static NGS: &[(u32, GuestFn)] = &[
+    (0x8144_8190, divax_sound::ngs::rack_init), // sceNgsRackInit
+    (0x8144_81a0, divax_sound::ngs::voice_kill), // sceNgsVoiceKill
+    (0x8144_81b0, divax_sound::ngs::voice_set_module_callback), // sceNgsVoiceSetModuleCallback
+    (0x8144_81c0, divax_sound::ngs::voice_unlock_params), // sceNgsVoiceUnlockParams
+    (0x8144_81d0, divax_sound::ngs::rack_get_required_mem), // sceNgsRackGetRequiredMemorySize
+    (0x8144_81e0, divax_sound::ngs::system_release), // sceNgsSystemRelease
+    (0x8144_81f0, divax_sound::ngs::voice_get_info), // sceNgsVoiceGetInfo
+    (0x8144_8200, divax_sound::ngs::system_update), // sceNgsSystemUpdate
+    (0x8144_8210, divax_sound::ngs::system_get_required_mem), // sceNgsSystemGetRequiredMemorySize
+    (0x8144_8220, divax_sound::ngs::voice_def_master_buss), // sceNgsVoiceDefGetMasterBuss
+    (0x8144_8230, divax_sound::ngs::patch_get_info), // sceNgsPatchGetInfo
+    (0x8144_8240, divax_sound::ngs::patch_set_volume_matrix), // sceNgsVoicePatchSetVolumesMatrix
+    (0x8144_8250, divax_sound::ngs::voice_lock_params), // sceNgsVoiceLockParams
+    (0x8144_8260, divax_sound::ngs::voice_get_state_data), // sceNgsVoiceGetStateData
+    (0x8144_8270, divax_sound::ngs::patch_remove_routing), // sceNgsPatchRemoveRouting
+    (0x8144_8280, divax_sound::ngs::patch_create_routing), // sceNgsPatchCreateRouting
+    (0x8144_8290, divax_sound::ngs::rack_release), // sceNgsRackRelease
+    (0x8144_82a0, divax_sound::ngs::voice_def_template1), // sceNgsVoiceDefGetTemplate1
+    (0x8144_82b0, divax_sound::ngs::system_init), // sceNgsSystemInit
+    (0x8144_82c0, divax_sound::ngs::voice_play), // sceNgsVoicePlay
+    (0x8144_82d0, divax_sound::ngs::rack_get_voice_handle), // sceNgsRackGetVoiceHandle
+    (0x8144_82e0, divax_sound::ngs::audio_out_output), // sceAudioOutOutput
+    (0x8144_82f0, divax_sound::ngs::audio_out_open_port), // sceAudioOutOpenPort
+    (0x8144_8300, divax_sound::ngs::audio_out_set_volume), // sceAudioOutSetVolume
+    (0x8144_8310, divax_sound::ngs::audio_out_release_port), // sceAudioOutReleasePort
+];
+
+/// Whether `address` is one of the direct-PCM NGS/audio-out stubs above (the table is sorted).
+pub fn in_ngs(address: u32) -> bool {
+    NGS.binary_search_by_key(&address, |(a, _)| *a).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,7 +45,6 @@ pub mod gxm_hle;
 pub mod heap;
 pub mod imports;
 pub mod jpeg;
-pub mod ngs;
 pub mod kernel;
 pub mod libc;
 pub mod memory;
@@ -61,15 +60,42 @@ pub mod timing;
 pub mod transfer;
 pub mod ult;
 
-pub use sound::set_mod_audio_hook;
+pub use divax_sound::set_mod_audio_hook;
 pub use syslib::set_cross_save_hook;
 
 use divax_rt::exec::GuestFn;
+use divax_rt::{Cpu, GuestMemory};
 
-/// Engine functions replaced by native code, by guest address, per subsystem.
+/// The guest access `divax-sound`'s HLE runs against: this crate's guest helpers.
+struct NativeGuestAccess;
+
+impl divax_sound::GuestAccess for NativeGuestAccess {
+    fn read_u32(&self, m: &GuestMemory, addr: u32) -> u32 {
+        guest::r32(m, addr)
+    }
+    fn write_u32(&self, m: &mut GuestMemory, addr: u32, val: u32) {
+        guest::w32(m, addr, val)
+    }
+    fn call(&self, c: &mut Cpu, m: &mut GuestMemory, function: u32, args: &[u32]) -> u32 {
+        guest::call(c, m, function, args)
+    }
+    fn with_frame(&self, c: &mut Cpu, size: u32, f: &mut dyn FnMut(&mut Cpu, u32)) {
+        guest::with_frame(c, size, |c2, frame| f(c2, frame));
+    }
+    fn alloc_space(&self, size: u32) -> u32 {
+        memory::alloc_space(size).unwrap_or(0)
+    }
+}
+
+fn register_sound_guest() {
+    divax_sound::register_guest_access(std::sync::Arc::new(NativeGuestAccess));
+}
+
+/// Engine functions replaced by native code, by guest address, per subsystem. The sound
+/// subsystem is the exception: it is selected at run time by [`direct_pcm`], so it is not
+/// in this list (see [`native_functions`]).
 pub static SUBSYSTEMS: &[&[(u32, GuestFn)]] = &[
     sync::ENGINE,
-    sound::ENGINE,
     gfx::ENGINE,
     shader::ENGINE,
     transfer::ENGINE,
@@ -87,22 +113,59 @@ pub static SUBSYSTEMS: &[&[(u32, GuestFn)]] = &[
     ult::ENGINE,
 ];
 
+/// Direct-PCM sound on Project DIVA X, the default: the guest engine runs its own sound
+/// system (its sound thread drives `sceNgsSystemUpdate`; module callbacks refill the
+/// streams, exactly as on the console) and the final mixed PCM handed to
+/// `sceAudioOutOutput` goes straight to the host device (`syslib::NGS` → `divax_sound::ngs`).
+///
+/// This is a build-time choice, not a run-time one: the recompiled guest bodies and the
+/// mixer hooks export the same symbols, so codegen's replaced set and the linked symbols
+/// must agree (see `build.rs`). Build with `DIVAX_SND_MIXER=1` in the environment of both
+/// divaxctl and the game to link the native mixer (`sound::ENGINE`) instead.
+pub fn direct_pcm() -> bool {
+    !cfg!(snd_mixer)
+}
+
+/// The native engine functions for Project DIVA X under the selected sound path.
+fn native_functions() -> Vec<(u32, GuestFn)> {
+    let direct = direct_pcm();
+    let mut out = Vec::new();
+    for slice in SUBSYSTEMS {
+        for &(address, function) in slice.iter() {
+            // In direct mode the NGS/audio-out stubs bind to `syslib::NGS` instead of the
+            // dead answers in `syslib::DEAD`.
+            if direct && syslib::in_ngs(address) {
+                continue;
+            }
+            out.push((address, function));
+        }
+    }
+    if direct {
+        out.extend(syslib::NGS.iter().copied());
+    } else {
+        out.extend(sound::ENGINE.iter().copied());
+    }
+    out
+}
+
 /// Every replaced engine function enabled in this build.
 pub fn functions() -> impl Iterator<Item = (u32, GuestFn)> {
+    register_sound_guest();
     #[cfg(feature = "game-divax")]
-    let slices = SUBSYSTEMS;
+    let functions = native_functions();
     #[cfg(not(feature = "game-divax"))]
-    let slices: &[&[(u32, GuestFn)]] = &[];
-    slices.iter().flat_map(|s| s.iter().copied())
+    let functions: Vec<(u32, GuestFn)> = Vec::new();
+    functions.into_iter()
 }
 
 /// Every replaced engine function for a game: the full native engine on Project DIVA X, and the
 /// timing accessors on every title (their frozen guest FPS step would otherwise drift at
 /// unlimited frame rates).
 pub fn functions_for(has_native_overrides: bool, title_id: &str) -> Vec<(u32, GuestFn)> {
+    register_sound_guest();
     let mut out = Vec::new();
     if has_native_overrides {
-        out.extend(SUBSYSTEMS.iter().flat_map(|s| s.iter().copied()));
+        out.extend(native_functions());
     }
     out.extend(timing::engine_for(title_id).iter().copied());
     out
@@ -132,4 +195,16 @@ pub fn replaced_for(has_native_overrides: bool, title_id: &str) -> Vec<u32> {
     }
     out.extend(timing::engine_for(title_id).iter().map(|(address, _)| *address));
     out
+}
+
+#[cfg(test)]
+mod direct_pcm_tests {
+    #[test]
+    #[cfg(not(snd_mixer))]
+    fn direct_pcm_defaults_on_without_env() {
+        assert!(super::direct_pcm());
+        let fns = super::functions_for(true, "PCSB01007");
+        assert!(fns.iter().any(|(a, _)| *a == 0x814482e0), "AudioOutOutput bound");
+        assert!(!fns.iter().any(|(a, _)| *a == 0x8138de8a), "mixer sound thread not bound");
+    }
 }

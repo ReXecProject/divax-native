@@ -8,13 +8,18 @@
 //! anything this cannot describe, the decoder writes the game's memory as before.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// One plane of a surface: the DMA-BUF holding it, where it starts and its row pitch.
+/// One plane of a surface: the DMA-BUF holding it (unix; unused for Vulkan-decoded
+/// pictures), where it starts and its row pitch.
 pub struct Plane {
+    #[cfg(unix)]
     pub fd: OwnedFd,
+    #[cfg(not(unix))]
+    pub fd: u32,
     pub offset: u32,
     pub pitch: u32,
 }
@@ -27,6 +32,9 @@ pub struct Surface {
     pub height: u32,
     /// The DRM format modifier both planes are laid out with.
     pub modifier: u64,
+    /// A Vulkan image holding this picture (`VK_KHR_video_decode_h264` decode in the
+    /// renderer's own device), as raw bits; 0 when the planes below carry it.
+    pub vk_image: u64,
     pub luma: Plane,
     pub chroma: Plane,
 }
@@ -191,12 +199,16 @@ mod tests {
     use super::*;
 
     fn surface() -> Arc<Surface> {
+        #[cfg(unix)]
         let fd = || OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        #[cfg(not(unix))]
+        let fd = || 0u32;
         Arc::new(Surface {
             id: surface_id(),
             width: 2,
             height: 2,
             modifier: 0,
+            vk_image: 0,
             luma: Plane {
                 fd: fd(),
                 offset: 0,
@@ -236,12 +248,16 @@ mod tests {
     fn aliases_macroblock_aligned_surface_height() {
         LIVE.store(1, Ordering::Relaxed);
         FOUND.store(1, Ordering::Relaxed);
+        #[cfg(unix)]
         let fd = || OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        #[cfg(not(unix))]
+        let fd = || 0u32;
         let padded = Arc::new(Surface {
             id: surface_id(),
             width: 720,
             height: 416,
             modifier: 0,
+            vk_image: 0,
             luma: Plane {
                 fd: fd(),
                 offset: 0,

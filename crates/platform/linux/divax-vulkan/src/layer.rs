@@ -95,10 +95,32 @@ impl WindowLayer {
         let display = window.display_handle().map_err(|e| e.to_string())?;
         let handle = window.window_handle().map_err(|e| e.to_string())?;
         // SAFETY: the handles are live; the caller keeps the window alive.
+        // KosmicKrisp (Vulkan on Metal) surfaces are made from a CAMetalLayer; winit hands
+        // us the NSView, so resolve (or install) its layer first.
+        #[cfg(target_os = "macos")]
+        let surface = {
+            let view = match handle.as_raw() {
+                raw_window_handle::RawWindowHandle::AppKit(h) => h.ns_view.as_ptr(),
+                _ => std::ptr::null_mut(),
+            };
+            let layer = unsafe { metal_layer(view) };
+            let ns_view = std::ptr::NonNull::new(layer)
+                .unwrap_or_else(|| unsafe { std::ptr::NonNull::new_unchecked(view) });
+            let metal_handle = raw_window_handle::RawWindowHandle::AppKit(
+                raw_window_handle::AppKitWindowHandle::new(ns_view),
+            );
+            unsafe {
+                ash_window::create_surface(&cx.entry, &cx.instance, display.as_raw(), metal_handle, None)
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
         let surface = unsafe {
             ash_window::create_surface(&cx.entry, &cx.instance, display.as_raw(), handle.as_raw(), None)
-        }
-        .map_err(|e| format!("cannot make a Vulkan surface: {e}"))?;
+        };
+        #[cfg(target_os = "macos")]
+        let surface = surface.map_err(|e| format!("cannot make a Vulkan surface: {e}"))?;
+        #[cfg(not(target_os = "macos"))]
+        let surface = surface.map_err(|e| format!("cannot make a Vulkan surface: {e}"))?;
         // SAFETY: plain queries on live handles.
         let presentable = unsafe {
             cx.surface
@@ -226,10 +248,10 @@ impl WindowLayer {
             .copied()
             .find(|m| modes.contains(m))
             .unwrap_or(vk::PresentModeKHR::FIFO);
-        // 6 images under VSync: with 3 frames in flight and FIFO, fewer lets
-        // acquire block whole refreshes behind a slow compositor release
-        // (measured 64 ms stalls at 4). VSync off keeps 2 for minimal latency.
-        let desired = if vsync { 6 } else { 2 };
+        // 3 images under VSync: one presenting, one queued, one rendering — the lowest
+        // FIFO depth that does not stall acquire behind a slow compositor release, and
+        // far less present latency than a deep queue. VSync off keeps 2.
+        let desired = if vsync { 3 } else { 2 };
         let mut count = caps.min_image_count.max(desired);
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);
@@ -387,13 +409,8 @@ fn screen_stats(now: u64) {
 }
 
 pub(crate) fn monotonic_ns() -> u64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: writes the struct it is given.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
-    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
 pub(crate) fn color_range() -> vk::ImageSubresourceRange {
@@ -516,4 +533,53 @@ impl Drop for WindowLayer {
         // SAFETY: made in `attach`; its swapchain is gone.
         unsafe { cx.surface.destroy_surface(self.surface, None) };
     }
+}
+
+
+/// The CAMetalLayer of an AppKit view, installed on it when it has none (KosmicKrisp
+/// surfaces). Plain Objective-C runtime calls; nulls fall back to the view itself.
+#[cfg(target_os = "macos")]
+unsafe fn metal_layer(view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    type Send = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    type BoolSend = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, bool);
+    unsafe extern "C" {
+        fn objc_msgSend(receiver: *mut std::ffi::c_void, selector: *mut std::ffi::c_void, ...) -> *mut std::ffi::c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        fn object_getClass(obj: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    if view.is_null() {
+        return view;
+    }
+    let sel = |s: &std::ffi::CStr| unsafe { sel_registerName(s.as_ptr()) };
+    let send: Send = unsafe { std::mem::transmute(objc_msgSend as usize) };
+    let _ = sel;
+    let layer_sel = sel(c"layer");
+    let layer = unsafe { send(view, layer_sel) };
+    if !layer.is_null() {
+        let metal = unsafe { objc_getClass(c"CAMetalLayer".as_ptr()) };
+        let cls = unsafe { object_getClass(layer) };
+        if cls == metal {
+            return layer;
+        }
+    }
+    let set_wants: BoolSend = unsafe { std::mem::transmute(objc_msgSend as usize) };
+    unsafe { set_wants(view, sel(c"setWantsLayer:"), true) };
+    let metal = unsafe { objc_getClass(c"CAMetalLayer".as_ptr()) };
+    if metal.is_null() {
+        return view;
+    }
+    let made = unsafe { send(metal, sel(c"alloc")) };
+    let made = if made.is_null() {
+        made
+    } else {
+        unsafe { send(made, sel(c"init")) }
+    };
+    if made.is_null() {
+        return view;
+    }
+    type Send3 = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    let send3: Send3 = unsafe { std::mem::transmute(objc_msgSend as usize) };
+    unsafe { send3(view, sel(c"setLayer:"), made) };
+    made
 }

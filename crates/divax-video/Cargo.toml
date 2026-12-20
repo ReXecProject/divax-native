@@ -7,5 +7,7 @@ license.workspace = true
 authors.workspace = true
 description = "Shared H.264 picture types for DivaX Native: DecodedFrame and Annex-B splitting. The decoders live in the per-platform crates under crates/platform/."
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows, target_os = "android"))'.dependencies]
 divax-engine.workspace = true
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
+divax-vulkan.workspace = true

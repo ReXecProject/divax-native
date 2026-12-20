@@ -28,6 +28,18 @@ pub(crate) struct Allocation {
     block: Option<(u32, usize)>,
 }
 
+impl Allocation {
+    /// No memory: for a decoder-owned image the renderer only views.
+    pub(crate) fn null() -> Self {
+        Self {
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            size: 0,
+            block: None,
+        }
+    }
+}
+
 struct Block {
     memory: vk::DeviceMemory,
     /// Free ranges `(offset, size)`, sorted by offset, never adjacent.
