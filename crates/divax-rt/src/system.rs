@@ -50,8 +50,8 @@ pub fn song_playing() -> bool {
 }
 
 /// Overrides the song gate in [`song_playing`]: while set, a song is always considered
-/// playing. Kept for tests/tools; the games themselves no longer force it (F/F2nd are
-/// detected from their music voice instead, see `divax-boot` devices).
+/// playing. Kept for tests/tools; the games themselves tick it from their PV/BGM
+/// clocks (DivaX refresh query, F/F2nd BGM voice position in `divax-sound`).
 static FORCE_SONG_FPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_force_song_fps(on: bool) {

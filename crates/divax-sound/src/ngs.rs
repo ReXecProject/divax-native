@@ -18,25 +18,13 @@ const VOICE_DEF_MASTER_BUSS: u32 = 0x5ce6_0002;
 const DEFAULT_RATE: u32 = 48_000;
 const DEFAULT_GRANULARITY: usize = 512;
 
-/// Whether a music voice has been playing continuously for over two seconds, as of the
-/// last `system_update`: the host's song signal for titles whose PV clock never queries
-/// the refresh rate (F/F2nd). Short sound effects never reach the threshold; the song
-/// BGM and its preview do. Read by the frame pacing (`divax-boot` devices) to run menus
-/// at the native 60 FPS cadence and songs at the target rate.
-///
-/// The signal latches: at a song's start the preview voice ends and the BGM voice is
-/// re-keyed, so no single voice is over the threshold for several seconds while the
-/// song is already playing. Dropping to the menu cadence mid-song freezes the dance
-/// (its timing was set up at the song rate), so once music is detected it stays
-/// detected while any voice keeps playing, until ten seconds pass with no long voice.
-static MUSIC_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// When a long-running voice was last seen ([`divax_rt::system::process_micros`]).
-static MUSIC_LAST_LONG_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether music (a long-running voice) is playing right now.
-pub fn music_playing() -> bool {
-    MUSIC_PLAYING.load(std::sync::atomic::Ordering::Relaxed)
-}
+/// Song signal for titles whose PV clock never queries the refresh rate (F/F2nd):
+/// the song BGM voice is the one voice that plays continuously for seconds, and its
+/// position (`samples_since_key_on`, the same field `sceNgsVoiceGetStateData` reports
+/// to the guest) advances only while the song actually plays — it stops in pause.
+/// `system_update` therefore ticks the song clock (`divax_rt::system::song_tick`)
+/// whenever a voice past two seconds of continuous playback advances, exactly like
+/// DivaX's PV-clock refresh query. Short effects never reach the threshold.
 
 /// `SceNgsPlayerParams` struct size in bytes.
 const PLAYER_PARAMS_SIZE: u32 = 0x54;
@@ -448,6 +436,8 @@ struct NgsState {
     racks: FastMap<u32, NgsRack>,
     voices: FastMap<u32, NgsVoice>,
     patches: FastMap<u32, NgsPatch>,
+    /// Last seen `samples_since_key_on` per voice, for the song signal (see above).
+    bgm_seen: FastMap<u32, u64>,
 }
 
 impl NgsState {
@@ -468,6 +458,7 @@ fn ngs() -> MutexGuard<'static, NgsState> {
                 racks: FastMap::default(),
                 voices: FastMap::default(),
                 patches: FastMap::default(),
+                bgm_seen: FastMap::default(),
             })
         })
         .lock()
@@ -998,7 +989,7 @@ pub unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
     // sceNgsSystemUpdate(sysHandle)
     let sys_handle = c.r[0];
     let (granularity, sample_rate, active_voices) = {
-        let s = ngs();
+        let mut s = ngs();
         let (gran, rate) = s
             .systems
             .get(&sys_handle)
@@ -1012,35 +1003,33 @@ pub unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
             .map(|(h, _)| *h)
             .collect();
         active.sort_unstable();
-        // Two seconds of continuous playback: music, not a sound effect. Latched (see
-        // MUSIC_PLAYING): re-keyed BGM voices at song starts must not drop the signal.
-        let long_voice = s.voices.values().any(|v| {
-            !v.is_master && v.playing && !v.paused && v.samples_since_key_on > 2 * DEFAULT_RATE as u64
-        });
-        let now_micros = divax_rt::system::process_micros();
-        if long_voice {
-            MUSIC_LAST_LONG_MICROS.store(now_micros, std::sync::atomic::Ordering::Relaxed);
+        // Song signal: a BGM voice (over two seconds of continuous playback, which
+        // sound effects never reach) whose position advanced since the last update.
+        // Pausing the song stops the voice, so the signal lapses in pause exactly as
+        // the guest's PV clock does.
+        let mut bgm_updates: Vec<(u32, u64)> = Vec::new();
+        for (h, v) in s.voices.iter() {
+            if v.is_master
+                || !v.playing
+                || v.paused
+                || v.samples_since_key_on <= 2 * DEFAULT_RATE as u64
+            {
+                continue;
+            }
+            bgm_updates.push((*h, v.samples_since_key_on));
         }
-        let last_long = MUSIC_LAST_LONG_MICROS.load(std::sync::atomic::Ordering::Relaxed);
-        let any_playing = !active.is_empty();
-        let music = long_voice
-            || (last_long != 0
-                && now_micros.saturating_sub(last_long) < 10_000_000
-                && any_playing);
-        let prev_music = MUSIC_PLAYING.swap(music, std::sync::atomic::Ordering::Relaxed);
-        if prev_music != music && std::env::var_os("DIVAX_TRACE_MUSIC").is_some() {
-            let playing: Vec<String> = s
-                .voices
-                .iter()
-                .filter(|(_, v)| !v.is_master && v.playing)
-                .map(|(h, v)| format!("{h:#x}:{}samp/{}tot/paused{}", v.samples_since_key_on, v.samples_total, u8::from(v.paused)))
-                .collect();
-            eprintln!(
-                "[music] t={:.3} -> {} voices: {}",
-                divax_rt::system::process_micros() as f64 / 1e6,
-                music,
-                playing.join(" ")
-            );
+        let mut bgm_advancing = false;
+        for (h, pos) in bgm_updates {
+            let seen = s.bgm_seen.entry(h).or_insert(0);
+            if pos > *seen {
+                *seen = pos;
+                bgm_advancing = true;
+            }
+        }
+        let handles: Vec<u32> = s.voices.keys().copied().collect();
+        s.bgm_seen.retain(|h, _| handles.contains(h));
+        if bgm_advancing {
+            divax_rt::system::song_tick();
         }
         (gran, rate, active)
     };

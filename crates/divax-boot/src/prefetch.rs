@@ -120,15 +120,6 @@ pub(crate) fn read_end(bytes: u64) {
     }
 }
 
-/// True while the game is in a heavy read burst (e.g. unpacking `.psarc`/`.farc` assets on a
-/// loading screen) so `wait_vblank` can run at full CPU/NVMe speed instead of spinning on 60 Hz.
-/// A lone small read while browsing menus must not flip the frame pacing into a burst.
-pub(crate) fn loading_io_active() -> bool {
-    let now = now_ms();
-    let recent = now.saturating_sub(BURST_WINDOW_MS.load(Ordering::Relaxed)) <= 120;
-    recent && BURST_BYTES.load(Ordering::Acquire) >= (512 << 10)
-}
-
 /// The game read `len` bytes at `offset` of the read-only file at guest path `path`.
 pub(crate) fn note(path: &str, offset: u64, len: u64) {
     if len == 0 || !enabled() {

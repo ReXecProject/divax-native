@@ -34,9 +34,8 @@ static ACTIVE_GAME: std::sync::OnceLock<GameId> = std::sync::OnceLock::new();
 
 pub fn set_active_game(game: GameId) {
     let _ = ACTIVE_GAME.set(game);
-    // Not forcing the song rate for F/F2nd any more: their menus tick at the native
-    // 60 FPS cadence like DivaX's, and songs are detected from the music voice
-    // (`divax_sound::ngs::music_playing`, consulted in `devices::effective_fps`).
+    // One deterministic cadence for every title (see `devices::effective_fps`):
+    // no per-game song-rate forcing.
 }
 
 /// The game this binary runs (defaults to DivaX when invoked via `divaxctl`).
