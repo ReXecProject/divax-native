@@ -23,7 +23,15 @@ const DEFAULT_GRANULARITY: usize = 512;
 /// the refresh rate (F/F2nd). Short sound effects never reach the threshold; the song
 /// BGM and its preview do. Read by the frame pacing (`divax-boot` devices) to run menus
 /// at the native 60 FPS cadence and songs at the target rate.
+///
+/// The signal latches: at a song's start the preview voice ends and the BGM voice is
+/// re-keyed, so no single voice is over the threshold for several seconds while the
+/// song is already playing. Dropping to the menu cadence mid-song freezes the dance
+/// (its timing was set up at the song rate), so once music is detected it stays
+/// detected while any voice keeps playing, until ten seconds pass with no long voice.
 static MUSIC_PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When a long-running voice was last seen ([`divax_rt::system::process_micros`]).
+static MUSIC_LAST_LONG_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether music (a long-running voice) is playing right now.
 pub fn music_playing() -> bool {
@@ -1004,11 +1012,36 @@ pub unsafe fn system_update(c: &mut Cpu, m: &mut GuestMemory) {
             .map(|(h, _)| *h)
             .collect();
         active.sort_unstable();
-        // Two seconds of continuous playback: music, not a sound effect.
-        let music = s.voices.values().any(|v| {
+        // Two seconds of continuous playback: music, not a sound effect. Latched (see
+        // MUSIC_PLAYING): re-keyed BGM voices at song starts must not drop the signal.
+        let long_voice = s.voices.values().any(|v| {
             !v.is_master && v.playing && !v.paused && v.samples_since_key_on > 2 * DEFAULT_RATE as u64
         });
-        MUSIC_PLAYING.store(music, std::sync::atomic::Ordering::Relaxed);
+        let now_micros = divax_rt::system::process_micros();
+        if long_voice {
+            MUSIC_LAST_LONG_MICROS.store(now_micros, std::sync::atomic::Ordering::Relaxed);
+        }
+        let last_long = MUSIC_LAST_LONG_MICROS.load(std::sync::atomic::Ordering::Relaxed);
+        let any_playing = !active.is_empty();
+        let music = long_voice
+            || (last_long != 0
+                && now_micros.saturating_sub(last_long) < 10_000_000
+                && any_playing);
+        let prev_music = MUSIC_PLAYING.swap(music, std::sync::atomic::Ordering::Relaxed);
+        if prev_music != music && std::env::var_os("DIVAX_TRACE_MUSIC").is_some() {
+            let playing: Vec<String> = s
+                .voices
+                .iter()
+                .filter(|(_, v)| !v.is_master && v.playing)
+                .map(|(h, v)| format!("{h:#x}:{}samp/{}tot/paused{}", v.samples_since_key_on, v.samples_total, u8::from(v.paused)))
+                .collect();
+            eprintln!(
+                "[music] t={:.3} -> {} voices: {}",
+                divax_rt::system::process_micros() as f64 / 1e6,
+                music,
+                playing.join(" ")
+            );
+        }
         (gran, rate, active)
     };
 
