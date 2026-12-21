@@ -1975,6 +1975,82 @@ fn use_layout(
     target
 }
 
+/// Accumulate image layout transitions and flush them in one `vkCmdPipelineBarrier` instead of
+/// emitting one driver flush per texture.
+#[derive(Default)]
+struct LayoutBatch {
+    barriers: Vec<vk::ImageMemoryBarrier<'static>>,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+    dependency: vk::DependencyFlags,
+}
+
+impl LayoutBatch {
+    fn push(&mut self, img: &Image, wanted: vk::ImageLayout) -> vk::ImageLayout {
+        let target = if optimal_layouts() {
+            wanted
+        } else {
+            vk::ImageLayout::GENERAL
+        };
+        let old = img.layout.get();
+        if old == target {
+            return target;
+        }
+        let (src_stage, mut src_access) = layout_sync(old);
+        if old == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+            src_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        } else if old == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+            src_access = vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        }
+        let (dst_stage, dst_access) = layout_sync(target);
+        let dep = if old == FEEDBACK_LAYOUT || target == FEEDBACK_LAYOUT {
+            vk::DependencyFlags::FEEDBACK_LOOP_EXT
+        } else {
+            vk::DependencyFlags::empty()
+        };
+        self.src_stage |= src_stage;
+        self.dst_stage |= dst_stage;
+        self.dependency |= dep;
+        self.barriers.push(
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(old)
+                .new_layout(target)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: img.aspect,
+                    base_mip_level: 0,
+                    level_count: vk::REMAINING_MIP_LEVELS,
+                    base_array_layer: 0,
+                    layer_count: img.layers,
+                }),
+        );
+        img.layout.set(target);
+        target
+    }
+
+    fn flush(self, cx: &Context, commands: vk::CommandBuffer) {
+        if self.barriers.is_empty() {
+            return;
+        }
+        // SAFETY: a command buffer being recorded outside a render pass; every image is live.
+        unsafe {
+            cx.device.cmd_pipeline_barrier(
+                commands,
+                self.src_stage,
+                self.dst_stage,
+                self.dependency,
+                &[],
+                &[],
+                &self.barriers,
+            );
+        }
+    }
+}
+
 impl Renderer {
     pub fn new() -> Result<Self, String> {
         // Textures keep their mip chains here: fragment shaders let the GPU pick the level.
@@ -2374,11 +2450,20 @@ impl Renderer {
     /// keeps the game's own sizes.
     fn surface_scale(&self, width: u32, height: u32) -> f32 {
         static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FULL_POST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let base = self.scale_q as f32 / 4.0;
+        let full_post = *FULL_POST.get_or_init(|| {
+            std::env::var_os("DIVAX_FULL_POST").is_some_and(|v| v != "0")
+        });
+        let (sw, sh) = (960, 544);
+        // Oversized post-process blur/bloom atlases (e.g. 1152×768 RGBA16F) hold low-res passes
+        // smaller than the screen: keep them at 1x instead of burning 4× fillrate and bandwidth.
+        if !full_post && width > sw && height > sh {
+            return base.min(1.0);
+        }
         let game = *GAME.get_or_init(|| {
             std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
         });
-        let (sw, sh) = (960, 544);
         if game || width >= sw || height >= sh || width * 2 < sw || height * 2 < sh {
             return base;
         }
@@ -3589,7 +3674,14 @@ impl Renderer {
         });
         let timed = self.arena().time_pass(cx, (bx1 - bx0) as u32, (by1 - by0) as u32, COPY_PASS);
         let commands = self.commands();
-        barrier(cx, commands);
+        let wanted_src = if blit_copies() {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+        };
+        if !optimal_layouts() || source.layout.get() == wanted_src {
+            barrier(cx, commands);
+        }
         for [x0, y0, x1, y1] in rects {
             let region = [x0 as u32, y0 as u32, x1 as u32, y1 as u32];
             if blit_copies() && self.blit(&source, &copy, region).is_ok() {
@@ -3606,8 +3698,10 @@ impl Renderer {
                 y: y0 as i32,
                 z: 0,
             };
-            let src_l = use_layout(cx, commands, &source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            let dst_l = use_layout(cx, commands, &copy, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let mut transitions = LayoutBatch::default();
+            let src_l = transitions.push(&source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            let dst_l = transitions.push(&copy, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            transitions.flush(cx, commands);
             // SAFETY: the region lies inside both images in their transfer layouts.
             unsafe {
                 cx.device.cmd_copy_image(
@@ -5362,17 +5456,16 @@ impl Renderer {
             Some(d) if !skip_depth || first || batch.iter().any(|r| r.depth.is_some()) => Some(d),
             _ => None,
         };
+        let mut transitions = LayoutBatch::default();
         for r in batch {
             for (_, t, _) in &r.textures {
                 // The target is the pass's attachment: it stays in the pass's layout.
                 if t.image != target.image {
-                    use_layout(cx, commands, t, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    transitions.push(t, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                 }
             }
         }
-        let target_l = use_layout(
-            cx,
-            commands,
+        let target_l = transitions.push(
             target,
             if feedback {
                 FEEDBACK_LAYOUT
@@ -5381,13 +5474,9 @@ impl Renderer {
             },
         );
         let depth_l = depth.map(|d| {
-            use_layout(
-                cx,
-                commands,
-                d,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            )
+            transitions.push(d, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         });
+        transitions.flush(cx, commands);
         let color = [vk::RenderingAttachmentInfo::default()
             .image_view(target.view)
             .image_layout(target_l)
@@ -6124,8 +6213,10 @@ impl Renderer {
         let show_layout = self.show_set_layout;
         let set = self.arena().set(cx, show_layout)?;
         let commands = self.commands();
-        let src_l = use_layout(cx, commands, source, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let dst_l = use_layout(cx, commands, dest, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let mut transitions = LayoutBatch::default();
+        let src_l = transitions.push(source, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let dst_l = transitions.push(dest, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        transitions.flush(cx, commands);
         let image_info = [vk::DescriptorImageInfo {
             sampler: vk::Sampler::null(),
             image_view: source.view,
@@ -6151,15 +6242,21 @@ impl Renderer {
                 height: region[3] - region[1],
             },
         };
+        let full_cover = region == [0, 0, dest.width, dest.height];
+        let load_op = if full_cover {
+            vk::AttachmentLoadOp::DONT_CARE
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        };
         let color = [vk::RenderingAttachmentInfo::default()
             .image_view(dest.view)
             .image_layout(dst_l)
-            .load_op(vk::AttachmentLoadOp::LOAD)
+            .load_op(load_op)
             .store_op(vk::AttachmentStoreOp::STORE)];
         let pass = if cx.dynamic {
             None
         } else {
-            let pass = self.render_pass((dest.format, dst_l, vk::AttachmentLoadOp::LOAD, None))?;
+            let pass = self.render_pass((dest.format, dst_l, load_op, None))?;
             Some((pass, self.framebuffer(pass, &[dest.view], full)?))
         };
         self.hold(source.clone());
