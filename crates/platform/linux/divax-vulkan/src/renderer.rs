@@ -6413,7 +6413,6 @@ impl Renderer {
             .arena()
             .alloc(cx, &overlay.pixels[..(w * h * 4) as usize])?;
         let commands = self.commands();
-        barrier(cx, commands);
         let dst_l = use_layout(cx, commands, &tex, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         // SAFETY: the staging range holds the picture; `tex` is in `dst_l`.
         unsafe {
@@ -6535,9 +6534,10 @@ impl Renderer {
             _ => None,
         };
         let commands = self.commands();
+        let mut transitions = LayoutBatch::default();
         let game_l = if let Some((texture, ..)) = &game {
             self.hold(texture.clone());
-            use_layout(cx, commands, texture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            transitions.push(texture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         } else {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         };
@@ -6564,13 +6564,14 @@ impl Renderer {
                 .image_info(&sampler_info),
         ];
         let overlay_info = overlay.as_ref().map(|(tex, _, _, _)| {
-            let ov_l = use_layout(cx, commands, tex, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let ov_l = transitions.push(tex, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             [vk::DescriptorImageInfo {
                 sampler: vk::Sampler::null(),
                 image_view: tex.view,
                 image_layout: ov_l,
             }]
         });
+        transitions.flush(cx, commands);
         let (ww, wh) = (f64::from(extent.width), f64::from(extent.height));
         // The game picture always fills the output surface.
         let (px, py, fw, fh) = (0.0, 0.0, ww, wh);
@@ -6617,18 +6618,23 @@ impl Renderer {
             if game.is_some() {
                 cx.device.update_descriptor_sets(&writes, &[]);
             }
-            let src_bar = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ);
-            cx.device.cmd_pipeline_barrier(
-                commands,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[src_bar],
-                &[],
-                &[],
-            );
+            if !optimal_layouts() {
+                let src_bar = vk::MemoryBarrier::default()
+                    .src_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                cx.device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[src_bar],
+                    &[],
+                    &[],
+                );
+            }
             cx.device.cmd_pipeline_barrier(
                 commands,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,

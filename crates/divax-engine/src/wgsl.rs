@@ -1435,10 +1435,10 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) t: vec2<f32>, };
 }
 ";
 
-/// The show shader with edge anti-aliasing in the present pass (on by default; `DIVAX_FXAA=0`
-/// turns it off): luma contrast detection over the cross neighbourhood followed by two directional
-/// taps (clean-room implementation of public-domain fast approximate edge anti-aliasing); the
-/// overlay entry (`fover`) is unchanged.
+/// The show shader with edge anti-aliasing in the present pass (opt-in via `DIVAX_FXAA=1`): luma
+/// contrast detection over the cross neighbourhood followed by two directional taps (clean-room
+/// implementation of public-domain fast approximate edge anti-aliasing); the overlay entry
+/// (`fover`) is unchanged.
 const SHOW_FXAA: &str = "
 @group(0) @binding(0) var shown: texture_2d<f32>;
 @group(0) @binding(1) var lin: sampler;
@@ -1487,11 +1487,11 @@ fn fxaa_at(t: vec2<f32>) -> vec3<f32> { return textureSampleLevel(shown, lin, t,
 }
 ";
 
-/// The show shader for this run: [`SHOW_FXAA`] by default (clean anti-aliased edges on every
-/// backend that shares the present shader); `DIVAX_FXAA=0` selects the plain sampling variant.
+/// The show shader for this run: plain single-tap [`SHOW`] by default for sharp HUD/text and
+/// minimal present-pass GPU cost on iGPUs and mobile; `DIVAX_FXAA=1` enables [`SHOW_FXAA`].
 pub fn show_shader() -> std::borrow::Cow<'static, str> {
     static FXAA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *FXAA.get_or_init(|| std::env::var_os("DIVAX_FXAA").is_none_or(|v| v != "0"));
+    let on = *FXAA.get_or_init(|| std::env::var_os("DIVAX_FXAA").is_some_and(|v| v != "0"));
     if on {
         std::borrow::Cow::Borrowed(SHOW_FXAA)
     } else {
@@ -1504,9 +1504,9 @@ mod show_tests {
     use super::*;
 
     #[test]
-    fn anti_aliasing_is_the_default_present_shader() {
+    fn single_tap_show_is_the_default_present_shader() {
         if std::env::var_os("DIVAX_FXAA").is_none() {
-            assert!(show_shader().contains("fxaa_lum"));
+            assert!(!show_shader().contains("fxaa_lum"));
         }
     }
 }
