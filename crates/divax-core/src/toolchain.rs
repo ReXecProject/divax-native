@@ -576,6 +576,10 @@ pub fn target_cpu() -> Option<String> {
             .into(),
         );
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Some("native".into());
+    }
     #[allow(unreachable_code)]
     None
 }
@@ -589,7 +593,34 @@ pub fn target_cpu_label(cpu: &str) -> &str {
         "x86-64-v4" => "AVX-512",
         "x86-64-v3" => "AVX2",
         "x86-64-v2" => "SSE4.2",
+        "native" if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+            "Apple Silicon (native)"
+        }
         other => other,
+    }
+}
+
+/// Fast system linker (`mold` or `lld`) found in `PATH` (or `~/.local/bin`) on Linux, used with
+/// `cc -fuse-ld=...`. Returns `(name, bin_dir_if_needed_for_gcc_B)`.
+#[cfg(target_os = "linux")]
+fn fast_linux_linker() -> Option<(&'static str, Option<PathBuf>)> {
+    let path = search_path(None);
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local_bin = home.join(".local/bin");
+        if !dirs.contains(&local_bin) {
+            dirs.push(local_bin);
+        }
+    }
+    let find = |bin: &str| dirs.iter().find(|d| d.join(bin).is_file()).cloned();
+    if let Some(dir) = find("mold") {
+        let needs_b = !std::env::split_paths(&path).any(|d| d == dir);
+        Some(("mold", needs_b.then_some(dir)))
+    } else if let Some(dir) = find("ld.lld") {
+        let needs_b = !std::env::split_paths(&path).any(|d| d == dir);
+        Some(("lld", needs_b.then_some(dir)))
+    } else {
+        None
     }
 }
 
@@ -649,9 +680,11 @@ impl BuildSettings {
             s.env.push(("CARGO_PROFILE_RELEASE_LTO".into(), lto));
         }
         // Several codegen units per crate, alongside several crates in flight: rustc splits each
-        // translation unit further instead of leaving a core idle on one large crate.
+        // translation unit further instead of leaving cores idle on one large crate.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cgu = (cores * 2).clamp(16, 32);
         s.env
-            .push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "16".into()));
+            .push(("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), cgu.to_string()));
         if cfg!(target_os = "macos") {
             // Apple Silicon only, macOS 26+: the game binary carries a 26.0 minimum
             // and new system APIs need no availability fallbacks.
@@ -671,6 +704,16 @@ impl BuildSettings {
             } else {
                 None
             };
+            #[cfg(target_os = "linux")]
+            if lld.is_none()
+                && let Some((fast, b_dir)) = fast_linux_linker()
+            {
+                summary.push(fast.into());
+                if let Some(dir) = b_dir {
+                    flags.extend(["-C".into(), format!("link-arg=-B{}", dir.display())]);
+                }
+                flags.extend(["-C".into(), format!("link-arg=-fuse-ld={fast}")]);
+            }
             flags.extend([
                 "-C".into(),
                 if lld.is_some() {

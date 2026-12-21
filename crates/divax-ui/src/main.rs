@@ -134,8 +134,6 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_settings_path(home_relative(&launcher.paths.config).into());
     ui.set_backups_path(home_relative(&launcher.paths.backups).into());
     ui.set_logs_path(home_relative(&launcher.paths.logs).into());
-    ui.set_mods_path(home_relative(&launcher.paths.mods).into());
-    refresh_mods(&ui, &launcher);
     ui.set_stages(stage_model(None, None));
     let any_installed = GAMES
         .iter()
@@ -197,7 +195,6 @@ fn main() -> Result<(), slint::PlatformError> {
             } else if page == 1 {
                 refresh_files(&ui, &launcher);
             } else if page == 4 {
-                refresh_mods(&ui, &launcher);
             }
         }
     });
@@ -210,7 +207,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             update_setting(&launcher, |s| s.library.selected_game = game);
             let ui = weak.unwrap();
-            ui.set_backup_index(0);
+            ui.set_backup_index(-1);
             ui.set_confirm_uninstall(false);
             ui.set_play_status(SharedString::new());
             refresh_library(&ui, &launcher);
@@ -417,100 +414,30 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = desktop::open(&launcher.paths.logs);
         }
     });
-    ui.on_refresh_mods({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || refresh_mods(&weak.unwrap(), &launcher)
-    });
-    ui.on_open_mods_folder({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            let _ = std::fs::create_dir_all(&launcher.paths.mods);
-            if let Err(e) = desktop::open(&launcher.paths.mods) {
-                toast(&weak.unwrap(), format!("Could not open the folder: {e}"));
-            }
-        }
-    });
-    ui.on_import_mod({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || import_mod(&weak.unwrap(), &launcher)
-    });
-    ui.on_toggle_mod({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move |id, enabled| {
-            let id = id.to_string();
-            update_setting(&launcher, |s| {
-                s.mods.disabled.retain(|x| x != &id);
-                if !enabled {
-                    s.mods.disabled.push(id);
-                }
-            });
-            refresh_mods(&weak.unwrap(), &launcher);
-        }
-    });
-    ui.on_move_mod({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move |id, delta| {
-            let id = id.to_string();
-            let current = {
-                let s = launcher.settings.lock().unwrap();
-                divax_sdk::ModManager::discover_entries(
-                    &launcher.paths.mods,
-                    &s.mods.disabled,
-                    &s.mods.order,
-                )
-            };
-            let mut ids: Vec<String> = current.into_iter().map(|m| m.id).collect();
-            if let Some(pos) = ids.iter().position(|x| x == &id) {
-                let next = (pos as isize + delta as isize)
-                    .clamp(0, ids.len().saturating_sub(1) as isize) as usize;
-                ids.swap(pos, next);
-                update_setting(&launcher, |s| s.mods.order = ids);
-            }
-            refresh_mods(&weak.unwrap(), &launcher);
-        }
-    });
-    ui.on_backup({
+    ui.on_delete_backup({
         let weak = ui.as_weak();
         let launcher = launcher.clone();
         move || {
             let ui = weak.unwrap();
             let game = launcher.selected_game();
-            let keep = launcher.settings.lock().unwrap().saves.keep_recent;
-            match game::backup_saves_for(&launcher.paths, game, keep) {
-                Ok(b) => toast(&ui, format!("Backed up: {}", b.label())),
-                Err(e) => toast(&ui, format!("Could not back up: {e}")),
+            let idx = ui.get_backup_index();
+            if idx < 0 {
+                return;
             }
-            ui.set_backup_index(0);
-            refresh_library(&ui, &launcher);
-        }
-    });
-    ui.on_restore({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            let ui = weak.unwrap();
-            let game = launcher.selected_game();
             let backups = game::list_backups_for(&launcher.paths, game);
-            let Some(chosen) = backups.get(ui.get_backup_index().max(0) as usize) else {
+            let Some(chosen) = backups.get(idx as usize) else {
                 return;
             };
-            let keep = launcher.settings.lock().unwrap().saves.keep_recent;
-            match game::restore_saves_for(&launcher.paths, game, chosen, keep) {
-                Ok(()) => toast(
-                    &ui,
-                    format!(
-                        "Restored {}. The previous saves were backed up too.",
-                        game::format_time(chosen.taken_at)
-                    ),
-                ),
-                Err(e) => toast(&ui, format!("Could not restore: {e}")),
+            let res = if chosen.path.is_dir() {
+                std::fs::remove_dir_all(&chosen.path)
+            } else {
+                std::fs::remove_file(&chosen.path)
+            };
+            match res {
+                Ok(()) => toast(&ui, format!("Deleted {}", game::format_time(chosen.taken_at))),
+                Err(e) => toast(&ui, format!("Could not delete save: {e}")),
             }
-            ui.set_backup_index(0);
+            ui.set_backup_index(-1);
             refresh_library(&ui, &launcher);
         }
     });
@@ -520,11 +447,23 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let ui = weak.unwrap();
             let game = launcher.selected_game();
+            let idx = ui.get_backup_index();
             let file_name = format!("{}.divaxsave", game.spec().title_id);
             let Some(dest) = desktop::save_file_destination("Export save file", &file_name) else {
                 return;
             };
-            match divax_debug::save::export_saves(&launcher.paths, game, &dest) {
+            let result = if idx >= 0 {
+                let backups = game::list_backups_for(&launcher.paths, game);
+                match backups.get(idx as usize) {
+                    Some(chosen) => {
+                        divax_debug::save::export_backup(&launcher.paths, game, chosen, &dest)
+                    }
+                    None => divax_debug::save::export_saves(&launcher.paths, game, &dest),
+                }
+            } else {
+                divax_debug::save::export_saves(&launcher.paths, game, &dest)
+            };
+            match result {
                 Ok(m) => toast(&ui, format!("Exported {} to {}", m.label(), dest.display())),
                 Err(e) => toast(&ui, format!("Could not export: {e}")),
             }
@@ -545,7 +484,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ),
                 Err(e) => toast(&ui, format!("Could not import: {e}")),
             }
-            ui.set_backup_index(0);
+            ui.set_backup_index(-1);
             refresh_library(&ui, &launcher);
         }
     });
@@ -572,80 +511,6 @@ fn main() -> Result<(), slint::PlatformError> {
 // ── Settings ─────────────────────────────────────────────────────────────────────────────────────
 
 // ── Controls ─────────────────────────────────────────────────────────────────────────────────────
-
-/// Sync the launcher's Mods page with `DivaX/Mods/`.
-fn refresh_mods(ui: &MainWindow, launcher: &Launcher) {
-    let _ = std::fs::create_dir_all(&launcher.paths.mods);
-    let (disabled, order) = {
-        let s = launcher.settings.lock().unwrap();
-        (s.mods.disabled.clone(), s.mods.order.clone())
-    };
-    let entries = divax_sdk::ModManager::discover_entries(&launcher.paths.mods, &disabled, &order);
-    let mut song_total = 0i32;
-    let items: Vec<ModItem> = entries
-        .into_iter()
-        .map(|entry| {
-            if entry.enabled {
-                song_total += entry.song_count as i32;
-            }
-            let formats = entry
-                .audio_formats
-                .iter()
-                .map(|f| f.label())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            ModItem {
-                id: entry.id.into(),
-                name: entry.name.into(),
-                author: entry.author.into(),
-                version: entry.version.into(),
-                description: entry.description.into(),
-                kind: entry.kind.label().into(),
-                formats: formats.into(),
-                songs: entry.song_count as i32,
-                enabled: entry.enabled,
-                has_plugin: entry.has_library,
-                has_vfs: entry.has_vfs,
-            }
-        })
-        .collect();
-    ui.set_custom_song_count(song_total);
-    ui.set_mods(ModelRc::new(VecModel::from(items)));
-}
-
-fn import_mod(ui: &MainWindow, launcher: &Launcher) {
-    let Some(src) = desktop::choose_folder("Choose a mod or custom song folder (mod.toml or song.toml)") else {
-        return;
-    };
-    if let Err(err) = divax_sdk::ModManifest::from_dir(&src) {
-        toast(ui, format!("Not a valid mod/song folder: {err}"));
-        return;
-    }
-    let Some(name) = src.file_name() else {
-        return;
-    };
-    let dest = launcher.paths.mods.join(name);
-    if let Err(err) = copy_dir_recursive(&src, &dest) {
-        toast(ui, format!("Could not import mod: {err}"));
-        return;
-    }
-    refresh_mods(ui, launcher);
-    toast(ui, format!("Imported {}", name.to_string_lossy()));
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
 
 /// The family whose button names to show: the connected controller's, else the layout setting's.
 fn pad_family(launcher: &Launcher) -> PadFamily {
@@ -872,8 +737,8 @@ fn load_settings_into(ui: &MainWindow, s: &Settings) {
     );
     ui.set_dynamic_resolution(g.dynamic_resolution_on());
     ui.set_dynamic_resolution_shown(!divax_core::resolution::DYNAMIC_ALWAYS);
-    ui.set_fps_choice(0);
     ui.set_vsync(g.vsync);
+    ui.set_fps_overlay(g.fps_overlay);
     ui.set_deadzone(s.input.deadzone);
     ui.set_rumble(s.input.rumble);
     ui.set_rumble_strength(s.input.rumble_strength);
@@ -883,6 +748,7 @@ fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
     let g = &mut s.graphics;
     g.target_fps = 60;
     g.vsync = ui.get_vsync();
+    g.fps_overlay = ui.get_fps_overlay();
     g.resolution = match ui.get_resolution_choice() {
         i if i > 0 => resolution_choices()
             .get(i as usize - 1)

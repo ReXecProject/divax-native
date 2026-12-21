@@ -8,7 +8,6 @@
 pub mod gamepad;
 mod gpu;
 pub mod install;
-pub mod mods;
 mod recompile;
 pub mod setup;
 /// The game window (desktop and Android share it; the Android entry point lives in
@@ -1529,7 +1528,6 @@ fn run_guest(args: &[String]) -> ExitCode {
     // lives in the data folder.
     let paths = Paths::resolve();
     let saved = Settings::load(&paths.config).unwrap_or_default();
-    crate::mods::init(&paths, &saved.mods);
     let _ = options.fps;
     divax_boot::devices::set_target_fps(60);
     let vsync = options

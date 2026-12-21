@@ -135,6 +135,27 @@ fn local_roots(paths: &Paths, library: &LibrarySettings) -> Vec<PathBuf> {
     roots
 }
 
+/// Marker file required on an external disk (at its root or inside `DivaX/`) for DivaX to
+/// recognize it as a library disk and scan it for games.
+pub const LIBRARY_MARKER: &str = ".divaxlibrary";
+
+/// Whether `root` carries the `.divaxlibrary` marker file (either `<root>/.divaxlibrary` or
+/// `<root>/DivaX/.divaxlibrary`).
+pub fn has_library_marker(root: &Path) -> bool {
+    root.join(LIBRARY_MARKER).exists() || root.join("DivaX").join(LIBRARY_MARKER).exists()
+}
+
+/// Ensure `<install_root>/.divaxlibrary` exists so the folder (and any external disk containing
+/// it) is recognized as a DivaX library disk.
+pub fn write_library_marker(install_root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(install_root)?;
+    let marker = install_root.join(LIBRARY_MARKER);
+    if !marker.exists() {
+        fs::write(&marker, "DivaX library\n")?;
+    }
+    Ok(())
+}
+
 /// Scan configured folders and connected disks. Local/configured installations take priority
 /// over external ones when the same game exists in more than one place.
 pub fn scan(paths: &Paths, library: &LibrarySettings) -> LibraryScan {
@@ -163,6 +184,9 @@ fn scan_with_volumes(paths: &Paths, library: &LibrarySettings, mounted: Vec<Volu
 
     let mut volumes = Vec::new();
     for volume in mounted {
+        if !has_library_marker(&volume.root) {
+            continue;
+        }
         let mut found = scan_volume(paths, &volume.root);
         found.sort_by_key(|i| (i.game, i.layout.root.clone()));
         found.dedup_by(|a, b| a.game == b.game && a.layout.root == b.layout.root);
@@ -258,6 +282,9 @@ const SKIP_DIRS: &[&str] = &[
 /// Scan one disk for installed games. Conventional `DivaX` folders are checked first, then a
 /// bounded search finds installations placed in other folders.
 pub fn scan_volume(paths: &Paths, root: &Path) -> Vec<Install> {
+    if !has_library_marker(root) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |install: Install| {
@@ -571,6 +598,9 @@ mod tests {
         );
         // A manifest without its program is not an installation.
         fake_install(&paths, &disk.join("Games/PCSB00419"), GameId::DivaF, false);
+        // Without `.divaxlibrary`, external disks are ignored.
+        assert!(scan_volume(&paths, &disk).is_empty());
+        write_library_marker(&disk.join("DivaX")).unwrap();
         let found = scan_volume(&paths, &disk);
         let ids: Vec<GameId> = found.iter().map(|i| i.game).collect();
         assert!(ids.contains(&GameId::DivaX));

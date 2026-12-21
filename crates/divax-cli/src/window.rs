@@ -295,6 +295,8 @@ struct App {
     last: Option<Instant>,
     last_title: Option<Instant>,
     last_fps_log: Option<Instant>,
+    fps_window_start: Option<Instant>,
+    fps_window_frames: u32,
     log_fps: bool,
     pace: f32,
     exit: u8,
@@ -475,6 +477,24 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
                 if let Some((window, _)) = &self.screen {
+                    // Deterministic FPS counter: count exact presented frames inside each 500 ms
+                    // wall-clock window (pause gaps >1 s reset the window cleanly).
+                    let start = *self.fps_window_start.get_or_insert(now);
+                    let elapsed = now.duration_since(start).as_secs_f64();
+                    if elapsed > 1.0 {
+                        self.fps_window_start = Some(now);
+                        self.fps_window_frames = 1;
+                    } else {
+                        self.fps_window_frames += 1;
+                        if elapsed >= 0.5 {
+                            let exact_fps = (self.fps_window_frames as f64 / elapsed).clamp(0.0, 999.0);
+                            let exact_ms = if exact_fps > 0.0 { 1000.0 / exact_fps } else { 0.0 };
+                            OVERLAY_FPS_BITS.store((exact_fps as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            OVERLAY_MS_BITS.store((exact_ms as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            self.fps_window_start = Some(now);
+                            self.fps_window_frames = 0;
+                        }
+                    }
                     let fps = 1.0 / self.pace.max(0.001);
                     if self
                         .last_title
@@ -484,8 +504,6 @@ impl ApplicationHandler<Event> for App {
                         // Keep the window title clean across all platforms (no `2.5x` scale text);
                         // live FPS is rendered in the translucent top-right in-game overlay (`F10`).
                         window.set_title(crate::active_game().spec().short_title);
-                        OVERLAY_FPS_BITS.store((fps as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
-                        OVERLAY_MS_BITS.store((self.pace as f32 * 1000.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
                     }
                     if self.log_fps
                         && self
@@ -580,20 +598,12 @@ impl ApplicationHandler<Event> for App {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
                     let key_name = format!("{key:?}");
-                    if down && key_name == "F6" {
-                        crate::mods::toggle_custom_songs();
-                        return;
-                    }
                     if down && key_name == "F10" {
                         toggle_fps_overlay();
                         return;
                     }
                     if down && key_name == "F12" {
                         divax_boot::capture::dump_next_frame();
-                        return;
-                    }
-                    if crate::mods::has_active_scene() {
-                        crate::mods::handle_key(&key_name, down);
                         return;
                     }
                     if let Some(button) = self.keys.get(&key_name).copied() {
@@ -1416,9 +1426,17 @@ pub fn toggle_fps_overlay() -> bool {
 fn fps_overlay_cached() -> Option<std::sync::Arc<divax_gpu::Overlay>> {
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
-        if std::env::var_os("DIVAX_SHOW_FPS").is_some_and(|v| v == "0") {
-            SHOW_FPS_OVERLAY.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        let on = match std::env::var("DIVAX_SHOW_FPS").as_deref() {
+            Ok("0") | Ok("off") | Ok("false") => false,
+            Ok("1") | Ok("on") | Ok("true") => true,
+            _ => {
+                let paths = divax_core::Paths::resolve();
+                divax_core::Settings::load(&paths.config)
+                    .map(|s| s.graphics.fps_overlay)
+                    .unwrap_or(true)
+            }
+        };
+        SHOW_FPS_OVERLAY.store(on, std::sync::atomic::Ordering::Relaxed);
     });
     if !SHOW_FPS_OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -1575,6 +1593,8 @@ pub fn run(
         last: None,
         last_title: None,
         last_fps_log: None,
+        fps_window_start: None,
+        fps_window_frames: 0,
         log_fps,
         pace: 0.05,
         exit: 0,

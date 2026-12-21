@@ -15,7 +15,6 @@ divax-core.workspace = true
 divax-debug.workspace = true
 divax-input.workspace = true
 divax-platform.workspace = true
-divax-sdk.workspace = true
 slint = { workspace = true, features = ["unstable-winit-030"] }
 
 [build-dependencies]

@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 /// A module to translate, at the addresses it runs at.
 pub struct Module<'a> {
     /// Its relocated bytes.
-    pub read: &'a dyn Fn(u32) -> Option<u16>,
+    pub read: &'a (dyn Fn(u32) -> Option<u16> + Sync),
     /// Its code, `[lo, hi)`.
     pub code: (u32, u32),
     /// Where its read-only segment ends: literals below it are constants.
@@ -54,6 +54,23 @@ pub struct Report {
     /// Branches through registers or memory that are neither calls nor returns.
     pub indirect_jumps: usize,
     pub fpscr_writes: usize,
+}
+
+impl Report {
+    fn merge(&mut self, other: Report) {
+        self.functions += other.functions;
+        self.instructions += other.instructions;
+        self.irreducible += other.irreducible;
+        self.foreign_flags.extend(other.foreign_flags);
+        for (kind, addrs) in other.traps {
+            self.traps.entry(kind).or_default().extend(addrs);
+        }
+        for (form, count) in other.simd_calls {
+            *self.simd_calls.entry(form).or_default() += count;
+        }
+        self.indirect_jumps += other.indirect_jumps;
+        self.fpscr_writes += other.fpscr_writes;
+    }
 }
 
 /// One translated function: its Rust source and the other functions it calls by name.
@@ -141,10 +158,37 @@ pub fn translate(module: &Module) -> (Vec<Function>, Report) {
             }
         }
     }
-    let bodies: Vec<(u32, Body)> = entries
-        .iter()
-        .map(|&entry| (entry, module.walk(entry, &entries)))
-        .collect();
+    let entry_vec: Vec<u32> = entries.iter().copied().collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(entry_vec.len().max(1));
+    let bodies: Vec<(u32, Body)> = if workers <= 1 || entry_vec.len() < 64 {
+        entry_vec
+            .iter()
+            .map(|&entry| (entry, module.walk(entry, &entries)))
+            .collect()
+    } else {
+        let chunk_size = entry_vec.len().div_ceil(workers);
+        let chunks: Vec<Vec<(u32, Body)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = entry_vec
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let entries = &entries;
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&entry| (entry, module.walk(entry, entries)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("recomp walk thread panicked"))
+                .collect()
+        });
+        chunks.into_iter().flatten().collect()
+    };
     // Pass 1: find every entry point whose entry reads CPSR flags before defining them, iterating
     // across tail calls so caller chains also propagate live flags into `c.cpsr`.
     let mut flag_entries: HashMap<u32, u8> = HashMap::new();
@@ -163,12 +207,54 @@ pub fn translate(module: &Module) -> (Vec<Function>, Report) {
             break;
         }
     }
-    let functions = bodies
-        .into_iter()
-        .map(|(entry, body)| {
-            Emitter::new(module, &entries, &flag_entries, entry, &body, &mut report).function()
-        })
-        .collect();
+    let functions = if workers <= 1 || bodies.len() < 64 {
+        bodies
+            .into_iter()
+            .map(|(entry, body)| {
+                Emitter::new(module, &entries, &flag_entries, entry, &body, &mut report).function()
+            })
+            .collect()
+    } else {
+        let chunk_size = bodies.len().div_ceil(workers);
+        let results: Vec<(Vec<Function>, Report)> = std::thread::scope(|s| {
+            let handles: Vec<_> = bodies
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let entries = &entries;
+                    let flag_entries = &flag_entries;
+                    s.spawn(move || {
+                        let mut local_report = Report::default();
+                        let out = chunk
+                            .iter()
+                            .map(|&(entry, ref body)| {
+                                Emitter::new(
+                                    module,
+                                    entries,
+                                    flag_entries,
+                                    entry,
+                                    body,
+                                    &mut local_report,
+                                )
+                                .function()
+                            })
+                            .collect::<Vec<_>>();
+                        (out, local_report)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("recomp emit thread panicked"))
+                .collect()
+        });
+        let mut all_functions = Vec::with_capacity(bodies.len());
+        for (funcs, local_report) in results {
+            all_functions.extend(funcs);
+            report.merge(local_report);
+        }
+        report.foreign_flags.sort_unstable();
+        all_functions
+    };
     (functions, report)
 }
 

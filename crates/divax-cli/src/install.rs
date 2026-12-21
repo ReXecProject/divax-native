@@ -416,6 +416,9 @@ fn finish(layout: &Layout, mut installed: Installed, started: Instant) -> Result
         .unwrap_or(installed.functions);
     installed.installed_at = game::now();
     installed.save(layout).map_err(|e| e.to_string())?;
+    if let Some(parent) = layout.root.parent() {
+        let _ = divax_core::library::write_library_marker(parent);
+    }
     // The build tree is several GiB and only the program is needed; the sources stay for a rebuild.
     let _ = std::fs::remove_dir_all(layout.workspace.join("target"));
     progress(

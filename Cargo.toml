@@ -12,7 +12,6 @@ members = [
     "crates/divax-debug",
     "crates/divax-boot",
     "crates/divax-platform",
-    "crates/divax-sdk",
     "crates/divax-sound",
     "crates/divax-engine",
     "crates/divax-gpu",
@@ -81,7 +80,6 @@ divax-video-linux = { path = "crates/platform/linux/divax-video-linux" }
 divax-video-windows = { path = "crates/platform/windows/divax-video-windows" }
 divax-video-android = { path = "crates/platform/android/divax-video-android" }
 divax-platform = { path = "crates/divax-platform" }
-divax-sdk = { path = "crates/divax-sdk" }
 divax-sound = { path = "crates/divax-sound" }
 divax-platform-macos = { path = "crates/platform/macos/divax-platform-macos" }
 divax-platform-linux = { path = "crates/platform/linux/divax-platform-linux" }
@@ -100,5 +98,5 @@ sha2 = "0.10"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "debuginfo"

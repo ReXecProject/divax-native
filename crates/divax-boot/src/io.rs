@@ -55,7 +55,7 @@ type VfsPatchFn = fn(&str, &mut Vec<u8>) -> usize;
 static VFS_RESOLVE: OnceLock<VfsResolveFn> = OnceLock::new();
 static VFS_PATCH: OnceLock<VfsPatchFn> = OnceLock::new();
 
-/// Register external VFS resolution and byte-patch hooks (used by `divax-sdk` via `divax-cli`).
+/// Register optional external VFS resolution and byte-patch hooks.
 pub fn set_vfs_hooks(resolve: VfsResolveFn, patch: VfsPatchFn) {
     let _ = VFS_RESOLVE.set(resolve);
     let _ = VFS_PATCH.set(patch);

@@ -74,7 +74,7 @@ pub fn is_audible() -> bool {
 
 static MOD_AUDIO_HOOK: OnceLock<fn(&mut [i16], usize)> = OnceLock::new();
 
-/// Register an external 48 kHz interleaved audio mixer hook (used by `divax-sdk` for custom
+/// Register an optional external 48 kHz interleaved audio mixer hook.
 /// songs and mod audio playback).
 pub fn set_mod_audio_hook(f: fn(&mut [i16], usize)) {
     let _ = MOD_AUDIO_HOOK.set(f);

@@ -12,7 +12,8 @@ awk -v v="$rust_ver" 'BEGIN { split(v, a, "."); if (a[1] < 1 || (a[1] == 1 && a[
 if [ "$(uname -m)" != "arm64" ]; then echo "Apple Silicon (arm64) build host required" >&2; exit 1; fi
 MACOSX_DEPLOYMENT_TARGET=26.0
 export MACOSX_DEPLOYMENT_TARGET
-cargo build --release --offline -j "$jobs" -p divax-ui -p divax-cli
+RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" \
+  cargo build --release --offline -j "$jobs" -p divax-ui -p divax-cli
 app="target/DivaX Native.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"

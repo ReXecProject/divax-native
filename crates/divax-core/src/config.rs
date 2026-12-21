@@ -64,7 +64,7 @@ impl Default for GraphicsSettings {
             vsync: true,
             shader_precompile: true,
             anisotropy: true,
-            fps_overlay: false,
+            fps_overlay: true,
             fullscreen: false,
             resolution: String::new(),
             dynamic_resolution: false,

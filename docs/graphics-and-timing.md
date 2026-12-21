@@ -37,11 +37,10 @@ game would, with no integer `1×`/`2×` presets:
   composite passes) by default; `DIVAX_STRIP_DOF=1` remains as a diagnostic switch that drops
   it for comparison.
 - **Dynamic resolution** (launcher switch; `--dynamic-resolution on|off`,
-  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **always on for Android
-  and Xbox One** (fixed handheld/console targets), and opt-in (off by default) on desktop with
-  a launcher switch. It follows the configured FPS target (60, 120 or unlimited), stepping down
-  when the measured render work or frame interval cannot hold the target and climbing back with
-  headroom, without oscillating between scales.
+  `DIVAX_DYNAMIC_RESOLUTION`, `[graphics] dynamic-resolution`): **always on for Android**
+  and opt-in on desktop. Tuned around a balanced **1080p @ 60 FPS** budget (`16.67 ms`): it ignores
+  CPU-only stalls (`render work < 75%` of budget), steps down gently (at most 1 quarter-step at a
+  time, 2 under heavy load), and climbs back smoothly once headroom returns.
 - **Scale changes keep surfaces:** each surface is redrawn into its new size (Vulkan), so a
   layer the game draws only when it changes survives.
 
@@ -50,30 +49,23 @@ game would, with no integer `1×`/`2×` presets:
 First-run pipeline compilation stalls are eliminated cleanly via:
 
 1. **Runtime variant recording:** Each new `(vertex program, fragment program, blend state, color/depth format)` tuple is appended to `Game/<TitleId>/shaders/variants.jsonl`, storing raw GXP blobs under `shaders/programs/<hash>.gxp`.
-2. **Pre-warming (`divaxctl precache` / startup):** Known variants and seed tuples (`crates/divax-cli/shaders/<TitleId>.jsonl` — hashes/pipeline metadata only, zero game shaders) are compiled before gameplay starts. On Direct3D 12/11 (including Xbox One MSIX builds), compiled DXBC blobs are cached in `shaders/d3d12/`.
+2. **Pre-warming (`divaxctl precache` / startup):** Known variants and seed tuples (`crates/divax-cli/shaders/<TitleId>.jsonl` — hashes/pipeline metadata only, zero game shaders) are compiled before gameplay starts.
 
-## Frame-rate rules & VSync
+## Fixed 60 FPS Timing & VSync
 
-Players choose **60 FPS**, **120 FPS**, or **Unlimited** (pacing capped at 480; the refresh rate
-reported to the game follows the measured rate):
+All three titles run at a **deterministic fixed 60 FPS** across menus, character selection, loading, movies, and gameplay:
 
-- **The setting is the game's frame rate everywhere** — menus and movies included — whatever
-  rate it was made for. The vblanks the game waits between two shown frames are measured
-  (1 for a 60 FPS game, 2 for a 30 FPS one; `devices::vblanks_per_frame`). A vblank then lasts
-  `1 / (fps × that)` and the refresh rate the game is told is `fps × that`, so a 60 FPS game is
-  not run at 120 by a setting of 60. A setting of **30** always means the native Vita clock.
-- **Native timing hooks:** each title has a pair of engine accessors for its frame rate (`fps`)
-  and frame-time scale (`60 / fps`). The guest cached those once at startup from
-  `sceDisplayGetRefreshRate() × 0.5`, which is exact only at a fixed console refresh; at unlimited
-  the actual cadence varies with the host. The native layer now answers both accessors from the
-  timing engine on every call (`crates/divax-native/src/timing.rs`), so per-frame accumulators —
-  animations, physics and the character tick counters — advance in real time at 60, 120 and
-  unlimited. All three titles support 120 FPS and unlimited without a speed-up.
-- **Unlimited** paces at up to 480 guest frames/s as the host can render and reports the measured
-  cadence; fixed 60/120 targets report their exact rate. Movies are frame-spaced by
-  `align_movie_frame` so a 29.97 FPS picture keeps its speed at any target.
-- **Songs** follow the music's clock regardless of menu state.
-- **Known artefact:** a 30 FPS game run at 60 steps its animations by half frames. DIVA X's
+- **Native timing hooks (`crates/divax-native/src/timing.rs`):** answers each title's frame-rate
+  (`fps`), time-scale (`60 / fps`), and 30 FPS step (`getDelta`) accessors from the native
+  timing engine (`divax-engine::clock::FrameClock`) so animations, fades, physics, and audio stay
+  locked to **1× real wall-clock time**.
+- **AET 2D loop boundary fix (`crates/divax-translate/src/lib.rs`):** tightens inclusive loop
+  checks (`<=` / `>=`) to exclusive (`<` / `>`) in all three titles so looping HUD elements (such
+  as the difficulty badge) never linger on the exclusive end frame and flicker at 60 FPS.
+- **In-game FPS overlay (`F10`):** renders a translucent rounded-pill FPS and frame-time indicator
+  in the top-right corner (`crates/divax-engine/src/screen.rs`). Window titles show only the clean
+  game name with no resolution-scale suffix.
+- **VSync** prevents tearing at 60 FPS; `DIVAX_MAILBOX=1` prefers mailbox presentation on Linux.
   difficulty plate over a song blinks out for one frame every 16 frames this way; at 30 FPS it
   does not.
 - **Display-locked VSync:** Uses platform presentation timestamps (`VK_KHR_present_wait` on Vulkan) to align frame pacing to real refresh boundaries.
