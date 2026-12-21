@@ -1316,6 +1316,8 @@ struct Ready {
     cull: vk::CullModeFlags,
     scissor: vk::Rect2D,
     indices: (Buf, usize, vk::IndexType, usize),
+    /// Whether this draw is an opaque untextured 3-index triangle (fullscreen clear candidate).
+    opaque_clear: bool,
 }
 
 /// Called with a frame's index once the GPU is done with it.
@@ -5070,6 +5072,10 @@ impl Renderer {
                 blend: fp.blend,
             })
         });
+        let opaque_clear = fp.blend.is_none()
+            && depth.is_none()
+            && textures.is_empty()
+            && indices.3 == 3;
         Ok(Some(Ready {
             pipeline,
             source,
@@ -5107,6 +5113,7 @@ impl Renderer {
                 },
             },
             indices,
+            opaque_clear,
         }))
     }
 
@@ -5477,26 +5484,6 @@ impl Renderer {
             transitions.push(d, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         });
         transitions.flush(cx, commands);
-        let color = [vk::RenderingAttachmentInfo::default()
-            .image_view(target.view)
-            .image_layout(target_l)
-            // A surface keeps what was drawn to it before.
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)];
-        let depth_attachment = depth.zip(depth_l).map(|(d, dl)| {
-            // The background depth is 1.
-            vk::RenderingAttachmentInfo::default()
-                .image_view(d.view)
-                .image_layout(dl)
-                .load_op(color_load_depth(first))
-                .store_op(depth_store(last))
-                .clear_value(vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: 1.0,
-                        stencil: 0,
-                    },
-                })
-        });
         let full = vk::Extent2D {
             width: target.width,
             height: target.height,
@@ -5525,6 +5512,41 @@ impl Renderer {
                 extent: full,
             },
         };
+        let color_load = if first
+            && batch.first().is_some_and(|r| {
+                r.opaque_clear
+                    && r.scissor.offset.x <= area.offset.x
+                    && r.scissor.offset.y <= area.offset.y
+                    && (r.scissor.offset.x + r.scissor.extent.width as i32)
+                        >= (area.offset.x + area.extent.width as i32)
+                    && (r.scissor.offset.y + r.scissor.extent.height as i32)
+                        >= (area.offset.y + area.extent.height as i32)
+            })
+        {
+            vk::AttachmentLoadOp::DONT_CARE
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        };
+        let color = [vk::RenderingAttachmentInfo::default()
+            .image_view(target.view)
+            .image_layout(target_l)
+            // Skip DRAM read when the first draw is a full-area opaque clear triangle.
+            .load_op(color_load)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let depth_attachment = depth.zip(depth_l).map(|(d, dl)| {
+            // The background depth is 1.
+            vk::RenderingAttachmentInfo::default()
+                .image_view(d.view)
+                .image_layout(dl)
+                .load_op(color_load_depth(first))
+                .store_op(depth_store(last))
+                .clear_value(vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                })
+        });
         let mut info = vk::RenderingInfo::default()
             .render_area(area)
             .layer_count(1)
@@ -5572,7 +5594,7 @@ impl Renderer {
             let pass = self.render_pass((
                 target.format,
                 target_l,
-                vk::AttachmentLoadOp::LOAD,
+                color_load,
                 depth_ops,
             ))?;
             let views: Vec<vk::ImageView> =
