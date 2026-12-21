@@ -4719,8 +4719,10 @@ fn build_pipeline(
             .depth_stencil_state(&depth_state)
             .color_blend_state(&color_blend)
             .dynamic_state(&dynamic_state)
-            // A draw may sample the surface it draws to (feedback loop layout).
-            .flags(if cx.feedback_loop {
+            // A draw may sample the surface it draws to (feedback loop layout). Only opt the
+            // pipeline in when feedback loops are actually enabled; otherwise Intel (CCS_E),
+            // AMD (DCC), and mobile GPUs (AFBC/UBWC) disable lossless color compression.
+            .flags(if cx.feedback_loop && feedback_loops() {
                 vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT
             } else {
                 vk::PipelineCreateFlags::empty()
@@ -5040,8 +5042,10 @@ impl Renderer {
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST
-                // A pass may sample the surface it draws to (feedback loop layout).
-                | if self.cx.feedback_loop {
+                // A pass may sample the surface it draws to (feedback loop layout). Only set
+                // this usage bit when feedback loops are enabled so drivers keep lossless color
+                // compression (CCS_E / DCC / AFBC / UBWC) active on every render target.
+                | if self.cx.feedback_loop && feedback_loops() {
                     vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
                 } else {
                     vk::ImageUsageFlags::empty()

@@ -356,6 +356,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Target display frame rate is strictly fixed at 60 FPS across all titles and phases.
 static TARGET_FPS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS);
 static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS_F32.to_bits());
+/// Smoothed real-time frame rate used to keep guest timers at real-time speed when a GPU drops
+/// below 60 FPS (prevents slow motion at 30–40 FPS while staying locked at exact `60.0` at 60 FPS).
+static SMOOTH_FPS_BITS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS_F32.to_bits());
 static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
@@ -404,10 +407,38 @@ pub(crate) fn refresh_rate_hz() -> f32 {
     divax_engine::clock::TARGET_FPS_F32 * vblanks_per_frame() as f32
 }
 
-/// The deterministic frame rate reported to every title's `getFps` / `getTimeScale` / `getDelta`
-/// hooks: always exact `60.0`.
+/// The frame rate reported to every title's `getFps` / `getTimeScale` / `getDelta` hooks:
+/// exact `60.0` whenever running at or near 60 FPS (`>= 57.0`), and the smoothed real frame rate
+/// clamped to `[20.0, 60.0]` when GPU-limited so 30–40 FPS stays in real time instead of slow
+/// motion. Movies stay locked to exact `60.0` because `align_movie_frame` paces them directly.
 pub fn game_frame_rate() -> f32 {
-    divax_engine::clock::TARGET_FPS_F32
+    let now_ns = boot_time().elapsed().as_nanos() as u64;
+    if crate::video::movie_playing(now_ns) {
+        return divax_engine::clock::TARGET_FPS_F32;
+    }
+    let smooth = f32::from_bits(SMOOTH_FPS_BITS.load(Ordering::Relaxed));
+    if !smooth.is_finite() || smooth >= 57.0 {
+        divax_engine::clock::TARGET_FPS_F32
+    } else {
+        smooth.clamp(20.0, divax_engine::clock::TARGET_FPS_F32)
+    }
+}
+
+/// Update the smoothed real-time frame rate from a measured frame interval `dt_ns`.
+fn update_smooth_fps(dt_ns: u64) {
+    if !(1_000_000..=250_000_000).contains(&dt_ns) {
+        return;
+    }
+    let inst = (1_000_000_000.0 / dt_ns as f64).clamp(15.0, 60.0) as f32;
+    let prev = f32::from_bits(SMOOTH_FPS_BITS.load(Ordering::Relaxed));
+    let base = if prev.is_finite() && prev >= 15.0 {
+        prev
+    } else {
+        60.0
+    };
+    let alpha = if inst < base { 0.25 } else { 0.08 };
+    let next = (base + (inst - base) * alpha).clamp(20.0, 60.0);
+    SMOOTH_FPS_BITS.store(next.to_bits(), Ordering::Relaxed);
 }
 
 fn next_vblank_tick(prev: u64, current_tick: u64, count: u64) -> u64 {
@@ -919,6 +950,7 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
                 let fps = (1_000_000_000.0 / dt as f64).clamp(1.0, 120.0) as f32;
                 MEASURED_FPS_BITS.store(fps.to_bits(), Ordering::Relaxed);
             }
+            update_smooth_fps(dt);
         }
         if crate::video::trace_video() && crate::video::movie_playing(now_ns) {
             eprintln!("[frame] t={:.4}", now_ns as f64 / 1e9);
@@ -1169,7 +1201,11 @@ mod press_tests {
             for requested in [0u32, 30, 60, 120, 180] {
                 set_target_fps(requested);
                 assert_eq!(target_fps(), 60);
+                SMOOTH_FPS_BITS.store(60.0f32.to_bits(), Ordering::Relaxed);
                 assert_eq!(game_frame_rate(), 60.0);
+                SMOOTH_FPS_BITS.store(35.0f32.to_bits(), Ordering::Relaxed);
+                assert_eq!(game_frame_rate(), 35.0);
+                SMOOTH_FPS_BITS.store(60.0f32.to_bits(), Ordering::Relaxed);
                 assert!((refresh_rate_hz() - expected).abs() < 1e-4);
             }
         }
