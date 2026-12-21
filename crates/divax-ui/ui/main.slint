@@ -513,7 +513,7 @@ export component MainWindow inherits Window {
     in property <string> install-elapsed;
 
     // Graphics
-    in-out property <int> fps-choice: 0; // 0: 60, 1: 120, 2: unlimited
+    in-out property <int> fps-choice: 0; // 0: fixed 60 FPS
     in-out property <bool> vsync: true;
     // Render resolution: 0 is the window's (the monitor's own in full screen), then the list.
     in property <[string]> resolution-options: ["Window / monitor native"];
@@ -1340,12 +1340,12 @@ export component MainWindow inherits Window {
                     if root.page == 2: Section {
                         title: "Frame rate";
                         Segmented {
-                            options: ["60 FPS", "120 FPS", "Unlimited"];
+                            options: ["60 FPS"];
                             selected <=> root.fps-choice;
                             changed => { root.settings-changed(); }
                         }
                         Text {
-                            text: "The game's frames per second, whether it was made for 30 or 60. Movies stay at 60; in Project DIVA X the menus do too and the setting applies during songs.";
+                            text: "Locked to a deterministic 60 FPS across menus, character selection, loading, movies, and gameplay in all three games.";
                             color: Theme.muted;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -1353,7 +1353,7 @@ export component MainWindow inherits Window {
                         Divider { }
                         SwitchRow {
                             label: "VSync";
-                            hint: "Prevents tearing. 120 FPS needs a 120 Hz display.";
+                            hint: "Prevents tearing at 60 FPS.";
                             checked <=> root.vsync;
                             toggled => { root.settings-changed(); }
                         }

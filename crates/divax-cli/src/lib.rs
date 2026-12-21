@@ -1530,11 +1530,8 @@ fn run_guest(args: &[String]) -> ExitCode {
     let paths = Paths::resolve();
     let saved = Settings::load(&paths.config).unwrap_or_default();
     crate::mods::init(&paths, &saved.mods);
-    let target_fps = options
-        .fps
-        .or_else(|| std::env::var("DIVAX_FPS").ok().and_then(|v| v.parse().ok()))
-        .unwrap_or(saved.graphics.target_fps);
-    divax_boot::devices::set_target_fps(target_fps);
+    let _ = options.fps;
+    divax_boot::devices::set_target_fps(60);
     let vsync = options
         .vsync
         .or_else(|| {

@@ -872,11 +872,7 @@ fn load_settings_into(ui: &MainWindow, s: &Settings) {
     );
     ui.set_dynamic_resolution(g.dynamic_resolution_on());
     ui.set_dynamic_resolution_shown(!divax_core::resolution::DYNAMIC_ALWAYS);
-    ui.set_fps_choice(match g.target_fps {
-        0 => 2,
-        f if f > 60 => 1,
-        _ => 0,
-    });
+    ui.set_fps_choice(0);
     ui.set_vsync(g.vsync);
     ui.set_deadzone(s.input.deadzone);
     ui.set_rumble(s.input.rumble);
@@ -885,11 +881,7 @@ fn load_settings_into(ui: &MainWindow, s: &Settings) {
 
 fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
     let g = &mut s.graphics;
-    g.target_fps = match ui.get_fps_choice() {
-        2 => 0,
-        1 => 120,
-        _ => 60,
-    };
+    g.target_fps = 60;
     g.vsync = ui.get_vsync();
     g.resolution = match ui.get_resolution_choice() {
         i if i > 0 => resolution_choices()

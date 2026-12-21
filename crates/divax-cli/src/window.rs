@@ -658,14 +658,8 @@ impl Pacer {
         if let Some(ms) = env {
             return ms;
         }
-        // Only target an 8.33 ms budget when the user explicitly selects 120 FPS (or higher).
-        // For 60 FPS and unlimited mode (0), optimize around a balanced 1080p @ 60 FPS budget so
-        // Intel UHD and mid-range GPUs do not collapse resolution trying to hit an unreachable 120.
-        match divax_boot::devices::target_fps() {
-            120 => 1.0 / 120.0,
-            fps if fps > 60 => 1.0 / fps as f32,
-            _ => Self::BUDGET,
-        }
+        // Pure fixed 60 FPS target budget (16.667 ms).
+        Self::BUDGET
     }
 
     /// Settle again after a change: the time is judged afresh at the new scale.

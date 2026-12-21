@@ -353,124 +353,61 @@ pub(crate) fn touch_read(mem: &mut GuestMemory, port: u32, data: u32, count: u32
 /// The Vita's refresh period, 1 / 59.94005 Hz.
 const VBLANK: Duration = Duration::from_nanos(16_683_333);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
-/// Target display frame rate (`0` = unlimited, `30` = native Vita, `60` = 60 fps, ...).
-static TARGET_FPS: AtomicU32 = AtomicU32::new(60);
-static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(60.0f32.to_bits());
-static FRAME_CLOCK: std::sync::Mutex<divax_engine::clock::FrameClock> =
-    std::sync::Mutex::new(divax_engine::clock::FrameClock::new());
+/// Target display frame rate is strictly fixed at 60 FPS across all titles and phases.
+static TARGET_FPS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS);
+static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS_F32.to_bits());
 static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
 
-/// The most frames a second "unlimited" gives: the ceiling of the measured rate. The refresh
-/// rate reported to the game follows the *measured* rate (see [`refresh_rate_hz`]), so the cap
-/// only bounds pacing, never what the game is told.
-const UNLIMITED_CAP: u32 = 480;
-
 /// Vertical blanks the game waits between two frames it shows. Fixed at 2: every
 /// supported title is a 30 FPS Vita game whose frame loops (song, menu, pause,
-/// loading) call `sceDisplayWaitVblankStartMulti(2)` — traced in all three eboots —
-/// so a guest frame is two 59.94005 Hz vblanks and the native cadence is 29.97 FPS.
-/// A frame rate setting is a rate of the game's frames, so a vblank lasts
-/// `1 / (fps × this)` of the setting in force and the refresh rate the game is told
-/// is `fps × this`. (Adapting this from observed waits halved the cadence whenever a
-/// menu loop's waits polluted the history — removed for determinism.)
+/// loading) call `sceDisplayWaitVblankStartMulti(2)` — traced in all three eboots.
+/// At a fixed 60 FPS target, a vblank lasts `1 / 120 s` (`8.333 ms`) and the
+/// refresh rate reported to the game is `120.0 Hz`.
 static VBLANKS_PER_FRAME: AtomicU32 = AtomicU32::new(2);
 /// Vblanks waited since the last frame was shown.
 static VBLANKS_SINCE_FRAME: AtomicU32 = AtomicU32::new(0);
 
-/// Vertical blanks the game waits a frame (1..=4).
+/// Vertical blanks the game waits a frame (always 2).
 pub fn vblanks_per_frame() -> u32 {
     VBLANKS_PER_FRAME.load(Ordering::Relaxed)
 }
 
 /// A frame was shown: the vblanks waited since the last one are accounted for.
-/// The waits-per-frame rhythm is fixed (see [`VBLANKS_PER_FRAME`]); nothing adapts.
 fn note_frame_vblanks() {
     let _ = VBLANKS_SINCE_FRAME.swap(0, Ordering::Relaxed);
 }
 
-/// Set the target display frame rate (`0` = unlimited).
-pub fn set_target_fps(fps: u32) {
-    TARGET_FPS.store(fps, Ordering::Relaxed);
+/// Target frame rate is locked strictly to 60 FPS (resets pacing origin on call).
+pub fn set_target_fps(_fps: u32) {
+    TARGET_FPS.store(divax_engine::clock::TARGET_FPS, Ordering::Relaxed);
     LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
     LOCKED_TARGET.store(0, Ordering::Relaxed);
     LOCKED_IDEAL.store(0, Ordering::Relaxed);
-    if let Ok(mut clock) = FRAME_CLOCK.lock() {
-        clock.set_mode(fps);
-    }
 }
 
-/// Current target display frame rate (`0` = unlimited).
+/// Current target display frame rate (always `60`).
 pub fn target_fps() -> u32 {
-    TARGET_FPS.load(Ordering::Relaxed)
+    divax_engine::clock::TARGET_FPS
 }
 
-/// The guest cadence in force: always the setting's rate, in songs, menus,
-/// pause and loading alike. Determinism comes from the scaling, not from
-/// switching cadences: every guest frame advances the game's clocks by one
-/// native step scaled by `30 / cadence` (the 30 FPS reference every title's
-/// eboot is built on — two waited vblanks a frame at 59.94005 Hz), so game
-/// time per real second is identical at 60, 120 and unlimited. Switching the
-/// cadence by song/menu guesses (the old Phase 3 split) made the reported
-/// rate and the real cadence disagree at every switch — menus ran fast,
-/// dances froze, pause dropped to half rate — so there is exactly one cadence.
+/// The guest cadence in force: always exact `60` FPS across menus, selections,
+/// character screens, pause, loading, movies, and songs.
 fn effective_fps(_now: u64) -> u32 {
-    target_fps()
+    divax_engine::clock::TARGET_FPS
 }
 
-/// The rate "unlimited" runs at: the panel's refresh rate (the same value
-/// pacing uses), capped by the measured submission cadence — the guest
-/// sometimes throttles itself below the panel (movie-aligned menus), and the
-/// reported rate must match the frames it really submits or its delta-scaled
-/// timers run at the wrong speed. In steady state the measured cadence is the
-/// panel rate, so the reported rate is the panel rate.
-fn unlimited_rate_hz() -> f32 {
-    let measured = match FRAME_CLOCK.lock() {
-        Ok(clock) => clock.game_rate(0, UNLIMITED_CAP as f32),
-        Err(e) => e.into_inner().game_rate(0, UNLIMITED_CAP as f32),
-    };
-    match vsync_display_hz() {
-        Some(hz) => measured.min(hz.round().clamp(30.0, UNLIMITED_CAP as f32)),
-        None => measured,
-    }
-}
-
+/// The display refresh rate reported to `sceDisplayGetRefreshRate`: always `120.0 Hz`
+/// (2 vblanks per 60 FPS frame).
 pub(crate) fn refresh_rate_hz() -> f32 {
-    match effective_fps(boot_time().elapsed().as_nanos() as u64) {
-        30 => 59.940_05,
-        0 => (unlimited_rate_hz() * vblanks_per_frame() as f32).clamp(60.0, 960.0),
-        fps => (fps * vblanks_per_frame()) as f32,
-    }
+    divax_engine::clock::TARGET_FPS_F32 * vblanks_per_frame() as f32
 }
 
-/// With VSync on and the display period known, the physical panel refresh rate (Hz) caps
-/// unlimited cadence so bursty queue submissions never spike `MEASURED_FPS_BITS`.
-fn vsync_display_hz() -> Option<f32> {
-    if !VSYNC.load(Ordering::Relaxed) {
-        return None;
-    }
-    let period = DISPLAY_PERIOD.load(Ordering::Relaxed);
-    if period == 0 {
-        return None;
-    }
-    Some((1_000_000_000.0 / period as f64) as f32).map(|hz| hz.clamp(24.0, UNLIMITED_CAP as f32))
-}
-
-/// The rate the guest ticks at, reported to its delta hooks: exactly the
-/// setting in force (30 / 60 / 120), and for unlimited the panel rate pacing
-/// uses (see [`unlimited_rate_hz`]). Deterministic by construction — the same
-/// value at 60 FPS, 120 FPS and unlimited alike per setting — so the hooks'
-/// `30 / rate` scaling against the eboot's native 30 FPS step advances game
-/// time by exactly one native frame per 1/30 s at every setting. (Only the
-/// vsync-off unlimited fallback follows the measured cadence, keeping game
-/// time real-time when the host cannot hold the pacing cap.)
+/// The deterministic frame rate reported to every title's `getFps` / `getTimeScale` / `getDelta`
+/// hooks: always exact `60.0`.
 pub fn game_frame_rate() -> f32 {
-    match effective_fps(boot_time().elapsed().as_nanos() as u64) {
-        30 => 30.0,
-        0 => unlimited_rate_hz(),
-        fps => fps as f32,
-    }
+    divax_engine::clock::TARGET_FPS_F32
 }
 
 fn next_vblank_tick(prev: u64, current_tick: u64, count: u64) -> u64 {
@@ -812,16 +749,11 @@ fn movie_frames(fps: u32) -> (u64, u64) {
 pub(crate) fn align_movie_frame() {
     mark_frame_thread();
     let now = boot_time().elapsed().as_nanos() as u64;
-    // Always align on a 60 Hz slot grid (two slots per 29.97 fps picture): at 120 FPS or
-    // unlimited the picture's slots would be 5 ms or less apart, closer than a frame's
-    // work, so scheduling slips and the guest's own 16.667 ms picture threshold fires at
-    // the wrong slot — the movie desyncs, stutters, or runs fast. On the 60 Hz grid the
-    // slots are 15 ms and 18.4 ms apart, either side of that threshold, at any target.
-    let fps = match effective_fps(now) {
-        30 => 0,
-        _ => 60,
-    };
-    if fps == 0 || !crate::video::movie_playing(now) {
+    // Always align on the fixed 60 Hz slot grid (two slots per 29.97 fps picture):
+    // the slots are 15 ms and 18.4 ms apart, either side of the guest's own 16.667 ms
+    // picture threshold, so movies stay locked in sync without stutter or drift.
+    let fps = divax_engine::clock::TARGET_FPS;
+    if !crate::video::movie_playing(now) {
         MOVIE_PICTURE.store(0, Ordering::Relaxed);
         return;
     }
@@ -903,40 +835,17 @@ pub(crate) fn wait_vblank(count: u32) {
         }
         return;
     }
-    // Unlimited still stops at the cap the measured clock can follow, so the refresh rate
-    // the game scales its timing by always matches the frames it really gets.
-    let fps = match effective_fps(now) {
-        0 => vsync_display_hz()
-            .map(|hz| (hz.round() as u32).clamp(30, UNLIMITED_CAP))
-            .unwrap_or(UNLIMITED_CAP),
-        fps => fps,
-    };
-    // The tick counts periods of the rate in force; when the setting (or the panel
-    // behind unlimited) changes, the last tick is in other units, so counting
-    // starts again. Nothing else changes the cadence — see `effective_fps`.
+    let fps = divax_engine::clock::TARGET_FPS;
     static LAST_FPS: AtomicU32 = AtomicU32::new(0);
     if LAST_FPS.swap(fps, Ordering::Relaxed) != fps {
-        // Surfaces are kept for a time, counted in frames at this rate.
         divax_engine::raster::set_frame_rate(fps);
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         LOCKED_TARGET.store(0, Ordering::Relaxed);
         LOCKED_IDEAL.store(0, Ordering::Relaxed);
-        if let Ok(mut clock) = FRAME_CLOCK.lock() {
-            clock.set_mode(effective_fps(now));
-        }
     }
     let count = count_u64;
     VBLANKS_SINCE_FRAME.fetch_add(count as u32, Ordering::Relaxed);
-    // Loading waits pace at the same cadence as everything else: asset I/O runs
-    // on its own threads, and the loading screen's spinner/blink steps are
-    // frame-timed — unpaced, they strobe at loop speed.
-    // Locked to the display when VSync is on and its rate fits; the game's own 30 fps keeps the
-    // Vita's clock.
-    let lock = if fps == 30 {
-        None
-    } else {
-        display_lock(now, fps)
-    };
+    let lock = display_lock(now, fps);
     static LOCKED: AtomicBool = AtomicBool::new(false);
     if LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {
         match lock {
@@ -947,14 +856,10 @@ pub(crate) fn wait_vblank(count: u32) {
             None => eprintln!("[display] {fps} fps on the game's own clock"),
         }
     }
-    let period = if fps == 30 {
-        VBLANK.as_nanos() as u64
-    } else {
-        1_000_000_000 / (u64::from(fps) * u64::from(vblanks_per_frame()))
-    };
+    let period = divax_engine::clock::VBLANK_PERIOD_NS;
     // While playing a movie, skip vblank sleeps: `align_movie_frame` spaces the
-    // pictures on its own deterministic grid.
-    let target = if fps != 30 && crate::video::movie_playing(now) {
+    // pictures on its own deterministic 60 Hz grid.
+    let target = if crate::video::movie_playing(now) {
         LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
         LOCKED_TARGET.store(0, Ordering::Relaxed);
         LOCKED_IDEAL.store(0, Ordering::Relaxed);
@@ -1007,16 +912,14 @@ pub(crate) fn wait_vblank(count: u32) {
 pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
     if param != 0 {
         let now_ns = boot_time().elapsed().as_nanos() as u64;
-        let _prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
-        // Submission cadence, not the panel's: at a 120 FPS target on a 60 Hz panel the
-        // guest still submits 120 frames a second (half are dropped at present), and
-        // clamping the measurement to the panel rate would report 60 FPS, doubling the
-        // guest's delta scale (2x character speed). The cap is the pacing ceiling only.
-        let ema = match FRAME_CLOCK.lock() {
-            Ok(mut clock) => clock.note_frame(now_ns, UNLIMITED_CAP as f32),
-            Err(e) => e.into_inner().note_frame(now_ns, UNLIMITED_CAP as f32),
-        };
-        MEASURED_FPS_BITS.store(ema.to_bits(), Ordering::Relaxed);
+        let prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
+        if prev_ns != 0 && now_ns > prev_ns {
+            let dt = now_ns - prev_ns;
+            if (1_000_000..=250_000_000).contains(&dt) {
+                let fps = (1_000_000_000.0 / dt as f64).clamp(1.0, 120.0) as f32;
+                MEASURED_FPS_BITS.store(fps.to_bits(), Ordering::Relaxed);
+            }
+        }
         if crate::video::trace_video() && crate::video::movie_playing(now_ns) {
             eprintln!("[frame] t={:.4}", now_ns as f64 / 1e9);
         }
@@ -1259,21 +1162,18 @@ mod press_tests {
     #[test]
     fn refresh_rate_scales_with_target_fps() {
         let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let vblanks = f32::from(vblanks_per_frame() as u16);
-        // One deterministic cadence (the setting) in every phase: refresh is
-        // cadence x waits-per-frame, with 30 keeping the native 59.94005 Hz.
-        for (fps, expected) in [
-            (30, 59.940_05f32),
-            (60, 60.0 * vblanks),
-            (120, 120.0 * vblanks),
-        ] {
-            set_target_fps(fps);
-            let got = refresh_rate_hz();
-            assert!((got - expected).abs() < 1e-4, "fps={fps} got={got}");
+        let expected = 60.0 * f32::from(vblanks_per_frame() as u16);
+        // Pure fixed 60 FPS everywhere: menus, selections, characters, videos, and songs.
+        for song in [false, true] {
+            divax_rt::system::set_force_song_fps(song);
+            for requested in [0u32, 30, 60, 120, 180] {
+                set_target_fps(requested);
+                assert_eq!(target_fps(), 60);
+                assert_eq!(game_frame_rate(), 60.0);
+                assert!((refresh_rate_hz() - expected).abs() < 1e-4);
+            }
         }
-        set_target_fps(0);
-        let got = refresh_rate_hz();
-        assert!((60.0..=960.0).contains(&got), "unlimited got={got}");
+        divax_rt::system::set_force_song_fps(false);
         set_target_fps(60);
     }
 
@@ -1405,19 +1305,13 @@ mod movie_pacing_tests {
     #[test]
     fn movie_frames_open_the_player_gate_once_per_picture() {
         const GATE: u64 = 16_667_000;
-        for (fps, want) in [(60, 2), (120, 4), (240, 8), (UNLIMITED_CAP, 16)] {
-            let (frames, short) = movie_frames(fps);
-            assert_eq!(frames, want, "{fps} fps");
-            let long = MOVIE_PICTURE_NS - (frames - 1) * short;
-            assert!(long > GATE + 600_000, "{fps} fps: first gap {long}");
-            assert!(short + 600_000 < GATE, "{fps} fps: other gaps {short}");
-            // The average rate, and so the game's speed, is the target's.
-            let rate = frames as f64 * 1e9 / MOVIE_PICTURE_NS as f64;
-            assert!(
-                (rate - f64::from(fps)).abs() / f64::from(fps) < 0.002,
-                "{fps}: {rate}"
-            );
-        }
+        let (frames, short) = movie_frames(60);
+        assert_eq!(frames, 2, "60 fps");
+        let long = MOVIE_PICTURE_NS - (frames - 1) * short;
+        assert!(long > GATE + 600_000, "60 fps: first gap {long}");
+        assert!(short + 600_000 < GATE, "60 fps: other gaps {short}");
+        let rate = frames as f64 * 1e9 / MOVIE_PICTURE_NS as f64;
+        assert!((rate - 60.0).abs() / 60.0 < 0.002, "60: {rate}");
     }
 
     #[test]

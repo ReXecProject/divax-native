@@ -4,10 +4,9 @@
 //! All three titles have the same pair of engine helpers: one returns the frame rate (`fps`) and
 //! one returns the time scale relative to the native 60 FPS clock (`60 / fps`). The guest writes
 //! the pair once while initializing (from `sceDisplayGetRefreshRate() * 0.5`) and never updates
-//! them again. That is exact on a fixed console refresh, but at "unlimited" the frame cadence is
-//! whatever the host can render; a stale value makes per-frame accumulators advance too fast (or
-//! too slow). These replacements ask the native timing engine for the rate in force every time,
-//! so the game's own clock stays in real time at 60, 120 and unlimited alike.
+//! them again. These replacements ask the native timing engine for the fixed 60 FPS rate every
+//! time, so the game's own clock stays deterministic and in real time across menus, songs, and
+//! movies.
 
 use divax_rt::{Cpu, GuestMemory};
 

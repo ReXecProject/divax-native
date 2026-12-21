@@ -26,8 +26,8 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct GraphicsSettings {
-    /// The game's frame rate: 60, 120 or 0 (unlimited), whatever rate the game was made for
-    /// (measured from the vblanks it waits a frame). Movies, and Project DIVA X's menus, run at 60.
+    /// Fixed 60 FPS target across all supported titles and phases (menus, selections,
+    /// characters, loading, movies, and songs).
     pub target_fps: u32,
     pub vsync: bool,
     /// Fill the shader cache while installing (install stage 7).
@@ -220,7 +220,12 @@ impl Settings {
     /// Read settings, falling back to defaults when the file does not exist yet.
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
-            Ok(text) => Ok(toml::from_str(&text)?),
+            Ok(text) => {
+                let mut settings: Self = toml::from_str(&text)?;
+                // Target FPS is locked strictly to 60 FPS across all games.
+                settings.graphics.target_fps = 60;
+                Ok(settings)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(SettingsError::Io {
                 path: path.display().to_string(),
@@ -313,7 +318,10 @@ mod tests {
         let mut settings = Settings::default();
         settings.graphics.target_fps = 120;
         settings.save(&path).expect("save");
-        assert_eq!(Settings::load(&path).expect("load"), settings);
+        let loaded = Settings::load(&path).expect("load");
+        assert_eq!(loaded.graphics.target_fps, 60);
+        settings.graphics.target_fps = 60;
+        assert_eq!(loaded, settings);
         assert!(!path.with_extension("toml.tmp").exists());
 
         std::fs::remove_dir_all(&root).ok();
