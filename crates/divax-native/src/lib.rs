@@ -159,8 +159,7 @@ pub fn functions() -> impl Iterator<Item = (u32, GuestFn)> {
 }
 
 /// Every replaced engine function for a game: the full native engine on Project DIVA X, and the
-/// timing accessors on every title (their frozen guest FPS step would otherwise drift at
-/// unlimited frame rates).
+/// timing accessors on every title so they stay locked to a deterministic 60 FPS step.
 pub fn functions_for(has_native_overrides: bool, title_id: &str) -> Vec<(u32, GuestFn)> {
     register_sound_guest();
     let mut out = Vec::new();

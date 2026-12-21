@@ -129,13 +129,11 @@ fn help() {
          \x20   install --windows [--jobs <n>]  Build the installed game as a Windows .exe bundle\n\
          \x20                                    (cross-built with cargo-xwin off Windows;\n\
          \x20                                     runs on Windows or under Proton/Wine)\n\
-         \x20                                    pure Direct3D 12, 1080p @ 60 FPS)\n\
          \x20   precache --file <eboot.elf> --app <app0> --modules <dir>\n\
-         \x20                                    Compile the game's Metal pipelines ahead of time\n\
+         \x20                                    Compile the game's Vulkan pipelines ahead of time\n\
          \n\
          PLAY:\n\
          \x20   run --file <eboot.elf> --app <app0> --modules <dir> [--window]\n\
-         \x20       [--fps <60|120|0>]\n\
          \x20       [--no-vsync] [--fullscreen]\n\
          \x20       [--resolution <WIDTHxHEIGHT|native>] [--dynamic-resolution <on|off>]\n\
          \x20       [--gamepad-layout <auto|ps|xbox|switch>] [--software]\n\

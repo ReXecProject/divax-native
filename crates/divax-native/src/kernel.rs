@@ -14,10 +14,9 @@ use crate::guest::{call, r32, w32};
 
 /// What only the platform knows.
 pub struct Platform {
-    /// The display's refresh rate as the game is told it (it follows the frame-rate setting).
+    /// The display's refresh rate as the game is told it (60 Hz).
     pub refresh_rate: fn() -> f32,
-    /// The frame rate the guest is actually ticking at now (Hz): the target rate for fixed
-    /// settings, the measured cadence for unlimited.
+    /// The frame rate the guest is ticking at now (60 Hz fixed).
     pub frame_rate: fn() -> f32,
     /// Controller samples (`SceCtrlData`, 32 bytes) to `data`: `(port, data, count)` → count.
     pub ctrl_read: fn(&mut GuestMemory, u32, u32, u32) -> u32,

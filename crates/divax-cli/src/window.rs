@@ -647,14 +647,12 @@ impl Pacer {
     const HIGH: f32 = 0.97;
     /// Actual frame interval over this share: sustained dropped frames.
     const GAP_HIGH: f32 = 1.18;
-    /// Aim of a step down: keep the picture sharp (targeting 1080p @ 60 FPS on capable GPUs).
-    const AIM: f32 = 0.90;
     /// The most a step up may be predicted to take: leave headroom while climbing back steadily.
     const UP: f32 = 0.85;
     /// What a measured scale stays good for: scenes change.
     const MEMORY: Duration = Duration::from_secs(60);
     /// Headroom required before stepping back up.
-    const UP_HOLD: Duration = Duration::from_millis(1200);
+    const UP_HOLD: Duration = Duration::from_millis(2500);
 
     fn budget() -> f32 {
         static ENV_MS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
@@ -702,7 +700,13 @@ impl Pacer {
         scale_q: u32,
         ceiling_q: u32,
     ) -> Option<u32> {
-        let min = divax_core::resolution::MIN_SCALE_Q;
+        let min = if cfg!(target_os = "android") {
+            divax_core::resolution::MIN_SCALE_Q
+        } else {
+            // Keep desktop builds crisp at PS Vita native 1x (960x544) or above; only Android
+            // handhelds drop below 1x to hold 60 FPS on tight thermal budgets.
+            divax_core::resolution::SCALE_SUBSTEPS
+        };
         let budget = Self::budget();
         let now = Instant::now();
         let started = *self.started.get_or_insert(now);
@@ -744,22 +748,14 @@ impl Pacer {
         let drop_slow = gpu_busy && self.drops >= 6;
         let slow = work_slow || frame_slow || drop_slow;
         self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
-        let severe = average > budget * 1.35 || (gpu_busy && frame_average > budget * 1.45);
-        let patience = if severe { 0.25 } else { 0.50 };
+        let severe = average > budget * 1.40 || (gpu_busy && frame_average > budget * 1.50);
+        let patience = if severe { 0.45 } else { 0.80 };
         if scale_q > min
             && self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
         {
-            // Step down gently (at most 1 quarter-step, or 2 when severely overloaded) instead of
-            // plunging straight to the floor on a transient heavy scene.
-            let max_step = if severe { 2 } else { 1 };
-            let floor = scale_q.saturating_sub(max_step).max(min);
-            let basis = average.max(if frame_slow || drop_slow {
-                budget * Self::HIGH
-            } else {
-                0.0
-            });
-            let factor = (budget * Self::AIM / basis).sqrt();
-            let next = ((scale_q as f32 * factor) as u32).clamp(floor, scale_q - 1);
+            // Step down smoothly (1 quarter-step at a time) so transitions never suddenly plunge
+            // to a blurry scale on a heavy effect or camera cut.
+            let next = scale_q.saturating_sub(1).max(min);
             self.restart();
             return Some(next);
         }

@@ -419,12 +419,23 @@ impl Context {
         let feedback_loop = feedback_ext && f_feedback.attachment_feedback_loop_layout != 0;
         let enabled = vk::PhysicalDeviceFeatures::default()
             .texture_compression_bc(bc)
+            .sampler_anisotropy(base.sampler_anisotropy != 0)
             .robust_buffer_access(base.robust_buffer_access != 0 && robust_access())
             .shader_storage_image_write_without_format(false);
-        let mut enable13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut enable13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(f13.synchronization2 != 0)
+            .maintenance4(f13.maintenance4 != 0)
+            .shader_demote_to_helper_invocation(f13.shader_demote_to_helper_invocation != 0);
         // Timeline semaphores (core since 1.2, an extension before): the renderer learns from one
-        // when each frame is done, the moment it is.
-        let mut enable12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        // when each frame is done, the moment it is. Also enable native FP16 arithmetic when the
+        // device supports it so RelaxedPrecision fragment shaders use 16-bit ALU lanes across
+        // Intel, AMD, NVIDIA, Apple Silicon (KosmicKrisp), Adreno, and Mali.
+        let mut enable12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .shader_float16(float16);
+        let mut enable_f16 =
+            vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(float16);
         let mut enable_timeline =
             vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
         let priorities = [1.0f32];
@@ -451,6 +462,9 @@ impl Context {
         }
         if timeline_ext {
             device_extensions.push(vk::KHR_TIMELINE_SEMAPHORE_NAME.as_ptr());
+        }
+        if !v12 && f16_ext && float16 {
+            device_extensions.push(vk::KHR_SHADER_FLOAT16_INT8_NAME.as_ptr());
         }
         if dma_buf {
             device_extensions.push(vk::KHR_EXTERNAL_MEMORY_FD_NAME.as_ptr());
@@ -490,6 +504,9 @@ impl Context {
             info = info.push_next(&mut enable12);
         } else {
             info = info.push_next(&mut enable_timeline);
+            if f16_ext && float16 {
+                info = info.push_next(&mut enable_f16);
+            }
         }
         if timing {
             info = info.push_next(&mut enable_id).push_next(&mut enable_wait);
@@ -512,8 +529,8 @@ impl Context {
         };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let vendor = GpuVendor::from_id(properties.vendor_id);
-        let intel_fp16 = vendor == GpuVendor::Intel && float16;
-        if intel_fp16 {
+        let fp16_fast = float16;
+        if fp16_fast {
             crate::shader::set_default_half_math(true);
         }
         let lower_name = name.to_ascii_lowercase();
@@ -540,7 +557,7 @@ impl Context {
             vk::api_version_major(version),
             vk::api_version_minor(version),
             if rebar_or_uma { " · UMA/ReBAR" } else { "" },
-            if intel_fp16 { " · FP16 EU" } else { "" },
+            if fp16_fast { " · FP16" } else { "" },
             if is_steam_deck { " · Steam Deck" } else { "" },
             if dynamic {
                 ""

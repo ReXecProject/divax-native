@@ -39,7 +39,6 @@ members = [
     "crates/platform/linux/divax-input-linux",
     "crates/platform/windows/divax-input-windows",
     "crates/platform/android/divax-input-android",
-    "crates/rexec-vpk",
 ]
 
 [workspace.package]
