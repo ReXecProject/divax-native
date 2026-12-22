@@ -353,8 +353,6 @@ pub(crate) fn touch_read(mem: &mut GuestMemory, port: u32, data: u32, count: u32
 /// The Vita's refresh period, 1 / 59.94005 Hz.
 const VBLANK: Duration = Duration::from_nanos(16_683_333);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
-/// Target display frame rate is strictly fixed at 60 FPS across all titles and phases.
-static TARGET_FPS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS);
 static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS_F32.to_bits());
 static PACING_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
@@ -378,13 +376,7 @@ fn note_frame_vblanks() {
     let _ = VBLANKS_SINCE_FRAME.swap(0, Ordering::Relaxed);
 }
 
-/// Target frame rate is locked strictly to 60 FPS (resets pacing origin on call).
-pub fn set_target_fps(_fps: u32) {
-    TARGET_FPS.store(divax_engine::clock::TARGET_FPS, Ordering::Relaxed);
-    PACING_EPOCH.fetch_add(1, Ordering::Release);
-}
-
-/// Current target display frame rate (always `60`).
+/// Target display frame rate (always `60`).
 pub fn target_fps() -> u32 {
     divax_engine::clock::TARGET_FPS
 }
@@ -425,6 +417,7 @@ static VSYNC: AtomicBool = AtomicBool::new(false);
 /// The last vertical blank a frame was shown at (ns since boot), and the display's refresh period
 /// (ns), measured from presented frames; 0 until known.
 static DISPLAY_VBLANK: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_PERIOD: AtomicU64 = AtomicU64::new(0);
 /// The OS-reported display refresh rate (Hz), stored as `f32` bits; 0 until known.
 static DISPLAY_OS_HZ_BITS: AtomicU32 = AtomicU32::new(0);
@@ -444,18 +437,48 @@ pub fn set_vsync(on: bool) {
     VSYNC.store(on, Ordering::Relaxed);
 }
 
+/// Filter noisy `VK_KHR_present_wait` wakeup timestamps onto the refresh grid with a 1/16
+/// phase-locked loop so ±4–5 ms compositor jitter never pulls the vblank anchor off-phase.
+fn smooth_vblank_anchor(prev_anchor: u64, at: u64, period: u64) -> u64 {
+    if prev_anchor == 0 || period == 0 {
+        return at;
+    }
+    let predicted = grid_nearest(at, prev_anchor, period);
+    let half = (period / 2) as i128;
+    let err = (at as i128 - predicted as i128).clamp(-half, half);
+    (predicted as i128 + err / 16).max(1) as u64
+}
+
+/// True only when a standalone cutscene/movie is playing, not during a 3D rhythm song that
+/// decodes a stage background video on a concert screen (e.g. Project DIVA X stages).
+fn standalone_movie_playing(now_ns: u64) -> bool {
+    crate::video::movie_playing(now_ns) && !divax_rt::system::song_playing()
+}
+
 /// A frame reached the screen at `media_seconds` (`CACurrentMediaTime`, the mach clock): a
 /// vertical blank of the display. Pacing follows these, so with VSync on the game's frames start
 /// in step with the display instead of drifting against it (which shows a repeated or skipped
 /// frame every time the two clocks slip a refresh apart).
 pub fn note_presented(media_seconds: f64) {
     // `media_seconds` is on the clock the platform reports presentation on
-    // (`platform::present_clock_ns`).
+    // (`platform::present_clock_ns`), or `0.0` when reported synchronously right at present
+    // completion (Vulkan `wait_for_present`). Guard against mismatched clock domains so
+    // `DISPLAY_VBLANK` never saturates to `0` and disables the display lock.
     let boot_now = boot_time().elapsed().as_nanos() as u64;
-    let media_now = crate::platform::present_clock_ns();
-    let shown = (media_seconds * 1e9) as u64;
-    let at = boot_now.saturating_sub(media_now.saturating_sub(shown));
-    let previous = DISPLAY_VBLANK.swap(at, Ordering::Relaxed);
+    let at = if media_seconds > 0.0 {
+        let media_now = crate::platform::present_clock_ns();
+        let shown = (media_seconds * 1e9) as u64;
+        let delta = media_now.saturating_sub(shown);
+        if delta <= 500_000_000 {
+            boot_now.saturating_sub(delta)
+        } else {
+            boot_now
+        }
+    } else {
+        boot_now
+    };
+    let previous = LAST_PRESENT_NS.swap(at, Ordering::Relaxed);
+    let gap = at.saturating_sub(previous);
     // The refresh period. Gaps between shown frames are whole refreshes (frames show only at
     // vertical blanks); a single gap is jittery (when the report arrives, not when the blank
     // was), so: a coarse period from the low quartile of recent gaps, then the precise one as
@@ -468,13 +491,13 @@ pub fn note_presented(media_seconds: f64) {
     static HISTORY: std::sync::Mutex<History> = std::sync::Mutex::new(History {
         shown: std::collections::VecDeque::new(),
     });
-    let gap = at.saturating_sub(previous);
     if previous == 0 || gap > 100_000_000 {
         // The first frame, or after a pause: start over.
         if let Ok(mut h) = HISTORY.lock() {
             h.shown.clear();
             h.shown.push_back(at);
         }
+        DISPLAY_VBLANK.store(at, Ordering::Relaxed);
         return;
     }
     let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,34 +527,37 @@ pub fn note_presented(media_seconds: f64) {
         .copied()
         .filter(|g| (min_gap..=50_000_000).contains(g))
         .collect();
-    if usable.len() < 16 {
-        return;
+    if usable.len() >= 16 {
+        usable.sort_unstable();
+        // With the monitor's nominal rate known, count every gap in whole refreshes against that
+        // period: a 33 ms or 50 ms gap is two or three missed refreshes, not a 30/20 Hz display.
+        // Without it, use the low quartile (frames dropped shouldn't redefine the refresh rate).
+        let coarse = if nominal > 0 {
+            nominal
+        } else {
+            usable[usable.len() / 4].max(4_000_000)
+        };
+        let refreshes: u64 = gaps
+            .iter()
+            .map(|&g| ((g + coarse / 2) / coarse).max(0))
+            .sum();
+        let span = h.shown.back().copied().unwrap_or(0) - h.shown.front().copied().unwrap_or(0);
+        let period = if refreshes >= 16 { span / refreshes } else { coarse };
+        // Refine with the presentation timestamps only when the result stays very close to the
+        // monitor's nominal period (wake-up jitter or a long pause must not pull the lock rate
+        // below the display's true rate and cause periodic 32 ms slips).
+        let tolerance = if nominal > 0 { 400 } else { 50 };
+        let period = if period.abs_diff(coarse) * tolerance < coarse {
+            period
+        } else {
+            coarse
+        };
+        DISPLAY_PERIOD.store(period, Ordering::Relaxed);
     }
-    usable.sort_unstable();
-    // With the monitor's nominal rate known, count every gap in whole refreshes against that
-    // period: a 33 ms or 50 ms gap is two or three missed refreshes, not a 30/20 Hz display.
-    // Without it, use the low quartile (frames dropped shouldn't redefine the refresh rate).
-    let coarse = if nominal > 0 {
-        nominal
-    } else {
-        usable[usable.len() / 4].max(4_000_000)
-    };
-    let refreshes: u64 = gaps
-        .iter()
-        .map(|&g| ((g + coarse / 2) / coarse).max(0))
-        .sum();
-    let span = h.shown.back().copied().unwrap_or(0) - h.shown.front().copied().unwrap_or(0);
-    let period = if refreshes >= 16 { span / refreshes } else { coarse };
-    // Refine with the presentation timestamps only when the result stays very close to the
-    // monitor's nominal period (wake-up jitter or a long pause must not pull the lock rate
-    // below the display's true rate and cause periodic 32 ms slips).
-    let tolerance = if nominal > 0 { 400 } else { 50 };
-    let period = if period.abs_diff(coarse) * tolerance < coarse {
-        period
-    } else {
-        coarse
-    };
-    DISPLAY_PERIOD.store(period, Ordering::Relaxed);
+    let period = DISPLAY_PERIOD.load(Ordering::Relaxed);
+    let prev_anchor = DISPLAY_VBLANK.load(Ordering::Relaxed);
+    let anchor = smooth_vblank_anchor(prev_anchor, at, period);
+    DISPLAY_VBLANK.store(anchor, Ordering::Relaxed);
 }
 
 /// Recent measured frame render/GPU duration (ns) for just-in-time vblank pacing.
@@ -566,7 +592,7 @@ pub fn note_render_time(ns: u64) {
 /// game's own clock.
 /// Whether `frame` is within 3% of the refreshes it would take (`locked`):
 /// the drift the grid below absorbs without slipping a refresh. 3% admits
-/// 120 on a 59.94005 Hz display (119.8801) and 60 on 59.94 alike.
+/// 60 FPS on a 59.94005 Hz display alike.
 fn locked_frame_fits(locked: u64, frame: u64) -> bool {
     locked.abs_diff(frame) * 1000 <= frame * 30
 }
@@ -607,45 +633,29 @@ fn locked_next(
     (target, wanted)
 }
 
-fn display_lock(now: u64, fps: u32) -> Option<(u64, u64, u64)> {
-    if !VSYNC.load(Ordering::Relaxed) || fps == 0 {
+fn display_lock(now: u64) -> Option<(u64, u64, u64)> {
+    if !VSYNC.load(Ordering::Relaxed) {
         return None;
     }
-    let (vblank, refresh) = (
+    let (vblank, last_present, refresh) = (
         DISPLAY_VBLANK.load(Ordering::Relaxed),
+        LAST_PRESENT_NS.load(Ordering::Relaxed),
         DISPLAY_PERIOD.load(Ordering::Relaxed),
     );
-    if refresh == 0 || vblank == 0 || now.saturating_sub(vblank) > 250_000_000 {
+    if refresh == 0 || vblank == 0 || last_present == 0 || now.saturating_sub(last_present) > 250_000_000 {
         return None;
     }
-    let frame = 1_000_000_000 / u64::from(fps);
-    // The display refresh a whole number of frames per refresh (120 on 60 Hz):
-    // pace at the game's rate on the refresh grid, subdividing the refresh,
-    // instead of rounding the frame up to a whole refresh (which capped 120
-    // at the display's 60 and made the lock never engage). Round to the nearest
-    // whole number: ceil() turns 2x8.333 ms into 3 when the refresh period is one
-    // nanosecond over 16.666 ms, making the lock flap between modes every frame.
-    let per_refresh = ((refresh + frame / 2) / frame.max(1)).max(1);
-    // (grid quantum per frame, ideal step per frame)
-    let (quantum, ideal) = if per_refresh > 1 && frame * per_refresh == refresh {
-        (frame, frame)
-    } else if per_refresh > 1
-        && refresh.abs_diff(frame * per_refresh) * 1000 <= refresh * 9
-        && refresh.abs_diff(frame * per_refresh) * 1000 <= frame * 9
-    {
-        (frame, frame)
+    let frame = divax_engine::clock::FRAME_PERIOD_NS;
+    let refreshes = ((frame + refresh / 2) / refresh).max(1);
+    let locked = refreshes * refresh;
+    let (quantum, ideal) = if locked_frame_fits(locked, frame) {
+        (locked, locked)
+    } else if frame > refresh {
+        // No whole number of refreshes fits (e.g. 75/90/144/165 Hz), so snap each
+        // 60 FPS frame to the nearest refresh.
+        (refresh, frame)
     } else {
-        let refreshes = ((frame + refresh / 2) / refresh).max(1);
-        let locked = refreshes * refresh;
-        if locked_frame_fits(locked, frame) {
-            (locked, locked)
-        } else if frame > refresh {
-            // No whole number of refreshes fits, but frames are slower than
-            // refreshes: snap each frame to its nearest refresh (above).
-            (refresh, frame)
-        } else {
-            return None;
-        }
+        return None;
     };
     let locked = quantum;
     static JIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -664,7 +674,7 @@ fn display_lock(now: u64, fps: u32) -> Option<(u64, u64, u64)> {
         500_000
     };
     let vpf = u64::from(vblanks_per_frame());
-    Some((locked / vpf, vblank + after_vblank, ideal / vpf))
+    Some((locked, vblank + after_vblank, ideal / vpf))
 }
 
 /// The first point of the grid `anchor + k * period` at or after `t`.
@@ -726,49 +736,36 @@ static MOVIE_SLOT: AtomicU64 = AtomicU64::new(0);
 /// One movie picture: two Vita vblanks.
 const MOVIE_PICTURE_NS: u64 = 33_366_667;
 
-/// Frames per movie picture at `fps`, and the gap between the ones after the first.
-fn movie_frames(fps: u32) -> (u64, u64) {
-    let frames = ((u64::from(fps) * MOVIE_PICTURE_NS + 500_000_000) / 1_000_000_000).max(2);
-    (frames, 15_000_000 / (frames - 1))
-}
+/// Fixed 60 FPS movie pacing: two frames per 29.97 fps picture, spaced `16.0 ms` and `17.37 ms`
+/// apart (clearing the guest's `16.667 ms` threshold on both sides by ~0.7 ms without slipping
+/// past two 120 Hz display refreshes like `18.37 ms` did).
+const MOVIE_SLOTS_60: u64 = 2;
+const MOVIE_SHORT_NS: u64 = 16_000_000;
 
 /// Frame pacing while a movie plays (the game has just queued a frame for display).
 ///
 /// The game's movie player has no clock of its own: every frame it takes the next picture, unless
 /// that frame began less than 16.667 ms (in whole microseconds, via `sceKernelGetProcessTimeWide`)
-/// after the previous one. The game's own 30 fps always passes, giving the 29.97 fps movies one
-/// picture per frame. At 60 fps the frames are 16.68 ms apart, so whether a picture is taken
-/// depends on ±0.2 ms of jitter: half at random, which stutters; above 60 never, so the movie
-/// stops.
-///
-/// So each movie picture (two Vita vblanks, 33.37 ms) gets the frames the target rate gives it,
-/// laid out so that only the first is more than 16.667 ms after the frame before: the rest follow
-/// at a fixed `16 ms / (frames - 1)` apart, and the gap back to the next picture's first frame is
-/// 17.37 ms. Both sides clear the threshold by ~0.7 ms; the average rate, and so the game's speed,
-/// stay those of the target.
+/// after the previous one. At fixed 60 FPS, each movie picture (two Vita vblanks, 33.37 ms) gets
+/// two slots laid out at `16.0 ms` and `17.37 ms` apart so both sides clear the threshold cleanly.
 pub(crate) fn align_movie_frame() {
     mark_frame_thread();
     let now = boot_time().elapsed().as_nanos() as u64;
-    // Always align on the fixed 60 Hz slot grid (two slots per 29.97 fps picture):
-    // the slots are 15 ms and 18.4 ms apart, either side of the guest's own 16.667 ms
-    // picture threshold, so movies stay locked in sync without stutter or drift.
-    let fps = divax_engine::clock::TARGET_FPS;
-    if !crate::video::movie_playing(now) {
+    if !standalone_movie_playing(now) {
         MOVIE_PICTURE.store(0, Ordering::Relaxed);
         return;
     }
     frame_thread_priority();
     let picture = MOVIE_PICTURE_NS;
-    let (frames, short) = movie_frames(fps);
     let (start, slot) = match (
         MOVIE_PICTURE.load(Ordering::Relaxed),
         MOVIE_SLOT.load(Ordering::Relaxed),
     ) {
         (0, _) => (now, 0),
-        (start, slot) if slot + 1 >= frames => (start + picture, 0),
+        (start, slot) if slot + 1 >= MOVIE_SLOTS_60 => (start + picture, 0),
         (start, slot) => (start, slot + 1),
     };
-    let target = start + slot * short;
+    let target = start + slot * MOVIE_SHORT_NS;
     // Far behind (a load, a hitch): start counting again from here.
     let (start, slot, target) = if now > target + picture / 2 {
         (now, 0, now)
@@ -855,7 +852,7 @@ pub(crate) fn wait_vblank(count: u32) {
     // requests e.g. 4 vblanks during a menu or transition.
     let count = count_u64.min(u64::from(vblanks_per_frame()));
     VBLANKS_SINCE_FRAME.fetch_add(count as u32, Ordering::Relaxed);
-    let lock = display_lock(now, fps);
+    let lock = display_lock(now);
     static LOCKED: AtomicBool = AtomicBool::new(false);
     if LOCKED.swap(lock.is_some(), Ordering::Relaxed) != lock.is_some() {
         match lock {
@@ -867,9 +864,10 @@ pub(crate) fn wait_vblank(count: u32) {
         }
     }
     let period = divax_engine::clock::VBLANK_PERIOD_NS;
-    // While playing a movie, skip vblank sleeps: `align_movie_frame` spaces the
+    let movie = standalone_movie_playing(now);
+    // While playing a standalone movie, skip vblank sleeps: `align_movie_frame` spaces the
     // pictures on its own deterministic 60 Hz grid.
-    let target = if crate::video::movie_playing(now) {
+    let target = if movie {
         THREAD_LAST_VBLANK_TICK.with(|t| t.set(0));
         THREAD_LOCKED_TARGET.with(|t| t.set(0));
         THREAD_LOCKED_IDEAL.with(|t| t.set(0));
@@ -877,15 +875,17 @@ pub(crate) fn wait_vblank(count: u32) {
     } else if let Some((grid, anchor, step)) = lock {
         // On the display's grid: the ideal target advances from the last one,
         // then snaps to the nearest grid point (see `locked_next`). Rounding
-        // to the grid absorbs the small error of the measured period, so the
-        // frames never slip a refresh.
+        // to the full refresh grid for normal 2-vblank frames avoids snapping
+        // onto fake 8.33 ms half-frames when presentation wakeups jitter.
         THREAD_LAST_VBLANK_TICK.with(|t| t.set(0));
+        let vpf = u64::from(vblanks_per_frame());
+        let snap_grid = if count >= vpf { grid } else { (grid / vpf).max(1) };
         let (target, ideal) = locked_next(
             THREAD_LOCKED_TARGET.with(|t| t.get()),
             THREAD_LOCKED_IDEAL.with(|t| t.get()),
             count,
             step,
-            grid,
+            snap_grid,
             anchor,
             now,
         );
@@ -901,7 +901,7 @@ pub(crate) fn wait_vblank(count: u32) {
         THREAD_LAST_VBLANK_TICK.with(|t| t.set(target_tick));
         target_tick * period
     };
-    let on_own_clock = !crate::video::movie_playing(now) && lock.is_none();
+    let on_own_clock = !movie && lock.is_none();
     if target > now {
         sleep_until(now, target);
     }
@@ -915,11 +915,12 @@ pub(crate) fn wait_vblank(count: u32) {
         static RETURNED: AtomicU64 = AtomicU64::new(0);
         let work = now.saturating_sub(RETURNED.swap(back, Ordering::Relaxed));
         eprintln!(
-            "[vblank] t={:.4} work={:.2} late={:.2} movie={}",
+            "[vblank] t={:.4} work={:.2} late={:.2} movie={} song={}",
             back as f64 / 1e9,
             work as f64 / 1e6,
             back.saturating_sub(target) as f64 / 1e6,
-            u8::from(crate::video::movie_playing(now))
+            u8::from(movie),
+            u8::from(divax_rt::system::song_playing()),
         );
     }
 }
@@ -935,7 +936,7 @@ pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
         if prev_ns != 0 && now_ns > prev_ns {
             let dt = now_ns - prev_ns;
             if (1_000_000..=250_000_000).contains(&dt) {
-                let fps = (1_000_000_000.0 / dt as f64).clamp(1.0, 120.0) as f32;
+                let fps = (1_000_000_000.0 / dt as f64).clamp(1.0, 90.0) as f32;
                 MEASURED_FPS_BITS.store(fps.to_bits(), Ordering::Relaxed);
             }
         }
@@ -1179,21 +1180,33 @@ mod press_tests {
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn refresh_rate_scales_with_target_fps() {
+    fn fixed_60_fps_reports_two_vblank_refresh_rate() {
         let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let expected = 60.0 * f32::from(vblanks_per_frame() as u16);
-        // Pure fixed 60 FPS everywhere: menus, selections, characters, videos, and songs.
         for song in [false, true] {
             divax_rt::system::set_force_song_fps(song);
-            for requested in [0u32, 30, 60, 120, 180] {
-                set_target_fps(requested);
-                assert_eq!(target_fps(), 60);
-                assert_eq!(game_frame_rate(), 60.0);
-                assert!((refresh_rate_hz() - expected).abs() < 1e-4);
-            }
+            assert_eq!(target_fps(), 60);
+            assert_eq!(effective_fps(0), 60);
+            assert_eq!(game_frame_rate(), 60.0);
+            assert!((refresh_rate_hz() - expected).abs() < 1e-4);
         }
         divax_rt::system::set_force_song_fps(false);
-        set_target_fps(60);
+    }
+
+    #[test]
+    fn note_presented_handles_zero_and_mismatched_clocks() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DISPLAY_VBLANK.store(0, Ordering::Relaxed);
+        LAST_PRESENT_NS.store(0, Ordering::Relaxed);
+        note_presented(0.0);
+        let v0 = DISPLAY_VBLANK.load(Ordering::Relaxed);
+        assert!(v0 > 0, "zero timestamp must stamp current boot time");
+        // A mismatched clock (far from `present_clock_ns`) must never saturate to 0.
+        note_presented(5.0);
+        let v1 = DISPLAY_VBLANK.load(Ordering::Relaxed);
+        assert!(v1 >= v0, "mismatched clock must not saturate DISPLAY_VBLANK to 0");
+        DISPLAY_VBLANK.store(0, Ordering::Relaxed);
+        LAST_PRESENT_NS.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -1238,54 +1251,83 @@ mod press_tests {
     fn display_lock_needs_vsync_and_a_fitting_rate() {
         let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let vpf = u64::from(vblanks_per_frame());
+        let frame = divax_engine::clock::FRAME_PERIOD_NS;
         let now = boot_time().elapsed().as_nanos() as u64 + 1_000_000;
         RENDER_NS.store(0, Ordering::Relaxed);
         DISPLAY_VBLANK.store(now - 1_000_000, Ordering::Relaxed);
+        LAST_PRESENT_NS.store(now - 1_000_000, Ordering::Relaxed);
         DISPLAY_PERIOD.store(16_683_333, Ordering::Relaxed); // 59.94 Hz
         set_vsync(false);
-        assert_eq!(display_lock(now, 60), None);
+        assert_eq!(display_lock(now), None);
         set_vsync(true);
         // 60 fps on 59.94 Hz: one refresh a frame.
-        let (period, anchor, step) = display_lock(now, 60).expect("locked");
-        assert_eq!(period, 16_683_333 / vpf);
+        let (period, anchor, step) = display_lock(now).expect("locked");
+        assert_eq!(period, 16_683_333);
         assert_eq!(step, 16_683_333 / vpf);
         assert_eq!(anchor, now - 1_000_000 + 500_000);
         // Fast frame (~3 ms) shifts JIT anchor closer to next vblank while respecting [0.5 ms, 75%].
         note_render_time(3_000_000);
-        let (_, jit_anchor, _) = display_lock(now, 60).expect("jit locked");
+        let (_, jit_anchor, _) = display_lock(now).expect("jit locked");
         let offset = jit_anchor - (now - 1_000_000);
-        assert!(
-            offset >= 500_000,
-            "unexpected jit offset: {offset}"
-        );
+        assert!(offset >= 500_000, "unexpected jit offset: {offset}");
         RENDER_NS.store(0, Ordering::Relaxed);
-        // A 120 Hz display locks 120 (and 60) exactly; on 59.94 Hz 120 does not
-        // fit a whole number of refreshes, so it paces on the game's own clock.
+        // 60 fps on 60 Hz: one refresh a frame.
+        DISPLAY_PERIOD.store(16_666_667, Ordering::Relaxed);
+        assert_eq!(display_lock(now).map(|l| l.0), Some(16_666_667));
+        // 60 fps on 120 Hz: two refreshes a frame.
         DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
-        assert_eq!(display_lock(now, 120).map(|l| l.0), Some(8_333_333 / vpf));
-        // A rate slower than the refresh that fits no whole number of
-        // refreshes locks on the refresh grid itself: 90 fps on 120 Hz
-        // frames land 1 or 2 refreshes apart, averaging the exact rate.
-        let (grid, _, step) = display_lock(now, 90).expect("refresh-grid locked");
-        assert_eq!(grid, 8_333_333 / vpf);
-        assert_eq!(step, 11_111_111 / vpf);
-        // 60 fps on 144 Hz: grid is the refresh, step the exact frame.
+        assert_eq!(display_lock(now).map(|l| l.0), Some(16_666_666));
+        // 60 fps on 144 Hz: grid is the refresh, step the exact 60 FPS frame.
         DISPLAY_PERIOD.store(6_944_444, Ordering::Relaxed);
-        let (grid, _, step) = display_lock(now, 60).expect("refresh-grid locked");
-        assert_eq!(grid, 6_944_444 / vpf);
-        assert_eq!(step, 16_666_666 / vpf);
-        // Faster than the refresh with no exact subdivision (120 on 90 Hz)
-        // still paces on the game's own clock.
+        let (grid, _, step) = display_lock(now).expect("refresh-grid locked");
+        assert_eq!(grid, 6_944_444);
+        assert_eq!(step, frame / vpf);
+        // 60 fps on 90 Hz: grid is the refresh, step the exact 60 FPS frame.
         DISPLAY_PERIOD.store(11_111_111, Ordering::Relaxed);
-        assert_eq!(display_lock(now, 120), None);
-        // 60 fps on 120 Hz: two refreshes a frame (the whole frame period).
-        DISPLAY_PERIOD.store(8_333_333, Ordering::Relaxed);
-        assert_eq!(display_lock(now, 60).map(|l| l.0), Some(16_666_666 / vpf));
+        let (grid, _, step) = display_lock(now).expect("90Hz grid locked");
+        assert_eq!(grid, 11_111_111);
+        assert_eq!(step, frame / vpf);
         // A stale clock does not lock.
-        assert_eq!(display_lock(now + 300_000_000, 60), None);
+        assert_eq!(display_lock(now + 300_000_000), None);
         set_vsync(false);
         DISPLAY_PERIOD.store(0, Ordering::Relaxed);
         DISPLAY_OS_HZ_BITS.store(0, Ordering::Relaxed);
+        LAST_PRESENT_NS.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn pll_anchor_filters_present_jitter() {
+        let period = 16_666_667u64;
+        let base = 1_000_000_000u64;
+        let mut anchor = base;
+        for i in 1..=64u64 {
+            let true_tick = base + i * period;
+            let jitter: i64 = if i % 2 == 0 { 4_000_000 } else { -4_000_000 };
+            let sample = (true_tick as i64 + jitter) as u64;
+            anchor = smooth_vblank_anchor(anchor, sample, period);
+            let phase_err = (anchor as i128 - grid_nearest(anchor, base, period) as i128).abs();
+            assert!(
+                phase_err < 500_000,
+                "anchor drifted {phase_err} ns off true grid at sample {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_lock_uses_full_refresh_grid() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = boot_time().elapsed().as_nanos() as u64 + 1_000_000;
+        RENDER_NS.store(0, Ordering::Relaxed);
+        DISPLAY_VBLANK.store(now - 1_000_000, Ordering::Relaxed);
+        LAST_PRESENT_NS.store(now - 1_000_000, Ordering::Relaxed);
+        DISPLAY_PERIOD.store(16_666_667, Ordering::Relaxed);
+        set_vsync(true);
+        let (grid, _, step) = display_lock(now).expect("60 Hz lock");
+        assert_eq!(grid, 16_666_667);
+        assert_eq!(step, 16_666_667 / 2);
+        set_vsync(false);
+        DISPLAY_PERIOD.store(0, Ordering::Relaxed);
+        LAST_PRESENT_NS.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -1324,7 +1366,7 @@ mod movie_pacing_tests {
     #[test]
     fn movie_frames_open_the_player_gate_once_per_picture() {
         const GATE: u64 = 16_667_000;
-        let (frames, short) = movie_frames(60);
+        let (frames, short) = (MOVIE_SLOTS_60, MOVIE_SHORT_NS);
         assert_eq!(frames, 2, "60 fps");
         let long = MOVIE_PICTURE_NS - (frames - 1) * short;
         assert!(long > GATE + 600_000, "60 fps: first gap {long}");

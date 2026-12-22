@@ -1405,6 +1405,10 @@ pub struct Renderer {
     /// so dynamic resolution changes never stall on `vkCreateImage` / `vkAllocateMemory`.
     rt_pool: HashMap<(vk::Format, u32, u32, u32), Vec<Tex>>,
     rt_pool_bytes: usize,
+    /// Small LRU cache and reusable image pool for transient YUV video frames so they never churn
+    /// the 64 MiB Vulkan heap or evict real 3D game textures.
+    yuv_cache: Vec<((u64, Texture), Tex)>,
+    yuv_pool: Vec<(vk::ImageUsageFlags, Tex)>,
     surfaces: BTreeMap<u32, Target>,
     /// Surfaces drawn at the previous render scale: each is redrawn into its new size the first
     /// time the game draws to or samples it, so a layer the game draws only when it changes
@@ -2333,6 +2337,8 @@ impl Renderer {
             depths: HashMap::default(),
             rt_pool: HashMap::default(),
             rt_pool_bytes: 0,
+            yuv_cache: Vec::new(),
+            yuv_pool: Vec::new(),
             surfaces: BTreeMap::new(),
             rescaled: BTreeMap::new(),
             arenas,
@@ -3039,6 +3045,13 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
+        if let Some(pos) = self.yuv_cache.iter().position(|(k, _)| k == &(hash, *t)) {
+            let entry = self.yuv_cache.remove(pos);
+            let tex = entry.1.clone();
+            self.yuv_cache.push(entry);
+            self.hold(tex.clone());
+            return Ok(tex);
+        }
         if let Some(frame) = divax_engine::video_frames::frame(hash) {
             let s = &frame.surface;
             let picture_typed = (t.format >> 24) == texture::YUV420P2
@@ -3357,6 +3370,36 @@ impl Renderer {
         Ok((luma, chroma))
     }
 
+    /// Allocate or reuse a transient video plane / YUV conversion image from `yuv_pool`
+    /// without stalling on `vkCreateImage` / `vkAllocateMemory`.
+    fn alloc_yuv_image(
+        &mut self,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Tex, String> {
+        if let Some((_, tex)) = self.yuv_pool.iter().find(|(u, t)| {
+            *u == usage
+                && t.format == format
+                && t.width == width
+                && t.height == height
+                && Rc::strong_count(t) == 1
+        }) {
+            return Ok(tex.clone());
+        }
+        let tex = self.image(format, width, height, usage, false)?;
+        if self.yuv_pool.len() >= 24 {
+            if let Some(idx) = self.yuv_pool.iter().position(|(_, t)| Rc::strong_count(t) == 1) {
+                self.yuv_pool.remove(idx);
+            }
+        }
+        if self.yuv_pool.len() < 24 {
+            self.yuv_pool.push((usage, tex.clone()));
+        }
+        Ok(tex)
+    }
+
     /// Convert an NV12 (`YUV420P2`) or I420 (`YUV420P3`) texture to RGBA8 on the GPU: the
     /// planes go up untouched and one full-screen pass does the colour conversion, so a video
     /// frame never takes a CPU pass over its pixels.
@@ -3392,8 +3435,8 @@ impl Renderer {
         }
         let (cw, ch) = (w / 2, h_aligned / 2);
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let luma = self.image(vk::Format::R8_UNORM, w, h_aligned, usage, false)?;
-        let first = self.image(
+        let luma = self.alloc_yuv_image(vk::Format::R8_UNORM, w, h_aligned, usage)?;
+        let first = self.alloc_yuv_image(
             if two {
                 vk::Format::R8G8_UNORM
             } else {
@@ -3402,13 +3445,17 @@ impl Renderer {
             cw,
             ch,
             usage,
-            false,
         )?;
         let second = if two {
             None
         } else {
-            Some(self.image(vk::Format::R8_UNORM, cw, ch, usage, false)?)
+            Some(self.alloc_yuv_image(vk::Format::R8_UNORM, cw, ch, usage)?)
         };
+        self.hold(luma.clone());
+        self.hold(first.clone());
+        if let Some(s) = &second {
+            self.hold(s.clone());
+        }
         static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if SAID.set(()).is_ok() {
             eprintln!(
@@ -3508,13 +3555,13 @@ impl Renderer {
         if let Some(family) = foreign {
             ownership(cx, self.commands(), &[luma, first], family, true);
         }
-        let out = self.image(
+        let out = self.alloc_yuv_image(
             vk::Format::R8G8B8A8_UNORM,
             w,
             h,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            false,
         )?;
+        self.hold(out.clone());
         let three = second.is_some();
         let model = u8::from((t.format >> 13) & 1 != 0);
         let variant = model + if three { 2 } else { 0 };
@@ -3655,7 +3702,13 @@ impl Renderer {
         if let Some(family) = foreign {
             ownership(cx, self.commands(), &[luma, first], family, false);
         }
-        self.cache_texture(key, out.clone(), now, size as usize);
+        if let Some(pos) = self.yuv_cache.iter().position(|(k, _)| k == &key) {
+            self.yuv_cache.remove(pos);
+        } else if self.yuv_cache.len() >= 8 {
+            self.yuv_cache.remove(0);
+        }
+        self.yuv_cache.push((key, out.clone()));
+        let _ = (now, size);
         Ok(out)
     }
 
@@ -7125,6 +7178,8 @@ impl Drop for Renderer {
         }
         self.surfaces.clear();
         self.textures.clear();
+        self.yuv_cache.clear();
+        self.yuv_pool.clear();
         self.copies.clear();
         self.depths.clear();
         // SAFETY: nothing uses these any more.

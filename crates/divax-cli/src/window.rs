@@ -464,7 +464,7 @@ impl ApplicationHandler<Event> for App {
                     self.pace += (step - self.pace) * 0.1;
                     // With `DIVAX_LOG_FPS`: every frame that came more than 1.6 frames after the
                     // one before (a hitch you can see), with what drawing it cost.
-                    if self.log_fps && step > 1.6 * self.pace.max(1.0 / 120.0) && step > 0.024 {
+                    if self.log_fps && step > 1.6 * self.pace.max(1.0 / 60.0) && step > 0.024 {
                         let waits = divax_gpu::last_waits().map_or(String::new(), |(gpu, image)| {
                             format!(", of which {gpu:.1} ms waiting for the GPU and {image:.1} ms for an image")
                         });
@@ -1070,7 +1070,7 @@ pub fn render_gpu(
             reset_pending = false;
         }
         // Frames that came while the last was drawn and shown (the display holds presents to its
-        // rate; a song may run at 120 or 240) are drawn too, not shown: the game draws some
+        // fixed 60 Hz rate) are drawn too, not shown: the game draws some
         // layers only when they change, and a frame left out lost them (a flickering header, a
         // white background). Only the newest is presented. Far behind, the oldest go undrawn.
         let mut behind = Vec::new();
@@ -1302,8 +1302,7 @@ pub fn render_gpu(
         // adapts in every scene of every supported game. It holds a 60 FPS target by lowering
         // the internal scale while the measured work or the actual interval between frames
         // stays over budget, and climbs back once the higher scale has headroom.
-        let movie = divax_boot::video::playing();
-        let in_song = divax_rt::system::song_playing() && !movie;
+        let in_song = divax_rt::system::song_playing();
         if !options.dynamic_resolution {
             if renderer.scale_q() != ceiling_q {
                 eprintln!(

@@ -26,9 +26,6 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct GraphicsSettings {
-    /// Fixed 60 FPS target across all supported titles and phases (menus, selections,
-    /// characters, loading, movies, and songs).
-    pub target_fps: u32,
     pub vsync: bool,
     /// Fill the shader cache while installing (install stage 7).
     pub shader_precompile: bool,
@@ -60,7 +57,6 @@ impl GraphicsSettings {
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
-            target_fps: 60,
             vsync: true,
             shader_precompile: true,
             anisotropy: true,
@@ -220,12 +216,7 @@ impl Settings {
     /// Read settings, falling back to defaults when the file does not exist yet.
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
-            Ok(text) => {
-                let mut settings: Self = toml::from_str(&text)?;
-                // Target FPS is locked strictly to 60 FPS across all games.
-                settings.graphics.target_fps = 60;
-                Ok(settings)
-            }
+            Ok(text) => Ok(toml::from_str(&text)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(SettingsError::Io {
                 path: path.display().to_string(),
@@ -270,7 +261,7 @@ mod tests {
     #[test]
     fn defaults_are_sane() {
         let settings = Settings::default();
-        assert_eq!(settings.graphics.target_fps, 60);
+        assert!(settings.graphics.vsync);
         assert!(settings.graphics.shader_precompile);
         assert!(settings.saves.verify_on_restore);
     }
@@ -296,17 +287,19 @@ mod tests {
 
     #[test]
     fn partial_file_keeps_defaults_for_missing_keys() {
-        let parsed: Settings = toml::from_str("[graphics]\ntarget-fps = 30\n").expect("parse");
-        assert_eq!(parsed.graphics.target_fps, 30);
-        assert!(parsed.graphics.vsync);
+        let parsed: Settings = toml::from_str("[graphics]\nvsync = false\n").expect("parse");
+        assert!(!parsed.graphics.vsync);
+        assert!(parsed.graphics.shader_precompile);
     }
 
     #[test]
-    fn legacy_low_end_and_fsr_keys_are_ignored_cleanly() {
+    fn legacy_fps_and_upscaler_keys_are_ignored_cleanly() {
         let parsed: Settings =
             toml::from_str("[graphics]\nlow-end = true\nfsr = true\ntarget-fps = 120\n")
                 .expect("parse");
-        assert_eq!(parsed.graphics.target_fps, 120);
+        assert!(parsed.graphics.vsync);
+        let parsed_30: Settings = toml::from_str("[graphics]\ntarget-fps = 30\n").expect("parse");
+        assert!(parsed_30.graphics.vsync);
     }
 
     #[test]
@@ -316,11 +309,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
 
         let mut settings = Settings::default();
-        settings.graphics.target_fps = 120;
+        settings.graphics.vsync = false;
         settings.save(&path).expect("save");
         let loaded = Settings::load(&path).expect("load");
-        assert_eq!(loaded.graphics.target_fps, 60);
-        settings.graphics.target_fps = 60;
         assert_eq!(loaded, settings);
         assert!(!path.with_extension("toml.tmp").exists());
 

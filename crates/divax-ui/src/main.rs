@@ -746,7 +746,6 @@ fn load_settings_into(ui: &MainWindow, s: &Settings) {
 
 fn store_settings_from(ui: &MainWindow, s: &mut Settings) {
     let g = &mut s.graphics;
-    g.target_fps = 60;
     g.vsync = ui.get_vsync();
     g.fps_overlay = ui.get_fps_overlay();
     g.resolution = match ui.get_resolution_choice() {

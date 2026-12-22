@@ -336,7 +336,9 @@ impl WindowLayer {
         SHOWN_AFTER.store(now.saturating_sub(encoded) / 1000, Ordering::Relaxed);
         screen_stats(now);
         if let Some(hook) = PRESENTED.get() {
-            hook(now as f64 / 1e9);
+            // `shown` fires right after `wait_for_present` returns, so pass `0.0` to let the
+            // pacing layer stamp the exact current boot-clock instant without cross-clock drift.
+            hook(0.0);
         }
     }
 }

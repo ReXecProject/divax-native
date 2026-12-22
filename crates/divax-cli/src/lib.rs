@@ -577,7 +577,8 @@ fn doctor() -> ExitCode {
     );
     println!(
         "  song frame rate  {} fps, vsync {}",
-        settings.graphics.target_fps, settings.graphics.vsync
+        divax_engine::clock::TARGET_FPS,
+        settings.graphics.vsync
     );
     println!("  toolchain        {}", paths.components.display());
 
@@ -1527,7 +1528,6 @@ fn run_guest(args: &[String]) -> ExitCode {
     let paths = Paths::resolve();
     let saved = Settings::load(&paths.config).unwrap_or_default();
     let _ = options.fps;
-    divax_boot::devices::set_target_fps(60);
     let vsync = options
         .vsync
         .or_else(|| {
@@ -1642,7 +1642,6 @@ fn precache(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     };
     divax_boot::capture::keep_programs_in(dir.join("programs"));
-    divax_boot::devices::set_target_fps(60);
     let mut config = divax_boot::Config::from_env();
     config.app0 = options.app.or(config.app0);
     config.modules = options.modules.or(config.modules);

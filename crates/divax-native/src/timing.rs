@@ -88,10 +88,37 @@ pub unsafe fn g_81042d42(c: &mut Cpu, _: &mut GuestMemory) {
     set_time_scale(c);
 }
 
-/// Project DIVA X: read the raw engine delta multiplier (`0x8100_53b8`) from
-/// `*(u32*)0x814f_756c` (`+0x1c`, `+0x2c`, `+0x30`, `+0x34`).
-fn raw_delta_x(m: &GuestMemory) -> f32 {
-    let base = m.read_u32(0x814f_756c).unwrap_or(0);
+/// Real-time catch-up multiplier when the guest's catch-up flag is enabled (`base + 0x2c` in
+/// Diva X, `base + 0x18` in Diva F / F 2nd). Uses live `fps / den` instead of the stale `30.0`
+/// nominal FPS field so drops between 30 and 60 FPS compensate properly.
+fn catchup_mult(fps: f32, den: f32) -> f32 {
+    if den > 0.001 {
+        (fps / den).clamp(1.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Time-source ratio step replacing `getTimeScale() * (nominal_fps / measured_fps)` =
+/// `60.0 / measured_fps` (clamped so loading/F12 hitches never teleport animations).
+fn time_source_ratio_step(den: f32) -> Option<f32> {
+    if den < 0.001 {
+        None
+    } else {
+        Some((60.0 / den).clamp(0.25, 4.0))
+    }
+}
+
+/// Return address inside Diva X's `g_8120efde` AET updater where `s18` already came from
+/// `this->time_source_24->vtable[2]()` (scaled for 60 FPS).
+const DIVAX_AET_UPDATE_LR: u32 = 0x8120_f01d;
+
+fn divax_get_delta_unscaled(lr: u32, m: &GuestMemory, obj: u32) -> bool {
+    lr == DIVAX_AET_UPDATE_LR && m.read_u32(obj.wrapping_add(0x24)).unwrap_or(0) != 0
+}
+
+/// Read Diva X's raw engine delta multiplier from the timing struct at `base`.
+fn raw_delta_x_struct(m: &GuestMemory, base: u32, fps: f32) -> f32 {
     if base == 0 {
         return 0.0;
     }
@@ -99,11 +126,26 @@ fn raw_delta_x(m: &GuestMemory) -> f32 {
     if m.read_u8(base + 0x2c).unwrap_or(0) == 0 {
         return base_dt;
     }
-    let num = m.read_u32(base + 0x30).map(f32::from_bits).unwrap_or(0.0);
-    let den = m.read_u32(base + 0x34).map(f32::from_bits).unwrap_or(1.0);
-    let ratio = num / den;
-    let mult = if ratio >= 1.0 { ratio } else { 1.0 };
-    mult * base_dt
+    let den = m.read_u32(base + 0x34).map(f32::from_bits).unwrap_or(0.0);
+    catchup_mult(fps, den) * base_dt
+}
+
+/// Project DIVA X: read the raw engine delta multiplier (`0x8100_53b8`) from
+/// `*(u32*)0x814f_756c` (`+0x1c`, `+0x2c`, `+0x34`).
+fn raw_delta_x_at(m: &GuestMemory, fps: f32) -> f32 {
+    let base = m.read_u32(0x814f_756c).unwrap_or(0);
+    raw_delta_x_struct(m, base, fps)
+}
+
+/// Compute Diva X `getDelta()` (`0x8100_53b8`), skipping scaling for `g_8120efde` when its
+/// `time_source_24` already returned a 60 FPS-scaled step.
+fn divax_get_delta(m: &GuestMemory, base: u32, lr: u32, obj: u32, fps: f32) -> (f32, f32, bool) {
+    let raw = raw_delta_x_struct(m, base, fps);
+    if divax_get_delta_unscaled(lr, m, obj) {
+        (raw, raw, false)
+    } else {
+        (raw, raw * (30.0 / fps), true)
+    }
 }
 
 /// Project DIVA X: `getDelta()` (`0x8100_53b8`) scaled from its native 30 FPS step to the live
@@ -113,9 +155,11 @@ fn raw_delta_x(m: &GuestMemory) -> f32 {
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_810053b8(c: &mut Cpu, m: &mut GuestMemory) {
-    let raw = raw_delta_x(m);
-    let dt = raw * (30.0 / rate());
-    record_delta(&X_LAST_RAW, &X_LAST_SCALED, raw, dt);
+    let base = m.read_u32(0x814f_756c).unwrap_or(0);
+    let (raw, dt, record) = divax_get_delta(m, base, c.r[14], c.r[5], rate());
+    if record {
+        record_delta(&X_LAST_RAW, &X_LAST_SCALED, raw, dt);
+    }
     c.set_s(0, dt.to_bits());
 }
 
@@ -142,12 +186,13 @@ pub unsafe fn g_81005398(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_813dad04(c: &mut Cpu, m: &mut GuestMemory) {
     let this = c.r[0];
-    let mul = raw_delta_x(m);
+    let fps = rate();
+    let mul = raw_delta_x_at(m, fps);
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
+    let scale = 60.0 / fps;
     c.set_s(0, (mul * scale * field4).to_bits());
 }
 
@@ -158,18 +203,42 @@ pub unsafe fn g_813dad04(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_813dad30(c: &mut Cpu, m: &mut GuestMemory) {
     let this = c.r[0];
-    let mul = raw_delta_x(m);
+    let fps = rate();
+    let mul = raw_delta_x_at(m, fps);
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
+    let scale = 60.0 / fps;
     c.set_s(0, (mul * scale * field4).to_bits());
 }
 
+fn trace_divax_struct(m: &GuestMemory, base: u32, den: f32, step: f32, field4: f32, out: f32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DIVAX_TRACE_CLOCK").is_some()) {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else { return };
+    let now = std::time::Instant::now();
+    if last.is_some_and(|l| now.duration_since(l).as_millis() < 1000) {
+        return;
+    }
+    *last = Some(now);
+    let base_dt = m.read_u32(base + 0x1c).map(f32::from_bits).unwrap_or(0.0);
+    let pending = m.read_u32(base + 0x20).map(f32::from_bits).unwrap_or(0.0);
+    let catchup = m.read_u8(base + 0x2c).unwrap_or(0);
+    let num = m.read_u32(base + 0x30).map(f32::from_bits).unwrap_or(0.0);
+    eprintln!(
+        "[timing-x] base=0x{base:08x} dt={base_dt:.4} pending={pending:.4} catchup={catchup} num={num:.2} den={den:.2} step={step:.4} field4={field4:.4} out={out:.4} song={}",
+        u8::from(divax_rt::system::song_playing()),
+    );
+}
+
 /// Project DIVA X: `g_813dad50` returns `0.0` if `den < 0.001`, otherwise multiplies
-/// `getDelta() * getTimeScale() * *(f32*)(this + 4) * (num / den)`. Use the raw delta so it is
-/// not double-scaled by our `g_810053b8` hook.
+/// `getDelta() * getTimeScale() * *(f32*)(this + 4) * (num / den)`. Because `num` (`+0x30`)
+/// stays frozen at the Vita's `30.0` nominal FPS while `den` (`+0x34`) measures live FPS,
+/// `scale * (num / den)` simplifies to `60.0 / den` (clamped to `[0.25, 4.0]`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
@@ -181,19 +250,19 @@ pub unsafe fn g_813dad50(c: &mut Cpu, m: &mut GuestMemory) {
         return;
     }
     let den = m.read_u32(base + 0x34).map(f32::from_bits).unwrap_or(0.0);
-    if den < 0.001 {
+    let Some(step) = time_source_ratio_step(den) else {
         c.set_s(0, 0.0f32.to_bits());
         return;
-    }
+    };
     let this = c.r[0];
-    let mul = raw_delta_x(m);
+    let mul = raw_delta_x_struct(m, base, rate());
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
-    let num = m.read_u32(base + 0x30).map(f32::from_bits).unwrap_or(0.0);
-    c.set_s(0, (mul * scale * field4 * (num / den)).to_bits());
+    let out = mul * field4 * step;
+    trace_divax_struct(m, base, den, step, field4, out);
+    c.set_s(0, out.to_bits());
 }
 
 /// Project DIVA F 2nd: `Engine::getFps()` (`0x8100c53c`).
@@ -214,17 +283,14 @@ pub unsafe fn g_8100c54a(c: &mut Cpu, _: &mut GuestMemory) {
     set_time_scale(c);
 }
 
-/// Read a title's raw engine delta multiplier from its global timing struct (`+0xc`, `+0x18`, `+0x1c`, `+0x20`).
-fn raw_delta(m: &GuestMemory, base: u32) -> f32 {
+/// Read a title's raw engine delta multiplier from its global timing struct (`+0xc`, `+0x18`, `+0x20`).
+fn raw_delta_at(m: &GuestMemory, base: u32, fps: f32) -> f32 {
     let base_dt = m.read_u32(base + 0xc).map(f32::from_bits).unwrap_or(0.0);
     if m.read_u8(base + 0x18).unwrap_or(0) == 0 {
         return base_dt;
     }
-    let num = m.read_u32(base + 0x1c).map(f32::from_bits).unwrap_or(0.0);
-    let den = m.read_u32(base + 0x20).map(f32::from_bits).unwrap_or(1.0);
-    let ratio = num / den;
-    let mult = if ratio >= 1.0 { ratio } else { 1.0 };
-    mult * base_dt
+    let den = m.read_u32(base + 0x20).map(f32::from_bits).unwrap_or(0.0);
+    catchup_mult(fps, den) * base_dt
 }
 
 /// Project DIVA F 2nd: `getDelta()` (`0x8100_ae7a`) scaled from its native 30 FPS step to the
@@ -234,8 +300,9 @@ fn raw_delta(m: &GuestMemory, base: u32) -> f32 {
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_8100ae7a(c: &mut Cpu, m: &mut GuestMemory) {
-    let raw = raw_delta(m, 0x8178_7b18);
-    let dt = raw * (30.0 / rate());
+    let fps = rate();
+    let raw = raw_delta_at(m, 0x8178_7b18, fps);
+    let dt = raw * (30.0 / fps);
     record_delta(&F2_LAST_RAW, &F2_LAST_SCALED, raw, dt);
     c.set_s(0, dt.to_bits());
 }
@@ -260,12 +327,13 @@ pub unsafe fn g_8100c598(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_8158e31c(c: &mut Cpu, m: &mut GuestMemory) {
     let this = c.r[0];
-    let mul = raw_delta(m, 0x8178_7b18);
+    let fps = rate();
+    let mul = raw_delta_at(m, 0x8178_7b18, fps);
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
+    let scale = 60.0 / fps;
     c.set_s(0, (mul * scale * field4).to_bits());
 }
 
@@ -276,40 +344,39 @@ pub unsafe fn g_8158e31c(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_8158e368(c: &mut Cpu, m: &mut GuestMemory) {
     let this = c.r[0];
-    let mul = raw_delta(m, 0x8178_7b18);
+    let fps = rate();
+    let mul = raw_delta_at(m, 0x8178_7b18, fps);
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
+    let scale = 60.0 / fps;
     c.set_s(0, (mul * scale * field4).to_bits());
 }
 
 /// Project DIVA F 2nd: `g_8158e3a8` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4) *
-/// (g_8100c5e6() / g_8100ae6c())`. Use the raw delta so it is not double-scaled.
+/// (g_8100c5e6() / g_8100ae6c())`. Because `0x8178_7b18 + 0x1c` stays frozen at `30.0` while
+/// `+0x20` measures live FPS, `scale * (num / denom)` simplifies to `60.0 / denom` (clamped).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_8158e3a8(c: &mut Cpu, m: &mut GuestMemory) {
-    let this = c.r[0];
-    crate::guest::call(c, m, 0x8100_ae6c | 1, &[this]);
-    let denom = f32::from_bits(c.s(0));
-    if denom < 0.001 {
+    let denom = m
+        .read_u32(0x8178_7b18 + 0x20)
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let Some(step) = time_source_ratio_step(denom) else {
         c.set_s(0, 0.0f32.to_bits());
         return;
-    }
-    let mul = raw_delta(m, 0x8178_7b18);
+    };
+    let this = c.r[0];
+    let mul = raw_delta_at(m, 0x8178_7b18, rate());
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
-    crate::guest::call(c, m, 0x8100_c5e6 | 1, &[this]);
-    let num = f32::from_bits(c.s(0));
-    crate::guest::call(c, m, 0x8100_ae6c | 1, &[this]);
-    let denom = f32::from_bits(c.s(0));
-    c.set_s(0, (mul * scale * field4 * (num / denom)).to_bits());
+    c.set_s(0, (mul * field4 * step).to_bits());
 }
 
 /// Project DIVA f: `Engine::getFps()` (`0x810156a6`).
@@ -331,8 +398,8 @@ pub unsafe fn g_810156b4(c: &mut Cpu, _: &mut GuestMemory) {
 }
 
 /// Project DIVA f: read the raw engine delta multiplier (`0x8101_3d00`) from `0x816e_7228`.
-fn raw_delta_81013d00(m: &GuestMemory) -> f32 {
-    raw_delta(m, 0x816e_7228)
+fn raw_delta_81013d00(m: &GuestMemory, fps: f32) -> f32 {
+    raw_delta_at(m, 0x816e_7228, fps)
 }
 
 /// Project DIVA f: `getDelta()` (`0x8101_3d00`) scaled from its native 30 FPS step to the live
@@ -342,8 +409,9 @@ fn raw_delta_81013d00(m: &GuestMemory) -> f32 {
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_81013d00(c: &mut Cpu, m: &mut GuestMemory) {
-    let raw = raw_delta_81013d00(m);
-    let dt = raw * (30.0 / rate());
+    let fps = rate();
+    let raw = raw_delta_81013d00(m, fps);
+    let dt = raw * (30.0 / fps);
     record_delta(&F_LAST_RAW, &F_LAST_SCALED, raw, dt);
     c.set_s(0, dt.to_bits());
 }
@@ -368,12 +436,13 @@ pub unsafe fn g_81015712(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_814de7e4(c: &mut Cpu, m: &mut GuestMemory) {
     let this = c.r[0];
-    let mul = raw_delta_81013d00(m);
+    let fps = rate();
+    let mul = raw_delta_81013d00(m, fps);
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
+    let scale = 60.0 / fps;
     c.set_s(0, (mul * scale * field4).to_bits());
 }
 
@@ -384,12 +453,13 @@ pub unsafe fn g_814de7e4(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_814de848(c: &mut Cpu, m: &mut GuestMemory) {
     let this = c.r[0];
-    let mul = raw_delta_81013d00(m);
+    let fps = rate();
+    let mul = raw_delta_81013d00(m, fps);
     let field4 = m
         .read_u32(this.wrapping_add(4))
         .map(f32::from_bits)
         .unwrap_or(0.0);
-    let scale = 60.0 / rate();
+    let scale = 60.0 / fps;
     c.set_s(0, (mul * scale * field4).to_bits());
 }
 
@@ -457,5 +527,88 @@ mod tests {
             assert_eq!(restored, 1.0);
             raw = restored;
         }
+    }
+
+    #[test]
+    fn time_source_ratio_uses_live_measured_fps_instead_of_stale_nominal() {
+        let field4 = 1.5_f32;
+        let eval = |mul: f32, f4: f32, den: f32| {
+            time_source_ratio_step(den).map_or(0.0, |step| mul * f4 * step)
+        };
+        // At 60 FPS with stale nominal 30.0, step is 60/60 = 1.0 (not 30/60 = 0.5).
+        assert_eq!(eval(1.0, field4, 60.0), field4);
+        // At 45 FPS, step scales smoothly by 60/45.
+        let at_45 = eval(1.0, field4, 45.0);
+        assert!((at_45 - (60.0 / 45.0) * field4).abs() < 1e-6);
+        // At 5 FPS, step clamps to 4.0 to prevent teleporting on hitches.
+        assert_eq!(eval(1.0, field4, 5.0), 4.0 * field4);
+        // Below 0.001 FPS, returns 0.0.
+        assert_eq!(eval(1.0, field4, 0.0), 0.0);
+    }
+
+    #[test]
+    fn raw_delta_x_catchup_uses_live_rate_ratio() {
+        let mut m = GuestMemory::new(0x1000).unwrap();
+        let base = 0x100_u32;
+        m.write_u32(base + 0x1c, 1.0_f32.to_bits()).unwrap();
+        m.write_u8(base + 0x2c, 1).unwrap();
+        // Stale nominal 30.0 at +0x30 must be ignored; live measured 45.0 at +0x34 drives catch-up.
+        m.write_u32(base + 0x30, 30.0_f32.to_bits()).unwrap();
+        m.write_u32(base + 0x34, 45.0_f32.to_bits()).unwrap();
+        let dt = raw_delta_x_struct(&m, base, 60.0);
+        assert!((dt - 60.0 / 45.0).abs() < 1e-6);
+        // Guard against near-zero denominator and clamp large drops to 4.0.
+        m.write_u32(base + 0x34, 0.0_f32.to_bits()).unwrap();
+        assert_eq!(raw_delta_x_struct(&m, base, 60.0), 1.0);
+        m.write_u32(base + 0x34, 5.0_f32.to_bits()).unwrap();
+        assert_eq!(raw_delta_x_struct(&m, base, 60.0), 4.0);
+        // Flag clear returns base_dt directly.
+        m.write_u8(base + 0x2c, 0).unwrap();
+        assert_eq!(raw_delta_x_struct(&m, base, 60.0), 1.0);
+    }
+
+    #[test]
+    fn raw_delta_f2_catchup_uses_live_rate_ratio() {
+        let mut m = GuestMemory::new(0x1000).unwrap();
+        let base = 0x200_u32;
+        m.write_u32(base + 0xc, 1.0_f32.to_bits()).unwrap();
+        m.write_u8(base + 0x18, 1).unwrap();
+        m.write_u32(base + 0x1c, 30.0_f32.to_bits()).unwrap();
+        m.write_u32(base + 0x20, 45.0_f32.to_bits()).unwrap();
+        let dt = raw_delta_at(&m, base, 60.0);
+        assert!((dt - 60.0 / 45.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn divax_get_delta_avoids_double_halving_aet_with_time_source() {
+        let mut m = GuestMemory::new(0x1000).unwrap();
+        let base = 0x100_u32;
+        let obj = 0x300_u32;
+        m.write_u32(base + 0x1c, 1.0_f32.to_bits()).unwrap();
+        m.write_u8(base + 0x2c, 0).unwrap();
+
+        // Normal caller gets 0.5 at 60 FPS and records pause/resume state.
+        let (_, normal_dt, normal_rec) = divax_get_delta(&m, base, 0x8105_7a4b, obj, 60.0);
+        assert_eq!(normal_dt, 0.5);
+        assert!(normal_rec);
+
+        // g_8120efde with NULL time_source_24 still gets 0.5.
+        m.write_u32(obj + 0x24, 0).unwrap();
+        let (_, aet_null_dt, aet_null_rec) =
+            divax_get_delta(&m, base, DIVAX_AET_UPDATE_LR, obj, 60.0);
+        assert_eq!(aet_null_dt, 0.5);
+        assert!(aet_null_rec);
+
+        // g_8120efde with non-NULL time_source_24 gets raw unscaled 1.0 without recording.
+        m.write_u32(obj + 0x24, 0x8200_1234).unwrap();
+        let (_, aet_ts_dt, aet_ts_rec) = divax_get_delta(&m, base, DIVAX_AET_UPDATE_LR, obj, 60.0);
+        assert_eq!(aet_ts_dt, 1.0);
+        assert!(!aet_ts_rec);
+
+        // Paused (base_dt == 0.0) stays 0.0 even for AET with time_source_24.
+        m.write_u32(base + 0x1c, 0.0_f32.to_bits()).unwrap();
+        let (_, paused_dt, paused_rec) = divax_get_delta(&m, base, DIVAX_AET_UPDATE_LR, obj, 60.0);
+        assert_eq!(paused_dt, 0.0);
+        assert!(!paused_rec);
     }
 }
