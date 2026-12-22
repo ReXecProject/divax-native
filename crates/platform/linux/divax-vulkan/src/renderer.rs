@@ -672,9 +672,10 @@ const SETS_PER_POOL: u32 = 2048;
 const DYNAMIC_RANGE: u64 = 1024;
 /// The draw set's bindings with dynamic offsets, in binding order: what each draw uploads anew
 /// (attribute words and `info`), so draws that differ only in those share a set.
-const DYNAMIC_BINDINGS: [u32; 5] = [
+const DYNAMIC_BINDINGS: [u32; 6] = [
     0,
     1,
+    wgsl::VERTEX_UNIFORM_SA,
     FRAGMENT_BINDINGS,
     FRAGMENT_BINDINGS + 1,
     wgsl::FRAGMENT_UNIFORM_SA,
@@ -1138,7 +1139,7 @@ impl Arena {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: SETS_PER_POOL,
+                descriptor_count: SETS_PER_POOL * 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC,
@@ -1146,7 +1147,7 @@ impl Arena {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                descriptor_count: SETS_PER_POOL,
+                descriptor_count: SETS_PER_POOL * 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -1303,6 +1304,8 @@ struct Ready {
     /// The translated WGSL's hash (the `DIVAX_DUMP_WGSL` file name), with `DIVAX_LOG_DRAWS`.
     wgsl: u64,
     vertex_sa: (Buf, usize),
+    /// Words in `vertex_sa`.
+    vertex_sa_len: usize,
     fragment_sa: (Buf, usize),
     /// Words in `fragment_sa`.
     fragment_sa_len: usize,
@@ -1398,6 +1401,10 @@ pub struct Renderer {
     /// Per surface copy: the rectangles drawn since it was taken (`None`: everything).
     stale: HashMap<(u32, u32, u32, u32), Vec<Rect>>,
     depths: HashMap<(u32, u32), Tex>,
+    /// Recycled GPU-only render-target, copy, and depth images keyed by `(format, w, h, usage)`
+    /// so dynamic resolution changes never stall on `vkCreateImage` / `vkAllocateMemory`.
+    rt_pool: HashMap<(vk::Format, u32, u32, u32), Vec<Tex>>,
+    rt_pool_bytes: usize,
     surfaces: BTreeMap<u32, Target>,
     /// Surfaces drawn at the previous render scale: each is redrawn into its new size the first
     /// time the game draws to or samples it, so a layer the game draws only when it changes
@@ -1430,6 +1437,8 @@ pub struct Renderer {
     overlay: Option<Arc<Overlay>>,
     /// The overlay's texture and the rectangles of it that are not transparent.
     overlay_tex: Option<(Arc<Overlay>, Tex, Rects)>,
+    /// Reusable overlay textures with their last written bounding box `[x0, y0, x1, y1]`.
+    overlay_pool: Vec<(Tex, Option<[u32; 4]>)>,
     over: HashMap<vk::Format, vk::Pipeline>,
 }
 
@@ -2079,7 +2088,7 @@ impl Renderer {
         };
         let limits = &cx.properties.limits;
         let dynamic_offsets = limits.max_descriptor_set_storage_buffers_dynamic >= 4
-            && limits.max_descriptor_set_uniform_buffers_dynamic >= 1
+            && limits.max_descriptor_set_uniform_buffers_dynamic >= 2
             && std::env::var_os("DIVAX_VULKAN_STATIC_SETS").is_none();
         let storage = |binding: u32, stage: vk::ShaderStageFlags| {
             let ty = if dynamic_offsets && DYNAMIC_BINDINGS.contains(&binding) {
@@ -2092,6 +2101,17 @@ impl Renderer {
         for b in 0..STREAM_BINDINGS + wgsl::MAX_STREAMS {
             bindings.push(storage(b, vk::ShaderStageFlags::VERTEX));
         }
+        bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(wgsl::VERTEX_UNIFORM_SA)
+                .descriptor_type(if dynamic_offsets {
+                    vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                })
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+        );
         for b in FRAGMENT_BINDINGS..FRAGMENT_BINDINGS + 3 {
             bindings.push(storage(b, vk::ShaderStageFlags::FRAGMENT));
         }
@@ -2311,6 +2331,8 @@ impl Renderer {
             copies: HashMap::default(),
             stale: HashMap::default(),
             depths: HashMap::default(),
+            rt_pool: HashMap::default(),
+            rt_pool_bytes: 0,
             surfaces: BTreeMap::new(),
             rescaled: BTreeMap::new(),
             arenas,
@@ -2327,6 +2349,7 @@ impl Renderer {
             passes: Default::default(),
             overlay: None,
             overlay_tex: None,
+            overlay_pool: Vec::new(),
             over: HashMap::default(),
         })
     }
@@ -2448,10 +2471,23 @@ impl Renderer {
     /// do to save the handheld's GPU) is drawn at the output's size instead, not stretched up
     /// to it: the picture has the output's pixels, as a PC game would. `DIVAX_GAME_RESOLUTION=1`
     /// keeps the game's own sizes.
+    fn full_post() -> bool {
+        static FULL_POST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FULL_POST.get_or_init(|| {
+            std::env::var_os("DIVAX_FULL_POST").is_some_and(|v| v != "0")
+        })
+    }
+
     fn surface_scale(&self, width: u32, height: u32) -> f32 {
         static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let base = self.scale_q as f32 / 4.0;
+        let full_post = Self::full_post();
         let (sw, sh) = (960, 544);
+        // Oversized post-process blur/bloom atlases (e.g. 1152×768 RGBA16F) hold low-res passes
+        // smaller than the screen: keep them at 1x instead of burning 4× fillrate and bandwidth.
+        if !full_post && width > sw && height > sh {
+            return base.min(1.0);
+        }
         let game = *GAME.get_or_init(|| {
             std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
         });
@@ -2466,16 +2502,31 @@ impl Renderer {
         base * fill
     }
 
-    /// Compute the effective render scale for a scene, boosting sub-native viewports drawn inside
-    /// a full-sized surface (e.g. Diva X's 720×408 in 1024×544, Diva F's 640×352 in 1024×512) up
-    /// toward 960×544 so 3D scenes stay as crisp as the 2D HUD.
+    /// Compute the effective render scale for a scene. Auxiliary 1-draw non-depth surfaces
+    /// (video/LUT copies like 512×512 / 720×512 and small bloom passes) stay at 1x unless
+    /// `DIVAX_FULL_POST=1`. Optional boost for sub-native 3D viewports is opt-in via
+    /// `DIVAX_BOOST_3D=1` so `scale_q` / DRS stays the single deterministic resolution controller.
     fn scene_scale(&self, scene: &Scene, displayed: u32) -> f32 {
         static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static BOOST_3D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let base = self.surface_scale(scene.color.width, scene.color.height);
+        if !Self::full_post()
+            && scene.color.data != displayed
+            && scene.depth.is_none()
+            && scene.draws.len() == 1
+            && scene.color.width <= 720
+            && scene.color.height <= 512
+        {
+            return base.min(1.0);
+        }
+        let boost_3d = *BOOST_3D.get_or_init(|| {
+            std::env::var_os("DIVAX_BOOST_3D").is_some_and(|v| v != "0")
+        });
         let game = *GAME.get_or_init(|| {
             std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
         });
-        if game
+        if !boost_3d
+            || game
             || scene.color.data == displayed
             || scene.color.width < 960
             || scene.color.height < 512
@@ -2502,14 +2553,93 @@ impl Renderer {
         base
     }
 
+    fn color_rt_usage(&self) -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            // A pass may sample the surface it draws to (feedback loop layout). Only set
+            // this usage bit when feedback loops are enabled so drivers keep lossless color
+            // compression (CCS_E / DCC / AFBC / UBWC) active on every render target.
+            | if self.cx.feedback_loop && feedback_loops() {
+                vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
+            } else {
+                vk::ImageUsageFlags::empty()
+            }
+    }
+
+    fn copy_rt_usage() -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::COLOR_ATTACHMENT
+    }
+
+    fn rt_est_bytes(tex: &Tex) -> usize {
+        let bpp = if tex.format == vk::Format::R16G16B16A16_SFLOAT { 8 } else { 4 };
+        (tex.width as usize).saturating_mul(tex.height as usize).saturating_mul(bpp)
+    }
+
+    fn alloc_rt(
+        &mut self,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Tex, String> {
+        let key = (format, width.max(1), height.max(1), usage.as_raw());
+        if let Some(list) = self.rt_pool.get_mut(&key)
+            && let Some(idx) = list.iter().position(|t| Rc::strong_count(t) == 1)
+        {
+            let tex = list.swap_remove(idx);
+            self.rt_pool_bytes = self.rt_pool_bytes.saturating_sub(Self::rt_est_bytes(&tex));
+            if list.is_empty() {
+                self.rt_pool.remove(&key);
+            }
+            if format == DEPTH_FORMAT {
+                use_layout(
+                    self.cx,
+                    self.commands(),
+                    &tex,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                );
+            } else if !optimal_layouts() {
+                use_layout(self.cx, self.commands(), &tex, vk::ImageLayout::GENERAL);
+            }
+            self.hold(tex.clone());
+            return Ok(tex);
+        }
+        self.image(format, width, height, usage, false)
+    }
+
+    fn recycle_rt(&mut self, tex: Tex, usage: vk::ImageUsageFlags) {
+        if !tex.owned {
+            return;
+        }
+        let key = (tex.format, tex.width, tex.height, usage.as_raw());
+        let list = self.rt_pool.entry(key).or_default();
+        if list.len() >= 6 {
+            return;
+        }
+        self.rt_pool_bytes = self.rt_pool_bytes.saturating_add(Self::rt_est_bytes(&tex));
+        list.push(tex);
+    }
+
     pub fn set_scale_q(&mut self, scale_q: u32) {
         let scale_q = scale_q.clamp(2, 32);
         if self.scale_q != scale_q {
             self.scale_q = scale_q;
             let old = std::mem::take(&mut self.surfaces);
             self.rescaled.extend(old);
-            self.depths.clear();
-            self.copies.clear();
+            let depths: Vec<_> = self.depths.drain().map(|(_, t)| t).collect();
+            for d in depths {
+                self.recycle_rt(d, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
+            }
+            let copy_usage = Self::copy_rt_usage();
+            let copies: Vec<_> = self.copies.drain().map(|(_, t)| t).collect();
+            for c in copies {
+                self.recycle_rt(c, copy_usage);
+            }
             self.stale.clear();
         }
     }
@@ -3655,25 +3785,13 @@ impl Renderer {
                 c
             }
             _ => {
-                let est = (u64::from(t.width) * u64::from(t.height) * 4).max(256 << 10);
-                if !self.upload_budget(est) {
-                    return Err(COMPILING.into());
-                }
                 self.stale.insert(full, vec![EVERYWHERE]);
-                let c = self.image(
-                    source.format,
-                    cw,
-                    ch,
-                    vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_DST
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                    false,
-                )?;
-                self.upload_spend(est);
+                let c = self.alloc_rt(source.format, cw, ch, Self::copy_rt_usage())?;
                 // The copy may be larger than the surface.
                 self.black(&c);
-                self.copies.insert(full, c.clone());
+                if let Some(old) = self.copies.insert(full, c.clone()) {
+                    self.recycle_rt(old, Self::copy_rt_usage());
+                }
                 c
             }
         };
@@ -3865,8 +3983,9 @@ impl Renderer {
                             ProgOutcome::Translated(
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     wgsl::vertex(&program, &primary, &vp).and_then(|info| {
+                                        let source = wgsl::uniform_vertex_attributes(&info.source);
                                         let words =
-                                            shader::spirv(&info.source, "vmain", naga::ShaderStage::Vertex)?;
+                                            shader::spirv(&source, "vmain", naga::ShaderStage::Vertex)?;
                                         let module = shader::module(&cx.device, &words)?;
                                         Ok(Compiled { module, info })
                                     })
@@ -3950,7 +4069,8 @@ impl Renderer {
                 }
                 outcome.compiled += 1;
                 let f = wgsl::vertex(&vs.program, &vs.primary, vp).and_then(|info| {
-                    let words = shader::spirv(&info.source, "vmain", naga::ShaderStage::Vertex)?;
+                    let source = wgsl::uniform_vertex_attributes(&info.source);
+                    let words = shader::spirv(&source, "vmain", naga::ShaderStage::Vertex)?;
                     let module = shader::module(device, &words)?;
                     Ok(Rc::new(Compiled { module, info }))
                 });
@@ -4173,8 +4293,9 @@ impl Renderer {
                                 let (_, ref vs, ref vp) = vertex_jobs[i];
                                 let res = wgsl::vertex(&vs.program, &vs.primary, vp).and_then(
                                     |info| {
+                                        let source = wgsl::uniform_vertex_attributes(&info.source);
                                         let words = shader::spirv(
-                                            &info.source,
+                                            &source,
                                             "vmain",
                                             naga::ShaderStage::Vertex,
                                         )?;
@@ -5080,7 +5201,8 @@ impl Renderer {
         finfo[fragment_info::INV_SCALE] = (1.0 / self.drawing_scale).to_bits();
         finfo[fragment_info::UB_BASE] = fragment_uniforms.rest / 4;
         let sa_len = |c: &Compiled| (c.info.sa_words.max(4) as usize).min(256);
-        let vertex_sa = self.upload(&words_bytes(&vertex_sa[..sa_len(&vertex)]))?;
+        let vertex_sa_len = sa_len(&vertex);
+        let vertex_sa = self.upload(&words_bytes(&vertex_sa[..vertex_sa_len]))?;
         let fragment_sa_len = sa_len(&fragment);
         let fragment_sa = self.upload(&words_bytes(&fragment_sa[..fragment_sa_len]))?;
         let vertex_info = self.upload(&words_bytes(&vinfo))?;
@@ -5109,6 +5231,7 @@ impl Renderer {
                 0
             },
             vertex_sa,
+            vertex_sa_len,
             fragment_sa,
             fragment_sa_len,
             vertex_info,
@@ -5155,47 +5278,33 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
-        let est = (u64::from(desc.width) * u64::from(desc.height) * 4).max(256 << 10);
-        if !self.upload_budget(est) {
-            return Err(COMPILING.into());
-        }
-        let texture = self.image(
-            format,
-            tw,
-            th,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST
-                // A pass may sample the surface it draws to (feedback loop layout). Only set
-                // this usage bit when feedback loops are enabled so drivers keep lossless color
-                // compression (CCS_E / DCC / AFBC / UBWC) active on every render target.
-                | if self.cx.feedback_loop && feedback_loops() {
-                    vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
-                } else {
-                    vk::ImageUsageFlags::empty()
-                },
-            false,
-        )?;
+        let color_usage = self.color_rt_usage();
+        let texture = self.alloc_rt(format, tw, th, color_usage)?;
         // Now, not at its first draw: the scene may sample it before. A surface drawn at the
         // previous scale keeps its picture, resized.
         match self.rescaled.remove(&desc.data) {
-            Some(old)
+            Some(old) => {
                 if (old.desc.width, old.desc.height, old.desc.format)
-                    == (desc.width, desc.height, desc.format)
-                    && self.stretch(&old.texture, &texture).is_ok() => {}
-            _ => self.black(&texture),
+                    != (desc.width, desc.height, desc.format)
+                    || self.stretch(&old.texture, &texture).is_err()
+                {
+                    self.black(&texture);
+                }
+                self.recycle_rt(old.texture, color_usage);
+            }
+            None => self.black(&texture),
         }
-        self.upload_spend(est);
         self.touched(desc.data, EVERYWHERE);
-        self.surfaces.insert(
+        if let Some(old) = self.surfaces.insert(
             desc.data,
             Target {
                 desc,
                 texture: texture.clone(),
                 drawn: frame,
             },
-        );
+        ) {
+            self.recycle_rt(old.texture, color_usage);
+        }
         Ok(texture)
     }
 
@@ -5208,6 +5317,8 @@ impl Renderer {
         // Surfaces still wanted are kept a few frames longer, which only saves
         // recreating them.
         let life = surface_life();
+        let color_usage = self.color_rt_usage();
+        let mut recycled = Vec::new();
         for map in [&mut self.surfaces, &mut self.rescaled] {
             let mut expired: Vec<(u64, u32)> = map
                 .iter()
@@ -5216,7 +5327,35 @@ impl Renderer {
                 .collect();
             expired.sort_unstable();
             for (_, k) in expired.into_iter().take(8) {
-                map.remove(&k);
+                if let Some(t) = map.remove(&k) {
+                    recycled.push(t.texture);
+                }
+            }
+        }
+        for tex in recycled {
+            self.recycle_rt(tex, color_usage);
+        }
+        if self.rt_pool_bytes > (192 << 20) {
+            let mut trimmed = 0usize;
+            let keys: Vec<_> = self.rt_pool.keys().copied().collect();
+            for key in keys {
+                if self.rt_pool_bytes <= (192 << 20) || trimmed >= 2 {
+                    break;
+                }
+                if let Some(list) = self.rt_pool.get_mut(&key) {
+                    while trimmed < 2 && self.rt_pool_bytes > (192 << 20) {
+                        let Some(idx) = list.iter().position(|t| Rc::strong_count(t) == 1) else {
+                            break;
+                        };
+                        let tex = list.swap_remove(idx);
+                        self.rt_pool_bytes =
+                            self.rt_pool_bytes.saturating_sub(Self::rt_est_bytes(&tex));
+                        trimmed += 1;
+                    }
+                    if list.is_empty() {
+                        self.rt_pool.remove(&key);
+                    }
+                }
             }
         }
         self.frame += 1;
@@ -5478,7 +5617,20 @@ impl Renderer {
         let cx = self.cx;
         PASSES.0.fetch_add(1, Ordering::Relaxed);
         let commands = self.commands();
-        barrier(cx, commands);
+        let target_wanted = if feedback {
+            FEEDBACK_LAYOUT
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
+        let needs_barrier = !optimal_layouts()
+            || feedback
+            || target.layout.get() == target_wanted
+            || depth.is_some_and(|d| {
+                d.layout.get() == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            });
+        if needs_barrier {
+            barrier(cx, commands);
+        }
         // A pass whose draws never test depth leaves the buffer untouched: no load or store
         // of it at 1080p. Only the scene's first pass must clear it for the passes that do.
         // `DIVAX_SKIP_DEPTH=0` attaches depth to every pass, as before, for A/B runs.
@@ -5496,14 +5648,7 @@ impl Renderer {
                 }
             }
         }
-        let target_l = transitions.push(
-            target,
-            if feedback {
-                FEEDBACK_LAYOUT
-            } else {
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-            },
-        );
+        let target_l = transitions.push(target, target_wanted);
         let depth_l = depth.map(|d| {
             transitions.push(d, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
         });
@@ -5660,7 +5805,7 @@ impl Renderer {
             let mut last_cull: Option<vk::CullModeFlags> = None;
             let mut last_scissor: Option<vk::Rect2D> = None;
             let mut last_index: Option<(vk::Buffer, u64, vk::IndexType)> = None;
-            let mut last_set: Option<(vk::DescriptorSet, [u32; 5])> = None;
+            let mut last_set: Option<(vk::DescriptorSet, [u32; 6])> = None;
             for ((r, set), pipeline) in batch.iter().zip(sets).zip(pipelines) {
                 if pipeline == vk::Pipeline::null() {
                     continue;
@@ -5767,11 +5912,12 @@ impl Renderer {
         &mut self,
         r: &Ready,
         key: &mut Vec<u64>,
-    ) -> Result<(vk::DescriptorSet, [u32; 5]), String> {
+    ) -> Result<(vk::DescriptorSet, [u32; 6]), String> {
         use vk::Handle;
         let offsets = [
             r.vertex_sa.1 as u32,
             r.vertex_info.1 as u32,
+            r.vertex_sa.1 as u32,
             r.fragment_sa.1 as u32,
             r.fragment_info.1 as u32,
             r.fragment_sa.1 as u32,
@@ -5797,6 +5943,7 @@ impl Renderer {
             ]);
         }
         key.extend([
+            r.vertex_sa_len as u64,
             r.fragment_sa_len as u64,
             r.vertex_uniforms.buffer.buffer.as_raw(),
             r.vertex_uniforms.offset,
@@ -5834,8 +5981,8 @@ impl Renderer {
             offset,
             range: vk::WHOLE_SIZE,
         };
-        let mut buf_infos = [vk::DescriptorBufferInfo::default(); 24];
-        let mut buf_slots = [(0u32, vk::DescriptorType::STORAGE_BUFFER); 24];
+        let mut buf_infos = [vk::DescriptorBufferInfo::default(); 26];
+        let mut buf_slots = [(0u32, vk::DescriptorType::STORAGE_BUFFER); 26];
         let mut nb = 0usize;
         let mut push_buf = |binding: u32, ty: vk::DescriptorType, info: vk::DescriptorBufferInfo| {
             if nb < buf_infos.len() {
@@ -5884,6 +6031,19 @@ impl Renderer {
                 whole(&b.buffer, b.offset),
             );
         }
+        push_buf(
+            wgsl::VERTEX_UNIFORM_SA,
+            if self.dynamic_offsets {
+                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            } else {
+                vk::DescriptorType::UNIFORM_BUFFER
+            },
+            vk::DescriptorBufferInfo {
+                buffer: r.vertex_sa.0.buffer,
+                offset: if self.dynamic_offsets { 0 } else { r.vertex_sa.1 as u64 },
+                range: (r.vertex_sa_len as u64 * 4).next_multiple_of(16),
+            },
+        );
         // The fragment attributes again as a uniform buffer, all the words uploaded (a multiple
         // of four: see `Arena::alloc`).
         push_buf(
@@ -5984,12 +6144,11 @@ impl Renderer {
                     d
                 }
                 None => {
-                    let d = self.image(
+                    let d = self.alloc_rt(
                         DEPTH_FORMAT,
                         key.0,
                         key.1,
                         vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-                        false,
                     )?;
                     self.depths.insert(key, d.clone());
                     d
@@ -6419,7 +6578,8 @@ impl Renderer {
         Ok(p)
     }
 
-    /// The overlay's texture, uploaded when the picture is new. Outside any render pass.
+    /// The overlay's texture, reused from a small pool and updated only over the dirty
+    /// bounding rectangle when the picture changes. Outside any render pass.
     fn overlay_texture(&mut self) -> Result<Option<(Tex, Rects)>, String> {
         let Some(overlay) = self.overlay.clone() else {
             self.overlay_tex = None;
@@ -6436,47 +6596,94 @@ impl Renderer {
         if overlay.pixels.len() < (w * h * 4) as usize {
             return Err("overlay picture too small".into());
         }
-        let tex = self.image(
-            vk::Format::R8G8B8A8_UNORM,
-            w,
-            h,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            false,
-        )?;
+        let rects = Arc::new(visible_rects(&overlay));
+        let new_bbox = rects.iter().copied().reduce(|a, b| {
+            [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+        }).map(|[x0, y0, x1, y1]| [x0.min(w), y0.min(h), x1.min(w), y1.min(h)])
+            .filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1);
+        // Drop the current reference before scanning the pool so non-in-flight entries are idle.
+        self.overlay_tex = None;
+        if self.overlay_pool.iter().any(|(t, _)| (t.width, t.height) != (w, h)) {
+            self.overlay_pool.clear();
+        }
+        let (tex, prev_bbox, fresh) = if let Some(idx) = self
+            .overlay_pool
+            .iter()
+            .position(|(t, _)| Rc::strong_count(t) == 1)
+        {
+            let (tex, prev) = self.overlay_pool.swap_remove(idx);
+            (tex, prev, false)
+        } else {
+            let tex = self.image(
+                vk::Format::R8G8B8A8_UNORM,
+                w,
+                h,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                false,
+            )?;
+            self.black(&tex);
+            (tex, None, true)
+        };
+        let dirty = match (prev_bbox, new_bbox) {
+            (Some(a), Some(b)) => {
+                Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let cx = self.cx;
-        let (staging, at) = self
-            .arena()
-            .alloc(cx, &overlay.pixels[..(w * h * 4) as usize])?;
         let commands = self.commands();
-        let dst_l = use_layout(cx, commands, &tex, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        // SAFETY: the staging range holds the picture; `tex` is in `dst_l`.
-        unsafe {
-            cx.device.cmd_copy_buffer_to_image(
-                commands,
-                staging.buffer,
-                tex.image,
-                dst_l,
-                &[vk::BufferImageCopy {
-                    buffer_offset: at as u64,
-                    buffer_row_length: 0,
-                    buffer_image_height: 0,
-                    image_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D {
-                        width: w,
-                        height: h,
-                        depth: 1,
-                    },
-                }],
-            );
+        if let Some([x0, y0, x1, y1]) = dirty.filter(|[x0, y0, x1, y1]| x0 < x1 && y0 < y1) {
+            let (rw, rh) = (x1 - x0, y1 - y0);
+            let row_bytes = (rw * 4) as usize;
+            let stride = (w * 4) as usize;
+            let mut patch = Vec::with_capacity(row_bytes * rh as usize);
+            for row in y0..y1 {
+                let start = row as usize * stride + (x0 * 4) as usize;
+                patch.extend_from_slice(&overlay.pixels[start..start + row_bytes]);
+            }
+            let (staging, at) = self.arena().alloc(cx, &patch)?;
+            if fresh {
+                barrier(cx, commands);
+            }
+            let dst_l = use_layout(cx, commands, &tex, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            // SAFETY: the staging range holds the dirty sub-rectangle; `tex` is in `dst_l`.
+            unsafe {
+                cx.device.cmd_copy_buffer_to_image(
+                    commands,
+                    staging.buffer,
+                    tex.image,
+                    dst_l,
+                    &[vk::BufferImageCopy {
+                        buffer_offset: at as u64,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_offset: vk::Offset3D {
+                            x: x0 as i32,
+                            y: y0 as i32,
+                            z: 0,
+                        },
+                        image_extent: vk::Extent3D {
+                            width: rw,
+                            height: rh,
+                            depth: 1,
+                        },
+                    }],
+                );
+            }
         }
         use_layout(cx, commands, &tex, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let rects = Arc::new(visible_rects(&overlay));
+        if self.overlay_pool.len() < IN_FLIGHT + 1 {
+            self.overlay_pool.push((tex.clone(), new_bbox));
+        }
+        self.hold(tex.clone());
         self.overlay_tex = Some((overlay, tex.clone(), rects.clone()));
         Ok(Some((tex, rects)))
     }

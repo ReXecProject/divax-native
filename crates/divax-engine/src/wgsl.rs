@@ -31,6 +31,8 @@ use std::fmt::Write;
 pub const STREAM_BINDINGS: u32 = 3;
 /// Vertex streams a program may read.
 pub const MAX_STREAMS: u32 = 16;
+/// The vertex stage's attribute words again, as a uniform buffer (see [`uniform_vertex_attributes`]).
+pub const VERTEX_UNIFORM_SA: u32 = STREAM_BINDINGS + MAX_STREAMS;
 /// First binding of the fragment stage's buffers.
 pub const FRAGMENT_BINDINGS: u32 = 20;
 /// The fragment stage's attribute words again, as a uniform buffer (see [`uniform_attributes`]).
@@ -990,7 +992,7 @@ pub fn vertex(program: &Program, code: &Code, layout: &VertexProgram) -> Result<
         );
         for c in 0..u32::from(p.component_count.min(4)) {
             let v = if c < u32::from(a.components.min(4)) {
-                let short = format!("(w{s}(a + {}u) & 0xFFFFu)", 2 * c);
+                let short = format!("h{s}(a + {}u)", 2 * c);
                 let byte = format!("b{s}(a + {c}u)");
                 match a.format {
                     9 => format!("fb(w{s}(a + {}u))", 4 * c),
@@ -1060,6 +1062,9 @@ pub fn vertex(program: &Program, code: &Code, layout: &VertexProgram) -> Result<
             source,
             "@group(0) @binding({}) var<storage, read> v{s}: array<u32>;\n\
              fn b{s}(o: u32) -> u32 {{ return (v{s}[o >> 2u] >> ((o & 3u) * 8u)) & 0xFFu; }}\n\
+             fn h{s}(o: u32) -> u32 {{\n  let i = o >> 2u; let k = (o & 3u) * 8u;\n  \
+             if (k <= 16u) {{ return (v{s}[i] >> k) & 0xFFFFu; }}\n  \
+             return ((v{s}[i] >> 24u) | (v{s}[i + 1u] << 8u)) & 0xFFFFu;\n}}\n\
              fn w{s}(o: u32) -> u32 {{\n  let i = o >> 2u; let k = (o & 3u) * 8u;\n  \
              if (k == 0u) {{ return v{s}[i]; }}\n  return (v{s}[i] >> k) | (v{s}[i + 1u] << (32u - k));\n}}",
             STREAM_BINDINGS + s
@@ -1098,6 +1103,11 @@ out.pos = vec4<f32>(2.0 * w.x / {} - c.w, c.w - 2.0 * w.y / {}, {} * c.w + {} * 
         let _ = writeln!(source, "out.v{i} = {v};");
     }
     source.push_str("return out;\n}\n");
+    let source = if fast_f16() {
+        source.replace(H16, "fn h16(v: f32) -> f32 { return v; }")
+    } else {
+        source
+    };
     Ok(finish(g, source, streams.into_iter().collect()))
 }
 
@@ -1259,15 +1269,15 @@ fn exact_f16() -> bool {
 
 const H16: &str = "fn h16(v: f32) -> f32 { return select(clamp(v, -65504.0, 65504.0), 0.0, nan(v) || bitcast<u32>(v) == 0x7f800000u); }";
 
-/// `DIVAX_SHADER_FAST=1` (the default on Android, `0` turns it off): fragment shaders stop
-/// clamping each half-precision result to the f16 range and turning NaN into 0. The colour
-/// written still has infinities and NaN made 0. Saves several operations per instruction, which
-/// a phone GPU's arithmetic is short of.
+/// `DIVAX_SHADER_FAST=1` (on by default across all platforms; `0` turns it off): fragment shaders
+/// skip clamping each half-precision result to the f16 range and turning NaN into 0 on every op.
+/// The final colour written still has infinities and NaN made 0 by `fin()`. Saves several ALU ops
+/// per instruction and lets Intel Gen9+ / Apple / mobile FP16 pipelines run at full throughput.
 fn fast_f16() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FAST.get_or_init(|| match std::env::var_os("DIVAX_SHADER_FAST") {
         Some(v) => v != "0",
-        None => cfg!(target_os = "android"),
+        None => true,
     })
 }
 
@@ -1371,7 +1381,17 @@ fn promote_one(source: &str, r: &str) -> Option<String> {
 /// read is a memory access for every pixel. The buffer bound there must hold the words rounded
 /// up to a multiple of four. A shader that indexes them any other way is returned as it was.
 pub fn uniform_attributes(source: &str) -> String {
-    let decl = format!("@group(0) @binding({FRAGMENT_BINDINGS}) var<storage, read> sa: array<u32>;");
+    uniform_attributes_at(source, FRAGMENT_BINDINGS, FRAGMENT_UNIFORM_SA)
+}
+
+/// Move fixed `sa[k]` reads in a vertex shader from storage binding `0` to uniform buffer
+/// [`VERTEX_UNIFORM_SA`], cutting SSBO loads per vertex on high-poly scenes (e.g. Diva X).
+pub fn uniform_vertex_attributes(source: &str) -> String {
+    uniform_attributes_at(source, 0, VERTEX_UNIFORM_SA)
+}
+
+fn uniform_attributes_at(source: &str, src_binding: u32, dst_binding: u32) -> String {
+    let decl = format!("@group(0) @binding({src_binding}) var<storage, read> sa: array<u32>;");
     if !source.contains(&decl) {
         return source.to_string();
     }
@@ -1408,7 +1428,7 @@ pub fn uniform_attributes(source: &str) -> String {
     out.replacen(
         &decl,
         &format!(
-            "@group(0) @binding({FRAGMENT_UNIFORM_SA}) var<uniform> sau: array<vec4<u32>, {}>;",
+            "@group(0) @binding({dst_binding}) var<uniform> sau: array<vec4<u32>, {}>;",
             most / 4 + 1
         ),
         1,
@@ -1487,11 +1507,22 @@ fn fxaa_at(t: vec2<f32>) -> vec3<f32> { return textureSampleLevel(shown, lin, t,
 }
 ";
 
-/// The show shader for this run: [`SHOW_FXAA`] by default (clean anti-aliased edges on every
-/// backend that shares the present shader); `DIVAX_FXAA=0` selects the plain sampling variant.
+static DEFAULT_FXAA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set the process default for present-pass FXAA when `DIVAX_FXAA` is unset.
+pub fn set_default_fxaa(on: bool) {
+    DEFAULT_FXAA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The show shader for this run: [`SHOW_FXAA`] by default on discrete/Apple GPUs (or plain
+/// single-tap [`SHOW`] when the backend disables it via [`set_default_fxaa`]); `DIVAX_FXAA=1`/`0`
+/// always overrides.
 pub fn show_shader() -> std::borrow::Cow<'static, str> {
-    static FXAA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *FXAA.get_or_init(|| std::env::var_os("DIVAX_FXAA").is_none_or(|v| v != "0"));
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let on = match *ENV.get_or_init(|| std::env::var_os("DIVAX_FXAA").map(|v| v != "0")) {
+        Some(v) => v,
+        None => DEFAULT_FXAA.load(std::sync::atomic::Ordering::Relaxed),
+    };
     if on {
         std::borrow::Cow::Borrowed(SHOW_FXAA)
     } else {
@@ -1592,7 +1623,8 @@ mod tests {
     const _: () = {
         assert!(vertex_info::LEN == 26);
         assert!(fragment_info::LEN > fragment_info::UB_BASE);
-        assert!(STREAM_BINDINGS + MAX_STREAMS <= FRAGMENT_BINDINGS);
+        assert!(STREAM_BINDINGS + MAX_STREAMS <= VERTEX_UNIFORM_SA);
+        assert!(VERTEX_UNIFORM_SA < FRAGMENT_BINDINGS);
         assert!(FRAGMENT_UNIFORM_SA < TEXTURE_BINDINGS);
         assert!(TEXTURE_BINDINGS + MAX_UNITS <= SAMPLER_BINDINGS);
     };
