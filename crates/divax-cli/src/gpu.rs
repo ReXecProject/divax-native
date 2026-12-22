@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 /// Parse WGSL and emit SPIR-V (the Vulkan check; no HLSL/Metal compile any more).
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn compile_wgsl(source: &str, _entry: &str) -> Result<(), String> {
     let module = naga::front::wgsl::parse_str(source).map_err(|e| format!("{e}"))?;
     let info = naga::valid::Validator::new(

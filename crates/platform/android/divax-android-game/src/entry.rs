@@ -231,6 +231,7 @@ pub fn main_with_game(
     divax_cli::set_active_game(game);
     divax_cli::window::set_overlay_hook(overlay);
     divax_cli::window::set_loading_hook(loading_picture);
+    divax_cli::window::set_window_runner(run_runner);
     log_to_logcat();
     let _ = APP.set(app.clone());
     let Some(data) = app.external_data_path().or_else(|| app.internal_data_path()) else {
@@ -373,6 +374,14 @@ pub(crate) fn pin_to_fast_cores() {
 }
 
 /// Run `guest` behind the activity's window (as `window::run` does behind a desktop window).
+fn run_runner(
+    options: WindowOptions,
+    input: &divax_core::InputSettings,
+    guest: Box<dyn FnOnce() -> u8 + Send>,
+) -> ! {
+    run(options, input, guest)
+}
+
 pub fn run(
     options: WindowOptions,
     input: &divax_core::InputSettings,
@@ -412,6 +421,8 @@ pub fn run(
         // The game starts once the loading screen has built the shader cache: the compiler
         // has the cores to itself, and the game never stops for a shader.
         window::wait_for_shaders();
+        // The game's main loop and the threads it starts stay on the fast cores.
+        pin_to_fast_cores();
         let code = guest();
         eprintln!("[android] the game ended ({code})");
         std::process::exit(i32::from(code));
@@ -558,13 +569,13 @@ impl Loop {
                 divax_cli::window::set_backgrounded(true);
                 divax_gpu::set_present_paused(true);
                 divax_native::sound::set_audible(false);
-                divax_native::sound::suspend_output();
+                divax_audio::suspend();
                 divax_boot::devices::release_buttons();
                 divax_boot::devices::pause_song_for_background();
             }
             Main::Resume => {
                 divax_boot::devices::release_buttons();
-                divax_native::sound::resume_output();
+                divax_audio::resume();
                 divax_native::sound::set_audible(true);
                 divax_gpu::set_present_paused(false);
                 divax_cli::window::set_backgrounded(false);

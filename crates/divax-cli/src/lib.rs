@@ -1594,14 +1594,16 @@ fn run_guest(args: &[String]) -> ExitCode {
             runner(win_opts, &saved.input, Box::new(move || boot_guest(path, config)));
         }
         #[cfg(not(target_os = "android"))]
-        use window::run as run_window;
-        #[cfg(target_os = "android")]
-        use android::run as run_window;
-        run_window(
+        window::run(
             win_opts,
             &saved.input,
             move || boot_guest(path, config),
         );
+        #[cfg(target_os = "android")]
+        {
+            eprintln!("[android] no window runner registered");
+            std::process::exit(1);
+        }
     }
     ExitCode::from(boot_guest(path, config))
 }
@@ -1694,9 +1696,6 @@ fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
             .name("guest-main".into())
             .stack_size(bytes)
             .spawn(move || {
-                // The game's main loop and the threads it starts stay on the fast cores.
-                #[cfg(target_os = "android")]
-                android::pin_to_fast_cores();
                 let functions = FUNCTIONS.get().copied().unwrap_or(&[]);
                 divax_boot::boot_with(&p, functions, &cfg)
             })

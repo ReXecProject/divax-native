@@ -88,12 +88,12 @@ pub struct WindowOptions {
 }
 
 pub struct Shown {
-    pub(crate) frame: u64,
+    pub frame: u64,
     /// Seconds it took to render, on the renderer's thread.
-    pub(crate) seconds: f32,
+    pub seconds: f32,
     /// Active integer render scale (for legacy telemetry callers).
     #[cfg_attr(not(any(target_os = "android", target_vendor = "uwp")), allow(dead_code))]
-    pub(crate) scale: u32,
+    pub scale: u32,
     /// Active quarter-step internal render scale (`4..=32`).
     pub(crate) scale_q: u32,
     /// Whether the game was actively playing a song during this frame.

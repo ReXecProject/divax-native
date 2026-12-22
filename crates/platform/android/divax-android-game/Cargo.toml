@@ -12,10 +12,12 @@ divax-input-core.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 divax-cli = { workspace = true, features = ["game-divax"] }
+divax-audio.workspace = true
 divax-core.workspace = true
 divax-boot.workspace = true
 divax-gpu.workspace = true
 divax-input.workspace = true
+divax-native.workspace = true
 divax-rt.workspace = true
 android-activity = { version = "0.6", features = ["native-activity"] }
 raw-window-handle = "0.6"
