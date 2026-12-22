@@ -11,10 +11,12 @@
 use divax_rt::{Cpu, GuestMemory};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Last non-zero `(raw, scaled)` values returned by `getDelta()` for Diva F (`0x8101_3d00`) and
-/// Diva F 2nd (`0x8100_ae7a`). Both titles pause/transition by saving `getDelta()`, calling
-/// `setDelta(0.0)`, and later restoring `setDelta(saved)`; without unscaling here, every
-/// song entry or pause/resume halves `base_dt` (`1.0 → 0.5 → 0.25 → ...`).
+/// Last non-zero `(raw, scaled)` values returned by `getDelta()` for Diva X (`0x8100_53b8`),
+/// Diva F (`0x8101_3d00`), and Diva F 2nd (`0x8100_ae7a`). All three titles pause/transition by
+/// saving `getDelta()`, calling `setDelta(0.0)`, and later restoring `setDelta(saved)`; without
+/// unscaling here, every song entry or pause/resume halves `base_dt` (`1.0 → 0.5 → 0.25 → ...`).
+static X_LAST_RAW: AtomicU32 = AtomicU32::new(0);
+static X_LAST_SCALED: AtomicU32 = AtomicU32::new(0);
 static F_LAST_RAW: AtomicU32 = AtomicU32::new(0);
 static F_LAST_SCALED: AtomicU32 = AtomicU32::new(0);
 static F2_LAST_RAW: AtomicU32 = AtomicU32::new(0);
@@ -84,6 +86,114 @@ pub unsafe fn g_81042d2e(c: &mut Cpu, _: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_81042d42(c: &mut Cpu, _: &mut GuestMemory) {
     set_time_scale(c);
+}
+
+/// Project DIVA X: read the raw engine delta multiplier (`0x8100_53b8`) from
+/// `*(u32*)0x814f_756c` (`+0x1c`, `+0x2c`, `+0x30`, `+0x34`).
+fn raw_delta_x(m: &GuestMemory) -> f32 {
+    let base = m.read_u32(0x814f_756c).unwrap_or(0);
+    if base == 0 {
+        return 0.0;
+    }
+    let base_dt = m.read_u32(base + 0x1c).map(f32::from_bits).unwrap_or(0.0);
+    if m.read_u8(base + 0x2c).unwrap_or(0) == 0 {
+        return base_dt;
+    }
+    let num = m.read_u32(base + 0x30).map(f32::from_bits).unwrap_or(0.0);
+    let den = m.read_u32(base + 0x34).map(f32::from_bits).unwrap_or(1.0);
+    let ratio = num / den;
+    let mult = if ratio >= 1.0 { ratio } else { 1.0 };
+    mult * base_dt
+}
+
+/// Project DIVA X: `getDelta()` (`0x8100_53b8`) scaled from its native 30 FPS step to the live
+/// frame rate (`30 / fps`), fixing 2× speed menus, timers, and transitions at 60 FPS.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_810053b8(c: &mut Cpu, m: &mut GuestMemory) {
+    let raw = raw_delta_x(m);
+    let dt = raw * (30.0 / rate());
+    record_delta(&X_LAST_RAW, &X_LAST_SCALED, raw, dt);
+    c.set_s(0, dt.to_bits());
+}
+
+/// Project DIVA X: `setDelta()` (`0x8100_5398`), writes `*(f32*)(*(u32*)0x814f_756c + 0x20)`.
+/// Restores the unscaled raw delta when the game passes back the scaled value saved from
+/// `getDelta()` across pauses or transitions.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_81005398(c: &mut Cpu, m: &mut GuestMemory) {
+    let base = m.read_u32(0x814f_756c).unwrap_or(0);
+    if base != 0 {
+        let out_bits = unscale_delta(&X_LAST_RAW, &X_LAST_SCALED, c.s(0));
+        crate::guest::abi::write_u32(c, m, base + 0x20, out_bits);
+    }
+}
+
+/// Project DIVA X: `g_813dad04` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4)`.
+/// Use the raw delta so it is not double-scaled by our `g_810053b8` hook.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_813dad04(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    let mul = raw_delta_x(m);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    c.set_s(0, (mul * scale * field4).to_bits());
+}
+
+/// Project DIVA X: delta-step helper (`0x813dad30`) that hardcoded `2.0f32` (`60 / 30`).
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_813dad30(c: &mut Cpu, m: &mut GuestMemory) {
+    let this = c.r[0];
+    let mul = raw_delta_x(m);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    c.set_s(0, (mul * scale * field4).to_bits());
+}
+
+/// Project DIVA X: `g_813dad50` returns `0.0` if `den < 0.001`, otherwise multiplies
+/// `getDelta() * getTimeScale() * *(f32*)(this + 4) * (num / den)`. Use the raw delta so it is
+/// not double-scaled by our `g_810053b8` hook.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_813dad50(c: &mut Cpu, m: &mut GuestMemory) {
+    let base = m.read_u32(0x814f_756c).unwrap_or(0);
+    if base == 0 {
+        c.set_s(0, 0.0f32.to_bits());
+        return;
+    }
+    let den = m.read_u32(base + 0x34).map(f32::from_bits).unwrap_or(0.0);
+    if den < 0.001 {
+        c.set_s(0, 0.0f32.to_bits());
+        return;
+    }
+    let this = c.r[0];
+    let mul = raw_delta_x(m);
+    let field4 = m
+        .read_u32(this.wrapping_add(4))
+        .map(f32::from_bits)
+        .unwrap_or(0.0);
+    let scale = 60.0 / rate();
+    let num = m.read_u32(base + 0x30).map(f32::from_bits).unwrap_or(0.0);
+    c.set_s(0, (mul * scale * field4 * (num / den)).to_bits());
 }
 
 /// Project DIVA F 2nd: `Engine::getFps()` (`0x8100c53c`).
@@ -289,6 +399,11 @@ pub fn engine_for(title_id: &str) -> &'static [(u32, divax_rt::exec::GuestFn)] {
         "PCSB01007" => &[
             (0x8104_2d2e, g_81042d2e),
             (0x8104_2d42, g_81042d42),
+            (0x8100_53b8, g_810053b8),
+            (0x8100_5398, g_81005398),
+            (0x813d_ad04, g_813dad04),
+            (0x813d_ad30, g_813dad30),
+            (0x813d_ad50, g_813dad50),
         ],
         "PCSB00554" => &[
             (0x8100_c53c, g_8100c53c),
@@ -318,9 +433,9 @@ mod tests {
     #[test]
     fn every_title_replaces_both_timing_accessors() {
         let mut seen = std::collections::BTreeSet::new();
-        for id in ["PCSB01007", "PCSB00554", "PCSB00419"] {
+        for (id, expected) in [("PCSB01007", 7), ("PCSB00554", 7), ("PCSB00419", 6)] {
             let set = engine_for(id);
-            assert!(set.len() >= 2, "{id}");
+            assert_eq!(set.len(), expected, "{id}");
             for (address, _) in set {
                 assert!(seen.insert(*address), "duplicate address {address:#010x}");
             }
