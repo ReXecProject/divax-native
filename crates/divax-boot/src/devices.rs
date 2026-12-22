@@ -356,9 +356,8 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Target display frame rate is strictly fixed at 60 FPS across all titles and phases.
 static TARGET_FPS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS);
 static MEASURED_FPS_BITS: AtomicU32 = AtomicU32::new(divax_engine::clock::TARGET_FPS_F32.to_bits());
-static LOCKED_TARGET: AtomicU64 = AtomicU64::new(0);
+static PACING_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
-static LAST_VBLANK_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// Vertical blanks the game waits between two frames it shows. Fixed at 2: every
 /// supported title is a 30 FPS Vita game whose frame loops (song, menu, pause,
@@ -382,9 +381,7 @@ fn note_frame_vblanks() {
 /// Target frame rate is locked strictly to 60 FPS (resets pacing origin on call).
 pub fn set_target_fps(_fps: u32) {
     TARGET_FPS.store(divax_engine::clock::TARGET_FPS, Ordering::Relaxed);
-    LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
-    LOCKED_TARGET.store(0, Ordering::Relaxed);
-    LOCKED_IDEAL.store(0, Ordering::Relaxed);
+    PACING_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// Current target display frame rate (always `60`).
@@ -574,11 +571,11 @@ fn locked_frame_fits(locked: u64, frame: u64) -> bool {
     locked.abs_diff(frame) * 1000 <= frame * 30
 }
 
-/// The last locked wait's ideal (unsnapped) target; `0` = none. Ideal targets
-/// advance by the exact per-wait step and are snapped to the grid in
+/// Per-thread pacing state for frame threads so the GXM submit thread and the display-queue
+/// thread never advance the same vblank tick counter and double the wait to 30 FPS.
+/// Ideal targets advance by the exact per-wait step and are snapped to the grid in
 /// [`locked_next`], so a non-dividing rate keeps its exact average instead of
 /// accumulating the grid's rounding.
-static LOCKED_IDEAL: AtomicU64 = AtomicU64::new(0);
 
 /// The next locked target and its ideal: from the previous pair, the ideal
 /// advances `count` steps from the last ideal, then snaps to the nearest grid
@@ -794,6 +791,10 @@ thread_local! {
     static IS_FRAME_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AUX_VBLANK_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static AUX_RETURNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_PACING_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_LAST_VBLANK_TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_LOCKED_TARGET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_LOCKED_IDEAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Mark the calling thread as the main frame-submission thread (`guest-main`).
@@ -842,11 +843,17 @@ pub(crate) fn wait_vblank(count: u32) {
     static LAST_FPS: AtomicU32 = AtomicU32::new(0);
     if LAST_FPS.swap(fps, Ordering::Relaxed) != fps {
         divax_engine::raster::set_frame_rate(fps);
-        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
-        LOCKED_TARGET.store(0, Ordering::Relaxed);
-        LOCKED_IDEAL.store(0, Ordering::Relaxed);
+        PACING_EPOCH.fetch_add(1, Ordering::Release);
     }
-    let count = count_u64;
+    let epoch = PACING_EPOCH.load(Ordering::Acquire);
+    if THREAD_PACING_EPOCH.with(|e| e.replace(epoch)) != epoch {
+        THREAD_LAST_VBLANK_TICK.with(|t| t.set(0));
+        THREAD_LOCKED_TARGET.with(|t| t.set(0));
+        THREAD_LOCKED_IDEAL.with(|t| t.set(0));
+    }
+    // Never wait more than one 60 FPS frame (2 vblanks) on a frame thread even if a guest
+    // requests e.g. 4 vblanks during a menu or transition.
+    let count = count_u64.min(u64::from(vblanks_per_frame()));
     VBLANKS_SINCE_FRAME.fetch_add(count as u32, Ordering::Relaxed);
     let lock = display_lock(now, fps);
     static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -863,43 +870,49 @@ pub(crate) fn wait_vblank(count: u32) {
     // While playing a movie, skip vblank sleeps: `align_movie_frame` spaces the
     // pictures on its own deterministic 60 Hz grid.
     let target = if crate::video::movie_playing(now) {
-        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
-        LOCKED_TARGET.store(0, Ordering::Relaxed);
-        LOCKED_IDEAL.store(0, Ordering::Relaxed);
+        THREAD_LAST_VBLANK_TICK.with(|t| t.set(0));
+        THREAD_LOCKED_TARGET.with(|t| t.set(0));
+        THREAD_LOCKED_IDEAL.with(|t| t.set(0));
         now
     } else if let Some((grid, anchor, step)) = lock {
         // On the display's grid: the ideal target advances from the last one,
         // then snaps to the nearest grid point (see `locked_next`). Rounding
         // to the grid absorbs the small error of the measured period, so the
         // frames never slip a refresh.
-        LAST_VBLANK_TICK.store(0, Ordering::Relaxed);
+        THREAD_LAST_VBLANK_TICK.with(|t| t.set(0));
         let (target, ideal) = locked_next(
-            LOCKED_TARGET.load(Ordering::Relaxed),
-            LOCKED_IDEAL.load(Ordering::Relaxed),
+            THREAD_LOCKED_TARGET.with(|t| t.get()),
+            THREAD_LOCKED_IDEAL.with(|t| t.get()),
             count,
             step,
             grid,
             anchor,
             now,
         );
-        LOCKED_TARGET.store(target, Ordering::Relaxed);
-        LOCKED_IDEAL.store(ideal, Ordering::Relaxed);
+        THREAD_LOCKED_TARGET.with(|t| t.set(target));
+        THREAD_LOCKED_IDEAL.with(|t| t.set(ideal));
         target
     } else {
-        LOCKED_TARGET.store(0, Ordering::Relaxed);
-        LOCKED_IDEAL.store(0, Ordering::Relaxed);
+        THREAD_LOCKED_TARGET.with(|t| t.set(0));
+        THREAD_LOCKED_IDEAL.with(|t| t.set(0));
         let current_tick = now / period;
-        let prev = LAST_VBLANK_TICK.load(Ordering::Relaxed);
+        let prev = THREAD_LAST_VBLANK_TICK.with(|t| t.get());
         let target_tick = next_vblank_tick(prev, current_tick, count);
-        LAST_VBLANK_TICK.store(target_tick, Ordering::Relaxed);
+        THREAD_LAST_VBLANK_TICK.with(|t| t.set(target_tick));
         target_tick * period
     };
+    let on_own_clock = !crate::video::movie_playing(now) && lock.is_none();
     if target > now {
         sleep_until(now, target);
     }
+    let back = boot_time().elapsed().as_nanos() as u64;
+    if on_own_clock && back > target + period / 2 {
+        // An OS wakeup arrived late: advance the tick to the actual wakeup moment so the
+        // next frame paces cleanly instead of firing a catch-up burst.
+        THREAD_LAST_VBLANK_TICK.with(|t| t.set(back / period));
+    }
     if crate::video::trace_video() {
         static RETURNED: AtomicU64 = AtomicU64::new(0);
-        let back = boot_time().elapsed().as_nanos() as u64;
         let work = now.saturating_sub(RETURNED.swap(back, Ordering::Relaxed));
         eprintln!(
             "[vblank] t={:.4} work={:.2} late={:.2} movie={}",
@@ -914,6 +927,9 @@ pub(crate) fn wait_vblank(count: u32) {
 /// The platform's display: the frame buffer the game shows (`SceDisplayFrameBuf` at `param`).
 pub(crate) fn set_frame_buffer(mem: &mut GuestMemory, param: u32) -> u32 {
     if param != 0 {
+        // The display queue thread presents frames and waits on vblanks inside the same
+        // callback; mark it as a frame thread so it never falls into the 30 FPS aux path.
+        mark_frame_thread();
         let now_ns = boot_time().elapsed().as_nanos() as u64;
         let prev_ns = LAST_FRAME_NS.swap(now_ns, Ordering::Relaxed);
         if prev_ns != 0 && now_ns > prev_ns {

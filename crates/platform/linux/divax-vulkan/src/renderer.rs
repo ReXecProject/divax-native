@@ -1279,7 +1279,7 @@ impl Data<'_> {
             .iter()
             .filter_map(|b| {
                 let at = address.checked_sub(b.address)?;
-                (at.checked_add(size)? <= b.size).then_some((b.size - at, b.hash, at as usize))
+                (at.checked_add(size)? <= b.size).then(|| (b.size - at, b.hash, at as usize))
             })
             .max_by_key(|&(left, ..)| left)
             .map(|(_, hash, at)| (hash, at))
@@ -1316,8 +1316,6 @@ struct Ready {
     cull: vk::CullModeFlags,
     scissor: vk::Rect2D,
     indices: (Buf, usize, vk::IndexType, usize),
-    /// Whether this draw is an opaque untextured 3-index triangle (fullscreen clear candidate).
-    opaque_clear: bool,
 }
 
 /// Called with a frame's index once the GPU is done with it.
@@ -2452,17 +2450,8 @@ impl Renderer {
     /// keeps the game's own sizes.
     fn surface_scale(&self, width: u32, height: u32) -> f32 {
         static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static FULL_POST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let base = self.scale_q as f32 / 4.0;
-        let full_post = *FULL_POST.get_or_init(|| {
-            std::env::var_os("DIVAX_FULL_POST").is_some_and(|v| v != "0")
-        });
         let (sw, sh) = (960, 544);
-        // Oversized post-process blur/bloom atlases (e.g. 1152×768 RGBA16F) hold low-res passes
-        // smaller than the screen: keep them at 1x instead of burning 4× fillrate and bandwidth.
-        if !full_post && width > sw && height > sh {
-            return base.min(1.0);
-        }
         let game = *GAME.get_or_init(|| {
             std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
         });
@@ -2475,6 +2464,42 @@ impl Renderer {
             return base;
         }
         base * fill
+    }
+
+    /// Compute the effective render scale for a scene, boosting sub-native viewports drawn inside
+    /// a full-sized surface (e.g. Diva X's 720×408 in 1024×544, Diva F's 640×352 in 1024×512) up
+    /// toward 960×544 so 3D scenes stay as crisp as the 2D HUD.
+    fn scene_scale(&self, scene: &Scene, displayed: u32) -> f32 {
+        static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let base = self.surface_scale(scene.color.width, scene.color.height);
+        let game = *GAME.get_or_init(|| {
+            std::env::var_os("DIVAX_GAME_RESOLUTION").is_some_and(|v| v != "0")
+        });
+        if game
+            || scene.color.data == displayed
+            || scene.color.width < 960
+            || scene.color.height < 512
+            || scene.draws.len() < 2
+        {
+            return base;
+        }
+        let (mut max_w, mut max_h) = (0u32, 0u32);
+        let mut saw_clip = false;
+        for d in &scene.draws {
+            if let (0x8000_0000, [_, _, x1, y1]) = d.state.region_clip {
+                saw_clip = true;
+                max_w = max_w.max(x1.saturating_add(1));
+                max_h = max_h.max(y1.saturating_add(1));
+            }
+        }
+        if !saw_clip || max_w == 0 || max_h == 0 {
+            return base;
+        }
+        if (480..920).contains(&max_w) && (272..520).contains(&max_h) {
+            let fill = (960.0 / max_w as f32).min(544.0 / max_h as f32).min(1.5);
+            return base * fill;
+        }
+        base
     }
 
     pub fn set_scale_q(&mut self, scale_q: u32) {
@@ -3595,7 +3620,8 @@ impl Renderer {
             && let Some(old) = self.rescaled.get(&t.data)
         {
             let (desc, drawn) = (old.desc, old.drawn);
-            self.target(desc, drawn)?;
+            let scale = self.surface_scale(desc.width, desc.height);
+            self.target(desc, drawn, scale)?;
         }
         let Some(s) = self.surfaces.get(&t.data) else {
             return self.uploaded(t, data);
@@ -3614,20 +3640,21 @@ impl Renderer {
             return Ok(tex);
         }
         let (source, desc) = (s.texture.clone(), s.desc);
-        let scale = self.surface_scale(desc.width, desc.height);
+        let scale = source.width as f32 / desc.width.max(1) as f32;
         // One copy per scene: everything it samples is as it was when the scene began.
         let key = (t.data, t.width, t.height);
         if let Some(c) = copied.get(&key) {
             return Ok(c.clone());
         }
         let full = (t.data, t.width, t.height, desc.format);
+        let (cw, ch) = (scaled(t.width, scale), scaled(t.height, scale));
         let copy = match self.copies.get(&full) {
-            Some(c) => {
+            Some(c) if c.width == cw && c.height == ch => {
                 let c = c.clone();
                 self.hold(c.clone());
                 c
             }
-            None => {
+            _ => {
                 let est = (u64::from(t.width) * u64::from(t.height) * 4).max(256 << 10);
                 if !self.upload_budget(est) {
                     return Err(COMPILING.into());
@@ -3635,8 +3662,8 @@ impl Renderer {
                 self.stale.insert(full, vec![EVERYWHERE]);
                 let c = self.image(
                     source.format,
-                    scaled(t.width, scale),
-                    scaled(t.height, scale),
+                    cw,
+                    ch,
                     vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::TRANSFER_DST
                         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -5072,10 +5099,6 @@ impl Renderer {
                 blend: fp.blend,
             })
         });
-        let opaque_clear = fp.blend.is_none()
-            && depth.is_none()
-            && textures.is_empty()
-            && indices.3 == 3;
         Ok(Some(Ready {
             pipeline,
             source,
@@ -5113,16 +5136,18 @@ impl Renderer {
                 },
             },
             indices,
-            opaque_clear,
         }))
     }
 
-    fn target(&mut self, desc: ColorSurface, frame: u64) -> Result<Tex, String> {
+    fn target(&mut self, desc: ColorSurface, frame: u64, scale: f32) -> Result<Tex, String> {
         let format =
             surface_format(desc.format).ok_or(format!("surface format 0x{:08x}", desc.format))?;
+        let (tw, th) = (scaled(desc.width, scale), scaled(desc.height, scale));
         if let Some(s) = self.surfaces.get_mut(&desc.data)
             && (s.desc.width, s.desc.height, s.desc.format)
                 == (desc.width, desc.height, desc.format)
+            && s.texture.width == tw
+            && s.texture.height == th
         {
             s.drawn = frame;
             s.desc = desc;
@@ -5130,15 +5155,14 @@ impl Renderer {
             self.hold(tex.clone());
             return Ok(tex);
         }
-        let scale = self.surface_scale(desc.width, desc.height);
         let est = (u64::from(desc.width) * u64::from(desc.height) * 4).max(256 << 10);
         if !self.upload_budget(est) {
             return Err(COMPILING.into());
         }
         let texture = self.image(
             format,
-            scaled(desc.width, scale),
-            scaled(desc.height, scale),
+            tw,
+            th,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
@@ -5512,21 +5536,9 @@ impl Renderer {
                 extent: full,
             },
         };
-        let color_load = if first
-            && batch.first().is_some_and(|r| {
-                r.opaque_clear
-                    && r.scissor.offset.x <= area.offset.x
-                    && r.scissor.offset.y <= area.offset.y
-                    && (r.scissor.offset.x + r.scissor.extent.width as i32)
-                        >= (area.offset.x + area.extent.width as i32)
-                    && (r.scissor.offset.y + r.scissor.extent.height as i32)
-                        >= (area.offset.y + area.extent.height as i32)
-            })
-        {
-            vk::AttachmentLoadOp::DONT_CARE
-        } else {
-            vk::AttachmentLoadOp::LOAD
-        };
+        let color_load = vk::AttachmentLoadOp::LOAD;
+        let _ = first;
+        let _ = batch;
         let color = [vk::RenderingAttachmentInfo::default()
             .image_view(target.view)
             .image_layout(target_l)
@@ -5957,8 +5969,9 @@ impl Renderer {
         if desc.scale_mode != 0 {
             note(outcome, "approximate: no multisample resolve".into());
         }
-        let target = self.target(desc, frame.index)?;
-        self.drawing_scale = self.surface_scale(desc.width, desc.height);
+        let scale = self.scene_scale(scene, frame.displayed);
+        let target = self.target(desc, frame.index, scale)?;
+        self.drawing_scale = scale;
         let depth = if scene.depth.is_some() {
             let key = (
                 scaled(desc.width, self.drawing_scale),

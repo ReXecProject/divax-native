@@ -9,6 +9,33 @@
 //! movies.
 
 use divax_rt::{Cpu, GuestMemory};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Last non-zero `(raw, scaled)` values returned by `getDelta()` for Diva F (`0x8101_3d00`) and
+/// Diva F 2nd (`0x8100_ae7a`). Both titles pause/transition by saving `getDelta()`, calling
+/// `setDelta(0.0)`, and later restoring `setDelta(saved)`; without unscaling here, every
+/// song entry or pause/resume halves `base_dt` (`1.0 → 0.5 → 0.25 → ...`).
+static F_LAST_RAW: AtomicU32 = AtomicU32::new(0);
+static F_LAST_SCALED: AtomicU32 = AtomicU32::new(0);
+static F2_LAST_RAW: AtomicU32 = AtomicU32::new(0);
+static F2_LAST_SCALED: AtomicU32 = AtomicU32::new(0);
+
+fn record_delta(raw_slot: &AtomicU32, scaled_slot: &AtomicU32, raw: f32, dt: f32) {
+    if raw > 0.0 {
+        raw_slot.store(raw.to_bits(), Ordering::Relaxed);
+        scaled_slot.store(dt.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn unscale_delta(raw_slot: &AtomicU32, scaled_slot: &AtomicU32, v_bits: u32) -> u32 {
+    if v_bits != 0 && v_bits == scaled_slot.load(Ordering::Relaxed) {
+        let raw = raw_slot.load(Ordering::Relaxed);
+        if raw != 0 {
+            return raw;
+        }
+    }
+    v_bits
+}
 
 /// The rate the guest is actually ticking at right now (Hz).
 fn rate() -> f32 {
@@ -97,8 +124,22 @@ fn raw_delta(m: &GuestMemory, base: u32) -> f32 {
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_8100ae7a(c: &mut Cpu, m: &mut GuestMemory) {
-    let dt = raw_delta(m, 0x8178_7b18) * (30.0 / rate());
+    let raw = raw_delta(m, 0x8178_7b18);
+    let dt = raw * (30.0 / rate());
+    record_delta(&F2_LAST_RAW, &F2_LAST_SCALED, raw, dt);
     c.set_s(0, dt.to_bits());
+}
+
+/// Project DIVA F 2nd: `setDelta()` (`0x8100_c598`), writes `*(f32*)(0x8178_7b18 + 0xd8)`.
+/// Restores the unscaled raw delta when the game passes back the scaled value saved from
+/// `getDelta()` across pauses or transitions.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_8100c598(c: &mut Cpu, m: &mut GuestMemory) {
+    let out_bits = unscale_delta(&F2_LAST_RAW, &F2_LAST_SCALED, c.s(0));
+    crate::guest::abi::write_u32(c, m, 0x8178_7b18 + 0xd8, out_bits);
 }
 
 /// Project DIVA F 2nd: `g_8158e31c` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4)`.
@@ -191,8 +232,22 @@ fn raw_delta_81013d00(m: &GuestMemory) -> f32 {
 /// Called by generated code with its CPU and memory.
 #[unsafe(no_mangle)]
 pub unsafe fn g_81013d00(c: &mut Cpu, m: &mut GuestMemory) {
-    let dt = raw_delta_81013d00(m) * (30.0 / rate());
+    let raw = raw_delta_81013d00(m);
+    let dt = raw * (30.0 / rate());
+    record_delta(&F_LAST_RAW, &F_LAST_SCALED, raw, dt);
     c.set_s(0, dt.to_bits());
+}
+
+/// Project DIVA f: `setDelta()` (`0x8101_5712`), writes `*(f32*)(0x816e_7228 + 0xe8)`.
+/// Restores the unscaled raw delta when the game passes back the scaled value saved from
+/// `getDelta()` across pauses or transitions.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[unsafe(no_mangle)]
+pub unsafe fn g_81015712(c: &mut Cpu, m: &mut GuestMemory) {
+    let out_bits = unscale_delta(&F_LAST_RAW, &F_LAST_SCALED, c.s(0));
+    crate::guest::abi::write_u32(c, m, 0x816e_7228 + 0xe8, out_bits);
 }
 
 /// Project DIVA f: `g_814de7e4` multiplies `getDelta() * getTimeScale() * *(f32*)(this + 4)`.
@@ -239,6 +294,7 @@ pub fn engine_for(title_id: &str) -> &'static [(u32, divax_rt::exec::GuestFn)] {
             (0x8100_c53c, g_8100c53c),
             (0x8100_c54a, g_8100c54a),
             (0x8100_ae7a, g_8100ae7a),
+            (0x8100_c598, g_8100c598),
             (0x8158_e31c, g_8158e31c),
             (0x8158_e368, g_8158e368),
             (0x8158_e3a8, g_8158e3a8),
@@ -247,6 +303,7 @@ pub fn engine_for(title_id: &str) -> &'static [(u32, divax_rt::exec::GuestFn)] {
             (0x8101_56a6, g_810156a6),
             (0x8101_56b4, g_810156b4),
             (0x8101_3d00, g_81013d00),
+            (0x8101_5712, g_81015712),
             (0x814d_e7e4, g_814de7e4),
             (0x814d_e848, g_814de848),
         ],
@@ -267,6 +324,23 @@ mod tests {
             for (address, _) in set {
                 assert!(seen.insert(*address), "duplicate address {address:#010x}");
             }
+        }
+    }
+
+    #[test]
+    fn set_delta_unscales_saved_get_delta_across_pause_cycles() {
+        let raw_slot = AtomicU32::new(0);
+        let scaled_slot = AtomicU32::new(0);
+        let mut raw = 1.0_f32;
+        for _ in 0..5 {
+            let scaled = raw * 0.5;
+            record_delta(&raw_slot, &scaled_slot, raw, scaled);
+            // Pause writes 0.0 (must stay 0.0).
+            assert_eq!(unscale_delta(&raw_slot, &scaled_slot, 0.0_f32.to_bits()), 0);
+            // Resume restores the saved scaled value (must unscale back to 1.0).
+            let restored = f32::from_bits(unscale_delta(&raw_slot, &scaled_slot, scaled.to_bits()));
+            assert_eq!(restored, 1.0);
+            raw = restored;
         }
     }
 }

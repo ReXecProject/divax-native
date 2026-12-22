@@ -173,16 +173,9 @@ fn relax(words: &mut Vec<u32>, functions: &[String]) {
                 let var = root.get(&ins[3]).copied().unwrap_or(ins[3]);
                 inputs.insert(ins[2], vec![var]);
             }
-            // Image reads: coordinates, depth references, offsets and levels stay 32-bit;
-            // color results of plain 2D/cube sample ops can return 16-bit half4 (halving GRF
-            // pressure on Intel Gen9+, Mali, Adreno, and Apple Silicon) unless the backward
-            // exact walk marks them 32-bit.
-            87..=98 => {
-                exact.extend_from_slice(&ins[4..]);
-                if matches!(op, 87 | 88) && inside && floats.contains(&ins[1]) {
-                    candidates.push(ins[2]);
-                }
-            }
+            // Image reads: coordinates, depth references, offsets, levels and sampled colors stay
+            // full 32-bit float to avoid FP16 sparkle/noise on HDR bloom and lighting targets.
+            87..=98 => exact.extend_from_slice(&ins[4..]),
             OP_BITCAST | OP_CONVERT_F_TO_U | OP_CONVERT_F_TO_S => exact.extend(id(3)),
             // Derivatives.
             207..=215 => exact.extend(id(3)),

@@ -529,8 +529,11 @@ impl Context {
         };
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let vendor = GpuVendor::from_id(properties.vendor_id);
-        let fp16_fast = float16;
-        if fp16_fast {
+        // Only Intel Gen9+ benefits from relaxing arbitrary fragment math to FP16; on Apple
+        // Silicon (KosmicKrisp), global FP16 fragment math introduces HDR sparkle/noise across
+        // all three titles.
+        let intel_fp16 = vendor == GpuVendor::Intel && float16;
+        if intel_fp16 {
             crate::shader::set_default_half_math(true);
         }
         let lower_name = name.to_ascii_lowercase();
@@ -557,7 +560,7 @@ impl Context {
             vk::api_version_major(version),
             vk::api_version_minor(version),
             if rebar_or_uma { " · UMA/ReBAR" } else { "" },
-            if fp16_fast { " · FP16" } else { "" },
+            if intel_fp16 { " · FP16 EU" } else { "" },
             if is_steam_deck { " · Steam Deck" } else { "" },
             if dynamic {
                 ""
