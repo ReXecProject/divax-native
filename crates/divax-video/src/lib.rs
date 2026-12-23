@@ -2,7 +2,7 @@
 //! (tight Y and interleaved-UV planes, in display order once the caller sorts
 //! them) and the Annex-B splitter the decoders share. The decoders themselves
 //! live in `crates/platform/<os>/divax-video-<os>` (VideoToolbox on macOS,
-//! libavcodec on Linux, Media Foundation on Windows, MediaCodec on Android).
+//! libavcodec on Linux, Vulkan video on Windows, MediaCodec on Android).
 
 /// One decoded picture: full-size luma and half-size interleaved chroma, tight.
 #[derive(Clone)]
@@ -74,26 +74,18 @@ impl Drop for KeptFrame {
 }
 
 /// A picture left on the GPU: the exported surface, and whatever keeps it from being
-/// reused while sampled (a cloned FFmpeg frame on Linux, a decode-pool slot reference for
-/// Vulkan-decoded pictures).
+/// reused while sampled (a cloned FFmpeg frame on Linux).
 #[cfg(any(target_os = "linux", windows, target_os = "android"))]
 #[derive(Clone)]
 pub struct GpuPicture {
     pub surface: std::sync::Arc<divax_engine::video_frames::Surface>,
-    /// Raw bits of the decode `VkImage` on the renderer's device (0 for DMA-BUF surfaces).
-    pub vk_image: u64,
     pub keep: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// A platform H.264 decoder: the thin interface every `HostDecoder` implements over its OS
-/// native decode API (libavcodec/VA-API on Linux, VideoToolbox on macOS, Media
-/// Foundation on Windows, MediaCodec on Android). Decoded pictures reach the renderer as
+/// native decode API (libavcodec/VA-API on Linux, VideoToolbox on macOS, Vulkan video
+/// on Windows, MediaCodec on Android). Decoded pictures reach the renderer as
 /// shared NV12 textures with no extra copy layer (`DecodedFrame::gpu` on Linux).
-///
-/// A Vulkan video-decode backend (`VK_KHR_video_decode_h264`, decode in the renderer's own
-/// `VkDevice`, pictures as `VkImage`s) joins behind this trait where the device exposes
-/// it — see `divax_vulkan::video_decode_supported`; the native APIs above remain the paths
-/// where it does not (e.g. older Intel integrated GPUs on Linux).
 pub trait VideoDecoder {
     /// Whether `decode` returns pictures in display order (caller still sorts if false).
     const DISPLAY_ORDER: bool;
@@ -107,7 +99,6 @@ pub trait VideoDecoder {
     fn decode(&mut self, es: &[u8], pts: (u32, u32)) -> Option<DecodedFrame>;
 }
 
-/// Vulkan video decode (`VK_KHR_video_decode_*`) on the shared device (Linux, Windows,
-/// Android); see the module docs.
+/// Vulkan video decode on the renderer's device, what Windows uses; see the module docs.
 #[cfg(any(target_os = "linux", windows, target_os = "android"))]
 pub mod vk;

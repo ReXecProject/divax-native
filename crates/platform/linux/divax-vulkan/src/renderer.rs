@@ -68,8 +68,6 @@ struct Image {
     aspect: vk::ImageAspectFlags,
     layers: u32,
     layout: std::cell::Cell<vk::ImageLayout>,
-    /// False for a decoder-owned image (Vulkan video decode): only the view is ours.
-    owned: bool,
 }
 
 impl Drop for Image {
@@ -78,13 +76,9 @@ impl Drop for Image {
             // SAFETY: no command that uses it is pending (arenas hold images until their fence).
             unsafe {
                 cx.device.destroy_image_view(self.view, None);
-                if self.owned {
-                    cx.device.destroy_image(self.image, None);
-                }
+                cx.device.destroy_image(self.image, None);
             }
-            if self.owned {
-                crate::heap::free(cx, self.memory);
-            }
+            crate::heap::free(cx, self.memory);
         }
     }
 }
@@ -1677,10 +1671,6 @@ fn layout_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::AccessFl
             vk::PipelineStageFlags::TRANSFER,
             vk::AccessFlags::TRANSFER_READ,
         ),
-        vk::ImageLayout::VIDEO_DECODE_DST_KHR => (
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::AccessFlags::from_raw(0x0006_0000),
-        ),
         FEEDBACK_LAYOUT => (
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
@@ -1711,7 +1701,7 @@ fn import_plane(
     }
     #[cfg(not(unix))]
     {
-        let _ = (plane, modifier, format, width, height);
+        let _ = (cx, plane, modifier, format, width, height);
         Err("no DMA-BUF import on this platform".into())
     }
 }
@@ -1855,7 +1845,6 @@ fn import_plane_dma(
                 aspect: vk::ImageAspectFlags::COLOR,
                 layers: 1,
                 layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
-                owned: true,
             })),
             Err(e) => {
                 cx.device.free_memory(memory, None);
@@ -2279,7 +2268,7 @@ impl Renderer {
             arenas.push(Arena::new(cx)?);
         }
         // Hardware-decoded video stays on the GPU when its surfaces can be imported here.
-        if (cx.dma_buf.is_some() || cx.video_decode) && cx.dynamic {
+        if cx.dma_buf.is_some() && cx.dynamic {
             divax_engine::video_frames::attach();
         }
         let front = if std::env::var("DIVAX_FRONT_FACE").is_ok_and(|v| v == "cw") {
@@ -2619,9 +2608,6 @@ impl Renderer {
     }
 
     fn recycle_rt(&mut self, tex: Tex, usage: vk::ImageUsageFlags) {
-        if !tex.owned {
-            return;
-        }
         let key = (tex.format, tex.width, tex.height, usage.as_raw());
         let list = self.rt_pool.entry(key).or_default();
         if list.len() >= 6 {
@@ -2775,7 +2761,6 @@ impl Renderer {
                     aspect,
                     layers,
                     layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
-                    owned: true,
                 }),
                 Err(e) => {
                     cx.device.destroy_image(image, None);
@@ -3298,10 +3283,7 @@ impl Renderer {
         } else {
             vk::QUEUE_FAMILY_EXTERNAL
         };
-        // DMA-BUF planes arrive from the external family; a Vulkan-decoded image is already
-        // in this device (its layout transition rides `use_layout` in the conversion).
-        let foreign = if s.vk_image != 0 { None } else { Some(family) };
-        self.convert_yuv(t, &luma, &chroma, None, foreign, key, now, size)
+        self.convert_yuv(t, &luma, &chroma, None, Some(family), key, now, size)
     }
 
     /// Import the luma (R8) and chroma (RG8) planes of `s`, `width` × `height` of it.
@@ -3313,48 +3295,6 @@ impl Renderer {
     ) -> Result<(Tex, Tex), String> {
         if self.video_planes.len() >= 64 {
             self.video_planes.clear();
-        }
-        if s.vk_image != 0 {
-            // Decoded by Vulkan video in this device: view its planes in place (the image
-            // stays in VIDEO_DECODE_DST until the conversion pass samples it).
-            use ash::vk::Handle as _;
-            let image = vk::Image::from_raw(s.vk_image);
-            let plane_view = |format: vk::Format, aspect: vk::ImageAspectFlags, w: u32, h: u32| -> Result<Tex, String> {
-                let view = unsafe {
-                    self.cx.device.create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(format)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: aspect,
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            }),
-                        None,
-                    )
-                }
-                .map_err(|e| format!("cannot view a decoded picture: {e}"))?;
-                Ok(Rc::new(Image {
-                    image,
-                    memory: crate::heap::Allocation::null(),
-                    view,
-                    format,
-                    width: w,
-                    height: h,
-                    aspect,
-                    layers: 1,
-                    layout: std::cell::Cell::new(vk::ImageLayout::VIDEO_DECODE_DST_KHR),
-                    owned: false,
-                }))
-            };
-            let luma = plane_view(vk::Format::R8_UNORM, vk::ImageAspectFlags::PLANE_0, width, height)?;
-            let chroma = plane_view(vk::Format::R8G8_UNORM, vk::ImageAspectFlags::PLANE_1, width / 2, height / 2)?;
-            self.video_planes
-                .insert((s.id, width, height), (luma.clone(), chroma.clone()));
-            return Ok((luma, chroma));
         }
         let luma = import_plane(self.cx, &s.luma, s.modifier, vk::Format::R8_UNORM, width, height)?;
         let chroma = import_plane(
@@ -7159,7 +7099,7 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         let cx = self.cx;
-        if (cx.dma_buf.is_some() || cx.video_decode) && cx.dynamic {
+        if cx.dma_buf.is_some() && cx.dynamic {
             divax_engine::video_frames::detach();
         }
         // SAFETY: the GPU is idle before anything of the renderer goes.

@@ -1,6 +1,5 @@
 //! Windows H.264 decoding: Vulkan video (`VK_KHR_video_decode_h264`) in the renderer's
-//! own `VkDevice` — the same zero-copy path as Linux (pictures as NV12 `VkImage`s sampled
-//! where they were decoded). Media Foundation is no longer used; where the device offers
+//! own `VkDevice`. Media Foundation is no longer used; where the device offers
 //! no Vulkan decode, movies stay black rather than falling back to a second decoder.
 
 /// Windows decoder over the shared Vulkan device.

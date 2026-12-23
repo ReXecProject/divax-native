@@ -63,7 +63,7 @@ native program ──► divax-cli (main_with_game / install / window)
    compile/decode run on worker threads in every backend, draws needing a
    not-yet-built variant are skipped rather than stalling the frame.
 9. **Media/input**: video decode (platform decoders, VA-API/NVDEC/VideoToolbox/
-   Media Foundation/MediaCodec), audio (`divax-audio`), pads/haptics
+   Vulkan video/MediaCodec), audio (`divax-audio`), pads/haptics
    (`divax-input`, per-OS backends behind one `RawGamepad` shape).
 
 ## Generic vs. console-specific today

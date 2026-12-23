@@ -13,8 +13,7 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// One plane of a surface: the DMA-BUF holding it (unix; unused for Vulkan-decoded
-/// pictures), where it starts and its row pitch.
+/// One plane of a surface: the DMA-BUF holding it (unix), where it starts and its row pitch.
 pub struct Plane {
     #[cfg(unix)]
     pub fd: OwnedFd,
@@ -32,9 +31,6 @@ pub struct Surface {
     pub height: u32,
     /// The DRM format modifier both planes are laid out with.
     pub modifier: u64,
-    /// A Vulkan image holding this picture (`VK_KHR_video_decode_h264` decode in the
-    /// renderer's own device), as raw bits; 0 when the planes below carry it.
-    pub vk_image: u64,
     pub luma: Plane,
     pub chroma: Plane,
 }
@@ -208,7 +204,6 @@ mod tests {
             width: 2,
             height: 2,
             modifier: 0,
-            vk_image: 0,
             luma: Plane {
                 fd: fd(),
                 offset: 0,
@@ -257,7 +252,6 @@ mod tests {
             width: 720,
             height: 416,
             modifier: 0,
-            vk_image: 0,
             luma: Plane {
                 fd: fd(),
                 offset: 0,

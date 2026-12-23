@@ -402,9 +402,6 @@ fn av() -> Option<&'static Av> {
 }
 
 pub struct HostDecoder {
-    /// Vulkan video decode on the renderer's device, when it offers it (zero-copy NV12
-    /// `VkImage`s); the FFmpeg/VA-API path below stays for devices without it.
-    vk: Option<divax_video::vk::VkDecoder>,
     context: *mut c_void,
     packet: *mut c_void,
     frame: *mut c_void,
@@ -440,7 +437,6 @@ impl HostDecoder {
 
     pub fn new() -> Self {
         Self {
-            vk: divax_video::vk::VkDecoder::new_if_supported(),
             context: std::ptr::null_mut(),
             packet: std::ptr::null_mut(),
             frame: std::ptr::null_mut(),
@@ -513,7 +509,6 @@ impl HostDecoder {
         }
         Ok(GpuPicture {
             surface,
-            vk_image: 0,
             keep: Some(Arc::new(KeptFrame {
                 frame: clone,
                 free: hw.frame_free,
@@ -578,7 +573,6 @@ impl HostDecoder {
             width: u32_at(4),
             height: u32_at(8),
             modifier,
-            vk_image: 0,
             luma: plane(luma)?,
             chroma: plane(chroma)?,
         })
@@ -717,14 +711,6 @@ impl HostDecoder {
     pub fn decode(&mut self, es: &[u8], pts: (u32, u32)) -> Option<DecodedFrame> {
         let av = self.ready()?;
         if !es.is_empty()  {
-        // Vulkan video decode in the renderer's device first (zero copy); FFmpeg below
-        // stays for devices without VK_KHR_video_decode_h264 and for CPU pictures.
-        if self.gpu_out
-            && let Some(vk) = self.vk.as_mut()
-            && let Some(frame) = vk.decode(es, pts)
-        {
-            return Some(frame);
-        }
             let mut status = self.send(av, es, pts);
             // Quick Sync refuses some streams before producing anything: go back to the CPU
             // decoder and give it the same access unit.
