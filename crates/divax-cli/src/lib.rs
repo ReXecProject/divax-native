@@ -53,7 +53,42 @@ pub fn main_with_game(
     functions: &'static [(u32, divax_rt::exec::GuestFn)],
 ) -> ExitCode {
     set_active_game(game);
-    command(functions, std::env::args().skip(1).collect())
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `install --windows` ships the program beside its game: started bare, it plays it.
+    #[cfg(windows)]
+    let args = if args.is_empty()
+        && let Some(root) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()))
+        && let Some(bundled) = bundled_game_args(&root, game)
+    {
+        if std::env::var_os("DIVAX_DATA_DIR").is_none() {
+            // SAFETY: first thing in `main`, before any other thread exists.
+            unsafe { std::env::set_var("DIVAX_DATA_DIR", &root) };
+        }
+        bundled
+    } else {
+        args
+    };
+    command(functions, args)
+}
+
+/// The arguments that play the game kept in `<root>/Game/<TitleId>`, when it is there.
+#[cfg(any(windows, test))]
+fn bundled_game_args(root: &Path, game: GameId) -> Option<Vec<String>> {
+    let paths = Paths::from_root(root);
+    let layout = divax_core::game::Layout::for_game(&paths, game);
+    layout.eboot().is_file().then(|| {
+        let s = |p: &Path| p.display().to_string();
+        vec![
+            "run".into(),
+            "--file".into(),
+            s(&layout.eboot()),
+            "--app".into(),
+            s(&layout.app0),
+            "--modules".into(),
+            s(&layout.modules()),
+            "--window".into(),
+        ]
+    })
 }
 
 /// Run one command line (`args` without the program's name), with `functions` as the game.
@@ -2015,4 +2050,27 @@ fn use_data_folder(config: &mut divax_boot::Config) {
     config
         .saves
         .get_or_insert(divax_core::game::save_dir_for(&paths, active_game()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bundle_plays_its_own_game() {
+        let root = std::env::temp_dir().join(format!("divax-bundle-{}", std::process::id()));
+        assert_eq!(bundled_game_args(&root, GameId::DivaF), None);
+        let exec = root.join("Game/PCSB00419/exec");
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(exec.join("eboot.elf"), b"elf").unwrap();
+        let args = bundled_game_args(&root, GameId::DivaF).unwrap();
+        // Another game's files are not this program's.
+        assert_eq!(bundled_game_args(&root, GameId::DivaX), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        let options = Options::parse(&args[1..]).unwrap();
+        assert!(options.window);
+        assert_eq!(options.input, Some(exec.join("eboot.elf")));
+        assert_eq!(options.app, Some(root.join("Game/PCSB00419/app0")));
+        assert_eq!(options.modules, Some(exec.join("modules")));
+    }
 }

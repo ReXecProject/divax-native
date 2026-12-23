@@ -180,10 +180,12 @@ function Build-Launcher($payload, $hash) {
     Say 'launcher'
     $env:DIVAX_PAYLOAD = $payload
     $env:DIVAX_PAYLOAD_STAMP = "$version-$hash"
+    # With LTO an accessibility object is released twice, and the window hangs blank.
+    $env:CARGO_PROFILE_RELEASE_LTO = 'off'
     try {
         cargo build --release -j $script:Jobs -p divax-ui; Check 'building the launcher'
     } finally {
-        Remove-Item Env:DIVAX_PAYLOAD, Env:DIVAX_PAYLOAD_STAMP -ErrorAction SilentlyContinue
+        Remove-Item Env:DIVAX_PAYLOAD, Env:DIVAX_PAYLOAD_STAMP, Env:CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue
     }
     $exe = Join-Path $out "DivaX-Native-v$version-Windows.exe"
     Copy-Item -Force (Join-Path $targetDir 'release\divax.exe') $exe

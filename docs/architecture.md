@@ -45,7 +45,7 @@ your decrypted game folder (app0/ + exec/eboot.elf)
 | `divax-sound` | Shared sound layer: `sceNgs`/`sceAudioOut` HLE, HEVAG/PCM DSP, direct device output (per-OS audio backends) |
 | `crates/platform/linux/divax-vulkan` | Vulkan 1.3/1.1 + OpenGL ES 3.0 renderer (WGSL → SPIR-V / GLSL via `naga`) for Linux, Steam Deck, Windows, macOS (KosmicKrisp), and Android |
 | `crates/platform/<os>/divax-platform-<os>` | Boot-layer OS services per platform (frame-pacer clock, thread policy, file advice): macOS, Linux/Android, Windows |
-| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform behind the shared `divax_video::VideoDecoder` trait: VideoToolbox (macOS), Vulkan video decode in the renderer device (Linux/Windows/Android where offered), libavcodec/VA-API (Linux fallback), MediaCodec (Android fallback) |
+| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform behind the shared `divax_video::VideoDecoder` trait: VideoToolbox (macOS), libavcodec/VA-API (Linux), Vulkan video decode in the renderer device (Windows), MediaCodec (Android) |
 | `crates/platform/android/divax-android-game` | Per-platform game entry host (NativeActivity) driving the shared window in `divax-cli` |
 | `crates/platform/android/divax-android-package` · `crates/platform/windows/divax-windows-package` | Host-side packaging per target: signed APK, Windows `.exe` |
 | `divax-audio` | Core Audio (macOS), ALSA/PipeWire (Linux), WASAPI (Windows desktop & UWP), AAudio (Android) |

@@ -86,7 +86,7 @@ fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
 
 /// The platform's H.264 decoder, from its own crate under
 /// `crates/platform/<os>/divax-video-<os>`: VideoToolbox on macOS, libavcodec
-/// on Linux, Media Foundation on Windows, MediaCodec on Android.
+/// on Linux, Vulkan video on Windows, MediaCodec on Android.
 #[cfg(target_os = "macos")]
 mod host {
     pub use divax_video_macos::HostDecoder;

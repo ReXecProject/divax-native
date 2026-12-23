@@ -330,8 +330,15 @@ pub(crate) fn invalidate_range(address: u32, size: u32) {
         a0 < end && a0 + u64::from(s) > start
     };
     {
-        let mut c = capture();
-        c.kept.retain(|&(a, s), _| !overlaps(a, s));
+        let c = &mut *capture();
+        let kept_bytes = &mut c.kept_bytes;
+        c.kept.retain(|&(a, s), entry| {
+            let gone = overlaps(a, s);
+            if gone {
+                *kept_bytes = kept_bytes.saturating_sub(entry.data.len());
+            }
+            !gone
+        });
         if let Some(r) = &mut c.recording {
             r.cached.retain(|&(a, s), _| !overlaps(a, s));
         }
@@ -1179,6 +1186,26 @@ mod tests {
                 "single-byte change at offset {offset} must change fast_hash64"
             );
         }
+    }
+
+    #[test]
+    fn invalidated_buffers_leave_the_budget() {
+        let entry = KeptEntry {
+            blob: Blob { address: 0x9000_0000, size: 64, hash: 1 },
+            data: Arc::new(vec![0; 64]),
+            used: 0,
+            stable: 0,
+            watched: None,
+        };
+        let before = capture().kept_bytes;
+        {
+            let mut c = capture();
+            c.kept.insert((0x9000_0000, 64), entry);
+            c.kept_bytes += 64;
+        }
+        invalidate_range(0x9000_0020, 4);
+        assert!(!capture().kept.contains_key(&(0x9000_0000, 64)));
+        assert_eq!(capture().kept_bytes, before);
     }
 
     #[test]

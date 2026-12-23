@@ -28,18 +28,6 @@ pub(crate) struct Allocation {
     block: Option<(u32, usize)>,
 }
 
-impl Allocation {
-    /// No memory: for a decoder-owned image the renderer only views.
-    pub(crate) fn null() -> Self {
-        Self {
-            memory: vk::DeviceMemory::null(),
-            offset: 0,
-            size: 0,
-            block: None,
-        }
-    }
-}
-
 struct Block {
     memory: vk::DeviceMemory,
     /// Free ranges `(offset, size)`, sorted by offset, never adjacent.
@@ -178,6 +166,7 @@ pub(crate) fn alloc(
 
 /// Give `a` back. Its image must be destroyed already.
 /// Memory imported for one image alone (a DMA-BUF): freed with the image.
+#[cfg(unix)]
 pub(crate) fn imported(memory: vk::DeviceMemory) -> Allocation {
     Allocation {
         memory,

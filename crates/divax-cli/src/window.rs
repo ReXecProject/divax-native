@@ -431,6 +431,9 @@ impl ApplicationHandler<Event> for App {
             .with_title(crate::active_game().spec().short_title)
             .with_inner_size(winit::dpi::PhysicalSize::new(width, height))
             .with_resizable(false)
+            // Windows: shown once it has its size. winit resizes a window already on screen, and
+            // under Wine the desktop's late answer to the first size then wins: a stretched picture.
+            .with_visible(!cfg!(windows))
             .with_window_icon(game_icon());
         if self.fullscreen {
             attributes =
@@ -445,6 +448,9 @@ impl ApplicationHandler<Event> for App {
                 return;
             }
         };
+        if cfg!(windows) {
+            window.set_visible(true);
+        }
         match self.backend.screen(&window) {
             Ok(screen) => self.screen = Some((window, screen)),
             Err(e) => {

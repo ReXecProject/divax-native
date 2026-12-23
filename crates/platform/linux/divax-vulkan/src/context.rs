@@ -369,10 +369,9 @@ impl Context {
             if float16 { "yes" } else { "no" },
             if f_16bit.storage_input_output16 != 0 { "yes" } else { "no" }
         );
-        // VK_QUEUE_VIDEO_DECODE_BIT_KHR (0x400): not in ash's core QueueFlags.
         let video_family = unsafe { instance.get_physical_device_queue_family_properties(physical) }
             .iter()
-            .position(|p| p.queue_flags.contains(vk::QueueFlags::from_raw(0x0000_0400)))
+            .position(|p| p.queue_flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR))
             .map(|i| i as u32);
         let video_decode = video_exts && video_family.is_some(); // ash 0.38 has no VkPhysicalDeviceVideoDecodeH264FeaturesEXT; the decoder probes capabilities first.
         VIDEO_DECODE.store(video_decode, Ordering::Relaxed);

@@ -1,4 +1,4 @@
-//! Windows H.264 decoding: Media Foundation. On other hosts this crate is a
+//! Windows H.264 decoding: Vulkan video. On other hosts this crate is a
 //! stub that decodes nothing, so the workspace still builds there.
 
 #[cfg(windows)]
