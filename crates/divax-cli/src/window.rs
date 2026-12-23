@@ -643,8 +643,9 @@ struct Pacer {
 impl Pacer {
     /// The frame's budget at 60 FPS, and the share of it the renderer should aim for.
     const BUDGET: f32 = 1.0 / 60.0;
-    /// Render work over this share of the budget for a sustained moment: step down gently.
-    const HIGH: f32 = 0.97;
+    /// Render work over this share of the budget for a sustained moment: step down gently
+    /// (90% = 15.0 ms leaves headroom for spikes before frames drop on Intel UHD).
+    const HIGH: f32 = 0.90;
     /// Actual frame interval over this share: sustained dropped frames.
     const GAP_HIGH: f32 = 1.18;
     /// The most a step up may be predicted to take: leave headroom while climbing back steadily.
@@ -749,7 +750,7 @@ impl Pacer {
         let slow = work_slow || frame_slow || drop_slow;
         self.slow_since = if slow { self.slow_since.or(Some(now)) } else { None };
         let severe = average > budget * 1.40 || (gpu_busy && frame_average > budget * 1.50);
-        let patience = if severe { 0.45 } else { 0.80 };
+        let patience = if severe { 0.45 } else { 0.60 };
         if scale_q > min
             && self.slow_since.is_some_and(|t| (now - t).as_secs_f32() >= patience)
         {

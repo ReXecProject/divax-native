@@ -217,6 +217,22 @@ pub fn trophy_unlock_state(c: &mut Cpu, m: &mut GuestMemory) {
     c.r[0] = 0;
 }
 
+/// `sceNpTrophyGetGameInfo(ctx, handle, SceNpTrophyGameDetails *details, SceNpTrophyGameData *data)`:
+/// zero-fills whichever structs the caller provided while preserving their leading `size` fields.
+pub fn trophy_get_game_info(c: &mut Cpu, m: &mut GuestMemory) {
+    for ptr in [c.r[2], c.r[3]] {
+        if ptr == 0 {
+            continue;
+        }
+        let size = m.read_u32(ptr).unwrap_or(0).min(0x400);
+        if size > 4 {
+            let zeros = vec![0u8; (size - 4) as usize];
+            let _ = m.write_bytes(ptr.wrapping_add(4), &zeros);
+        }
+    }
+    c.r[0] = 0;
+}
+
 /// `sceNpTrophySetupDialogInit(param)`: the dialog finishes at once.
 pub fn trophy_dialog_init(c: &mut Cpu, _: &mut GuestMemory) {
     c.r[0] = match DIALOG.compare_exchange(0, DIALOG_TROPHY, Ordering::AcqRel, Ordering::Acquire) {

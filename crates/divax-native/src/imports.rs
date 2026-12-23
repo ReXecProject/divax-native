@@ -218,6 +218,11 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceRtcGetTime64_t" => crate::rtc::get_time64,
         "sceRtcSetTime64_t" => crate::rtc::set_time64,
         "sceRtcConvertUtcToLocalTime" | "sceRtcConvertLocalTimeToUtc" => crate::rtc::convert_zone,
+        "sceRtcTickAddMinutes" => crate::rtc::tick_add_minutes,
+        "sceRtcTickAddHours" => crate::rtc::tick_add_hours,
+        "sceRtcTickAddDays" => crate::rtc::tick_add_days,
+        "sceRtcTickAddYears" => crate::rtc::tick_add_years,
+        "sceRtcFormatRFC3339LocalTime" => crate::rtc::format_rfc3339_local,
         s if s.starts_with("sceRtc") => crate::system::zero,
 
         // ── Input & Display ──────────────────────────────────────────────────────────────────────
@@ -455,6 +460,7 @@ pub fn resolve(name: &str) -> Option<GuestFn> {
         "sceNpTrophyCreateContext" | "sceNpTrophyCreateHandle" => crate::system::trophy_create,
         "sceNpTrophyUnlockTrophy" => crate::system::trophy_unlock,
         "sceNpTrophyGetTrophyUnlockState" => crate::system::trophy_unlock_state,
+        "sceNpTrophyGetGameInfo" => crate::system::trophy_get_game_info,
         "sceNpTrophySetupDialogInit" => crate::system::trophy_dialog_init,
         "sceNpTrophySetupDialogGetStatus" => crate::system::trophy_dialog_status,
         "sceNpTrophySetupDialogGetResult" => crate::system::trophy_dialog_result,

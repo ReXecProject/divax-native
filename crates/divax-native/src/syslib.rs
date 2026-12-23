@@ -637,6 +637,9 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8144_8660, crate::setup::release_program),
     (0x8144_8740, crate::setup::unregister_program),
     (0x8144_8630, crate::setup::display_finish),
+    // BGM port acquisition called from SoundSystem::init (`0x8138dc80`)
+    (0x8144_89f0, zero), // sceAppMgrAcquireBgmPort
+    (0x8144_8a00, zero), // sceAppMgrReleaseBgmPort
     // Cross-Save sequence menus replaced at compile time with Custom Songs
     (0x8113_cf26, cross_save_seq_replace),
     (0x8113_f95e, cross_save_seq_replace),
@@ -744,8 +747,6 @@ pub static DEAD: &[(u32, GuestFn)] = &[
     (0x8144_8790, unreachable), // sceGxmEndScene
     (0x8144_87a0, unreachable), // sceDisplaySetFrameBuf
     (0x8144_87b0, unreachable), // sceDisplayWaitVblankStartMulti
-    (0x8144_89f0, unreachable), // sceAppMgrAcquireBgmPort
-    (0x8144_8a00, unreachable), // sceAppMgrReleaseBgmPort
     (0x8144_9390, unreachable), // __sce_aeabi_idiv0
     (0x8144_94d0, unreachable), // sceKernelSignalLwCondAll
     (0x8144_9500, unreachable), // __sce_aeabi_ldiv0

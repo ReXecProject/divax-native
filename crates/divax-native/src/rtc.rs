@@ -186,6 +186,104 @@ pub fn convert_zone(cpu: &mut Cpu, mem: &mut GuestMemory) {
     cpu.r[0] = 0;
 }
 
+const SCE_RTC_ERROR_INVALID_VALUE: u32 = 0x8025_1001;
+
+fn tick_add_scaled(cpu: &mut Cpu, mem: &mut GuestMemory, amount: i128, unit_us: i128) {
+    let (dst, src) = (cpu.r[0], cpu.r[1]);
+    if dst == 0 || src == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let base = i128::from(get_u64(cpu, mem, src));
+    let Some(next) = amount.checked_mul(unit_us).and_then(|d| base.checked_add(d)) else {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_VALUE;
+        return;
+    };
+    if next < 0 || next > i128::from(u64::MAX) {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_VALUE;
+        return;
+    }
+    put_u64(cpu, mem, dst, next as u64);
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcTickAddMinutes(SceRtcTick *dst, const SceRtcTick *src, SceLong64 num)` (r2:r3).
+pub fn tick_add_minutes(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let num = (u64::from(cpu.r[2]) | (u64::from(cpu.r[3]) << 32)) as i64;
+    tick_add_scaled(cpu, mem, i128::from(num), 60_000_000);
+}
+
+/// `int sceRtcTickAddHours(SceRtcTick *dst, const SceRtcTick *src, int num)`.
+pub fn tick_add_hours(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let num = cpu.r[2] as i32;
+    tick_add_scaled(cpu, mem, i128::from(num), 3_600_000_000);
+}
+
+/// `int sceRtcTickAddDays(SceRtcTick *dst, const SceRtcTick *src, int num)`.
+pub fn tick_add_days(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let num = cpu.r[2] as i32;
+    tick_add_scaled(cpu, mem, i128::from(num), 86_400_000_000);
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+/// `int sceRtcTickAddYears(SceRtcTick *dst, const SceRtcTick *src, int num)`.
+pub fn tick_add_years(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (dst, src, num) = (cpu.r[0], cpu.r[1], cpu.r[2] as i32);
+    if dst == 0 || src == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let mut dt = date_time(get_u64(cpu, mem, src));
+    let year = i64::from(u16::from_le_bytes([dt[0], dt[1]])) + i64::from(num);
+    if !(1..=9999).contains(&year) {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_VALUE;
+        return;
+    }
+    let month = i64::from(u16::from_le_bytes([dt[2], dt[3]]));
+    let day = i64::from(u16::from_le_bytes([dt[4], dt[5]])).min(days_in_month(year, month));
+    dt[0..2].copy_from_slice(&(year as u16).to_le_bytes());
+    dt[4..6].copy_from_slice(&(day as u16).to_le_bytes());
+    put_u64(cpu, mem, dst, tick(&dt));
+    cpu.r[0] = 0;
+}
+
+/// `int sceRtcFormatRFC3339LocalTime(char *pszDateTime, const SceRtcTick *pUtc)`.
+pub fn format_rfc3339_local(cpu: &mut Cpu, mem: &mut GuestMemory) {
+    let (out, input) = (cpu.r[0], cpu.r[1]);
+    if out == 0 || input == 0 {
+        cpu.r[0] = SCE_RTC_ERROR_INVALID_POINTER;
+        return;
+    }
+    let dt = date_time(get_u64(cpu, mem, input));
+    let h = |i: usize| u16::from_le_bytes([dt[i], dt[i + 1]]);
+    let micro = u32::from_le_bytes([dt[12], dt[13], dt[14], dt[15]]);
+    let text = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:02}Z\0",
+        h(0),
+        h(2),
+        h(4),
+        h(6),
+        h(8),
+        h(10),
+        micro / 10_000
+    );
+    write(cpu, mem, out, text.as_bytes());
+    cpu.r[0] = 0;
+}
+
 /// The engine's links (`0x814475b0…`, `0x814487c0`) and libfios2's (`0xb2223ba8`, `GetTime64_t`).
 pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8144_75b0, convert_zone),
@@ -224,5 +322,59 @@ mod tests {
             ),
             (2, 29)
         );
+    }
+
+    #[test]
+    fn tick_add_and_rfc3339_work() {
+        let mut mem = GuestMemory::new(0x1000).unwrap();
+        let mut c = Cpu::new();
+        // 2024-02-29 12:30:45.123456 UTC (leap day)
+        let mut dt = [0u8; 16];
+        for (i, v) in [2024u16, 2, 29, 12, 30, 45].into_iter().enumerate() {
+            dt[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        dt[12..16].copy_from_slice(&123_456u32.to_le_bytes());
+        let src = tick(&dt);
+        mem.write_bytes(0x100, &src.to_le_bytes()).unwrap();
+
+        // +1 year clamps Feb 29 -> Feb 28 2025
+        c.r[0] = 0x200;
+        c.r[1] = 0x100;
+        c.r[2] = 1;
+        tick_add_years(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        let next = get_u64(&mut c, &mem, 0x200);
+        let nd = date_time(next);
+        let h = |i: usize| u16::from_le_bytes([nd[i], nd[i + 1]]);
+        assert_eq!((h(0), h(2), h(4)), (2025, 2, 28));
+
+        // +2 days, +3 hours, +15 minutes
+        c.r[0] = 0x200;
+        c.r[1] = 0x100;
+        c.r[2] = 2;
+        tick_add_days(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        assert_eq!(get_u64(&mut c, &mem, 0x200), src + 2 * 86_400_000_000);
+        c.r[0] = 0x200;
+        c.r[1] = 0x100;
+        c.r[2] = 3;
+        tick_add_hours(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        assert_eq!(get_u64(&mut c, &mem, 0x200), src + 3 * 3_600_000_000);
+        c.r[0] = 0x200;
+        c.r[1] = 0x100;
+        c.r[2] = 15;
+        c.r[3] = 0;
+        tick_add_minutes(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        assert_eq!(get_u64(&mut c, &mem, 0x200), src + 15 * 60_000_000);
+
+        // RFC3339 format
+        c.r[0] = 0x300;
+        c.r[1] = 0x100;
+        format_rfc3339_local(&mut c, &mut mem);
+        assert_eq!(c.r[0], 0);
+        let out = mem.read_bytes(0x300, 24).unwrap();
+        assert_eq!(&out, b"2024-02-29T12:30:45.12Z\0");
     }
 }

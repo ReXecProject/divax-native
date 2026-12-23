@@ -189,7 +189,7 @@ fn relax(words: &mut Vec<u32>, functions: &[String]) {
             OP_FUNCTION_CALL => {
                 let callee = names.get(&ins[3]).map(String::as_str);
                 inputs.insert(ins[2], ins[4..].to_vec());
-                if !matches!(callee, Some("h16" | "pf16" | "fin")) {
+                if !matches!(callee, Some("h16" | "pf16" | "fin" | "texp")) {
                     exact.extend_from_slice(&ins[4..]);
                 }
             }
@@ -295,5 +295,29 @@ fn fb(b: u32) -> f32 { return bitcast<f32>(b); }
         // x.x * v.z and a * 2.0 are relaxed; v.xy * 0.5 (coordinates) and x.y + v.w (bits)
         // are not.
         assert_eq!(words.len() - before, 2 * 3);
+    }
+
+    #[test]
+    fn half_math_does_not_poison_upstream_of_texp() {
+        let source = r#"
+fn nan(v: f32) -> bool { return (bitcast<u32>(v) & 0x7fffffffu) > 0x7f800000u; }
+fn texp(v: f32) -> f32 { return select(exp2(v), 1.0, nan(v)); }
+@fragment fn fmain(@location(0) v: vec4<f32>) -> @location(0) vec4<f32> {
+  let c = texp(v.x * v.y);
+  return vec4<f32>(c, c, c, 1.0);
+}
+"#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+        let options = spv::Options { lang_version: (1, 3), ..spv::Options::default() };
+        let pipeline =
+            spv::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: "fmain".into() };
+        let mut words = spv::write_vec(&module, &info, &options, Some(&pipeline)).unwrap();
+        let before = words.len();
+        relax(&mut words, &function_names(&module, &info, "fmain"));
+        // v.x * v.y feeding `texp` must stay eligible for RelaxedPrecision (FP16).
+        assert_eq!(words.len() - before, 3);
     }
 }

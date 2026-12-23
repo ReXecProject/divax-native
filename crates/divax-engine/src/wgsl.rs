@@ -86,7 +86,7 @@ fn pi(v: f32, lo: f32, hi: f32) -> u32 {
   if (nan(v)) { return 0u; }
   return bitcast<u32>(i32(clamp(v, lo, hi)));
 }
-fn texp(v: f32) -> f32 { if (nan(v)) { return 1.0; } return exp2(v); }
+fn texp(v: f32) -> f32 { return select(exp2(v), 1.0, nan(v)); }
 fn shl(a: u32, n: u32) -> u32 { return select(0u, a << (n & 31u), n < 32u); }
 fn shr(a: u32, n: u32) -> u32 { return select(0u, a >> (n & 31u), n < 32u); }
 fn rotl(a: u32, n: u32) -> u32 { let k = n & 31u; return (a << k) | (a >> ((32u - k) & 31u)); }

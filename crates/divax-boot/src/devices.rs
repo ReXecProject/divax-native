@@ -605,9 +605,10 @@ fn locked_frame_fits(locked: u64, frame: u64) -> bool {
 
 /// The next locked target and its ideal: from the previous pair, the ideal
 /// advances `count` steps from the last ideal, then snaps to the nearest grid
-/// point (never behind the last snapped target's half-step). A wait that
-/// arrives more than a step past its ideal target hands over now and resyncs
-/// the ideal to now, instead of sleeping through the next grid point.
+/// point (never closer than one full `grid` spacing after the last snapped
+/// target, so phase slips cannot emit back-to-back 8.3 ms half-frames). A wait
+/// that arrives more than a step past its ideal target hands over now and
+/// resyncs the ideal to now, instead of sleeping through the next grid point.
 /// `(0, 0)` previous means no lock yet: anchor at the first grid point at or
 /// after `now`.
 fn locked_next(
@@ -629,7 +630,7 @@ fn locked_next(
         // monitor's exact vblank grid so phase lock is never lost.
         return (now, grid_nearest(now, anchor, grid));
     }
-    let target = grid_nearest(wanted, anchor, grid).max(prev_snapped + grid / 2);
+    let target = grid_nearest(wanted, anchor, grid).max(prev_snapped + grid);
     (target, wanted)
 }
 
@@ -1355,6 +1356,18 @@ mod press_tests {
         assert_eq!(
             locked_next(snapped, ideal, 1, step, grid, anchor, late),
             (late, grid_nearest(late, anchor, grid))
+        );
+        // When phase drifts backward past half a grid on a 60 Hz display, enforce
+        // at least one full grid spacing so we never emit back-to-back 8.3 ms frames.
+        let g60 = 16_677_785u64;
+        let step60 = g60 / 2;
+        let prev_s = 1_000_000_000u64;
+        let drifted_anchor = prev_s + g60 / 2 + 100_000;
+        let (next_s, _) = locked_next(prev_s, prev_s, 2, step60, g60, drifted_anchor, prev_s + 1_000_000);
+        assert!(
+            next_s >= prev_s + g60,
+            "expected >= 1 full grid spacing ({g60}), got {}",
+            next_s - prev_s
         );
     }
 }

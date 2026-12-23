@@ -93,28 +93,59 @@ pub unsafe fn g_81042d42(c: &mut Cpu, _: &mut GuestMemory) {
 /// nominal FPS field so drops between 30 and 60 FPS compensate properly.
 fn catchup_mult(fps: f32, den: f32) -> f32 {
     if den > 0.001 {
-        (fps / den).clamp(1.0, 4.0)
+        (fps / den).clamp(1.0, 2.0)
     } else {
         1.0
     }
 }
 
 /// Time-source ratio step replacing `getTimeScale() * (nominal_fps / measured_fps)` =
-/// `60.0 / measured_fps` (clamped so loading/F12 hitches never teleport animations).
+/// `60.0 / measured_fps`. Never drops below `1.0` on 8 ms catch-up burst frames (which caused
+/// transient `0.5×` slow motion in Diva X) and caps upward catch-up at `2.0` (30 FPS real time)
+/// so loading/F12 hitches never teleport animations.
 fn time_source_ratio_step(den: f32) -> Option<f32> {
     if den < 0.001 {
         None
     } else {
-        Some((60.0 / den).clamp(0.25, 4.0))
+        Some((60.0 / den).clamp(1.0, 2.0))
     }
 }
 
-/// Return address inside Diva X's `g_8120efde` AET updater where `s18` already came from
-/// `this->time_source_24->vtable[2]()` (scaled for 60 FPS).
+/// Return address inside Diva X's `g_8120efde` AET updater where `s18` came from
+/// `this->time_source_24->vtable[2]()`.
 const DIVAX_AET_UPDATE_LR: u32 = 0x8120_f01d;
 
+/// Return address inside Diva X's `g_81042358` where `base+0x24`/`base+0x28` counts how many
+/// times `task+0x75` tasks (`RobMgr`, character/3D motion) step this frame. At 60 FPS, returning
+/// the halved `0.5` delta alternates `base+0x28` between `0` and `1`, skipping `RobMgr` every
+/// other frame and running 3D characters at 30 Hz (0.5× slow motion) while `getTimeScale()` and
+/// `g_813dad50()` are already scaled to `1.0`.
+const DIVAX_TASK_ACCUM_LR: u32 = 0x8104_23a9;
+
+/// Check whether `vtable[2]` is one of Diva X's 60-FPS-scaled `TimeSource::getStep()` methods
+/// (as opposed to a fixed-step source like `0x813e_5a38` that returns raw `*(f32*)(this + 8)`).
+fn is_scaled_time_source_fn(entry: u32) -> bool {
+    matches!(
+        entry & !1,
+        0x813d_ad04 | 0x813d_ad30 | 0x813d_ad50 | 0x813e_49a0 | 0x810f_30d8 | 0x810f_31dc
+    )
+}
+
 fn divax_get_delta_unscaled(lr: u32, m: &GuestMemory, obj: u32) -> bool {
-    lr == DIVAX_AET_UPDATE_LR && m.read_u32(obj.wrapping_add(0x24)).unwrap_or(0) != 0
+    if lr != DIVAX_AET_UPDATE_LR {
+        return false;
+    }
+    let ts = m.read_u32(obj.wrapping_add(0x24)).unwrap_or(0);
+    if ts == 0 {
+        return false;
+    }
+    let vtable = m.read_u32(ts).unwrap_or(0);
+    let entry = if vtable != 0 {
+        m.read_u32(vtable.wrapping_add(8)).unwrap_or(0)
+    } else {
+        0
+    };
+    is_scaled_time_source_fn(entry)
 }
 
 /// Read Diva X's raw engine delta multiplier from the timing struct at `base`.
@@ -137,11 +168,12 @@ fn raw_delta_x_at(m: &GuestMemory, fps: f32) -> f32 {
     raw_delta_x_struct(m, base, fps)
 }
 
-/// Compute Diva X `getDelta()` (`0x8100_53b8`), skipping scaling for `g_8120efde` when its
-/// `time_source_24` already returned a 60 FPS-scaled step.
+/// Compute Diva X `getDelta()` (`0x8100_53b8`), skipping scaling for `g_81042358`'s task-step
+/// accumulator (so `task+0x75` / `RobMgr` runs every 60 Hz frame instead of every other frame) and
+/// for `g_8120efde` when its `time_source_24` already returned a 60 FPS-scaled step.
 fn divax_get_delta(m: &GuestMemory, base: u32, lr: u32, obj: u32, fps: f32) -> (f32, f32, bool) {
     let raw = raw_delta_x_struct(m, base, fps);
-    if divax_get_delta_unscaled(lr, m, obj) {
+    if lr == DIVAX_TASK_ACCUM_LR || divax_get_delta_unscaled(lr, m, obj) {
         (raw, raw, false)
     } else {
         (raw, raw * (30.0 / fps), true)
@@ -238,7 +270,7 @@ fn trace_divax_struct(m: &GuestMemory, base: u32, den: f32, step: f32, field4: f
 /// Project DIVA X: `g_813dad50` returns `0.0` if `den < 0.001`, otherwise multiplies
 /// `getDelta() * getTimeScale() * *(f32*)(this + 4) * (num / den)`. Because `num` (`+0x30`)
 /// stays frozen at the Vita's `30.0` nominal FPS while `den` (`+0x34`) measures live FPS,
-/// `scale * (num / den)` simplifies to `60.0 / den` (clamped to `[0.25, 4.0]`).
+/// `scale * (num / den)` simplifies to `60.0 / den` (clamped to `[1.0, 2.0]`).
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
@@ -537,11 +569,13 @@ mod tests {
         };
         // At 60 FPS with stale nominal 30.0, step is 60/60 = 1.0 (not 30/60 = 0.5).
         assert_eq!(eval(1.0, field4, 60.0), field4);
+        // At 120 FPS (8.3 ms catch-up burst frame), step floors at 1.0 so motion never halves.
+        assert_eq!(eval(1.0, field4, 120.0), field4);
         // At 45 FPS, step scales smoothly by 60/45.
         let at_45 = eval(1.0, field4, 45.0);
         assert!((at_45 - (60.0 / 45.0) * field4).abs() < 1e-6);
-        // At 5 FPS, step clamps to 4.0 to prevent teleporting on hitches.
-        assert_eq!(eval(1.0, field4, 5.0), 4.0 * field4);
+        // At 5 FPS, step clamps to 2.0 to prevent teleporting on hitches.
+        assert_eq!(eval(1.0, field4, 5.0), 2.0 * field4);
         // Below 0.001 FPS, returns 0.0.
         assert_eq!(eval(1.0, field4, 0.0), 0.0);
     }
@@ -557,11 +591,11 @@ mod tests {
         m.write_u32(base + 0x34, 45.0_f32.to_bits()).unwrap();
         let dt = raw_delta_x_struct(&m, base, 60.0);
         assert!((dt - 60.0 / 45.0).abs() < 1e-6);
-        // Guard against near-zero denominator and clamp large drops to 4.0.
+        // Guard against near-zero denominator and clamp large drops to 2.0.
         m.write_u32(base + 0x34, 0.0_f32.to_bits()).unwrap();
         assert_eq!(raw_delta_x_struct(&m, base, 60.0), 1.0);
         m.write_u32(base + 0x34, 5.0_f32.to_bits()).unwrap();
-        assert_eq!(raw_delta_x_struct(&m, base, 60.0), 4.0);
+        assert_eq!(raw_delta_x_struct(&m, base, 60.0), 2.0);
         // Flag clear returns base_dt directly.
         m.write_u8(base + 0x2c, 0).unwrap();
         assert_eq!(raw_delta_x_struct(&m, base, 60.0), 1.0);
@@ -599,16 +633,43 @@ mod tests {
         assert_eq!(aet_null_dt, 0.5);
         assert!(aet_null_rec);
 
-        // g_8120efde with non-NULL time_source_24 gets raw unscaled 1.0 without recording.
-        m.write_u32(obj + 0x24, 0x8200_1234).unwrap();
+        // g_8120efde with a 60-FPS-scaled time_source_24 (`g_813dad50`) gets raw unscaled 1.0
+        // without recording pause/resume state.
+        let ts = 0x400_u32;
+        let vt = 0x480_u32;
+        m.write_u32(obj + 0x24, ts).unwrap();
+        m.write_u32(ts, vt).unwrap();
+        m.write_u32(vt + 8, 0x813d_ad51).unwrap();
         let (_, aet_ts_dt, aet_ts_rec) = divax_get_delta(&m, base, DIVAX_AET_UPDATE_LR, obj, 60.0);
         assert_eq!(aet_ts_dt, 1.0);
         assert!(!aet_ts_rec);
 
-        // Paused (base_dt == 0.0) stays 0.0 even for AET with time_source_24.
+        // g_8120efde with a fixed/unscaled time_source_24 (`0x813e5a38`) must still be halved
+        // to 0.5 at 60 FPS so menu transitions do not run at 2× speed.
+        m.write_u32(vt + 8, 0x813e_5a39).unwrap();
+        let (_, aet_fixed_dt, aet_fixed_rec) =
+            divax_get_delta(&m, base, DIVAX_AET_UPDATE_LR, obj, 60.0);
+        assert_eq!(aet_fixed_dt, 0.5);
+        assert!(aet_fixed_rec);
+
+        // Paused (base_dt == 0.0) stays 0.0 even for AET with a scaled time_source_24.
+        m.write_u32(vt + 8, 0x813d_ad51).unwrap();
         m.write_u32(base + 0x1c, 0.0_f32.to_bits()).unwrap();
         let (_, paused_dt, paused_rec) = divax_get_delta(&m, base, DIVAX_AET_UPDATE_LR, obj, 60.0);
         assert_eq!(paused_dt, 0.0);
         assert!(!paused_rec);
+
+        // g_81042358's task-step accumulator (`RobMgr` / `task+0x75`) gets raw 1.0 at 60 FPS so
+        // 3D characters update every frame (60 Hz) instead of every other frame (30 Hz), and 0.0
+        // when paused, without clobbering pause/resume delta recording.
+        m.write_u32(base + 0x1c, 1.0_f32.to_bits()).unwrap();
+        let (_, task_dt, task_rec) = divax_get_delta(&m, base, DIVAX_TASK_ACCUM_LR, obj, 60.0);
+        assert_eq!(task_dt, 1.0);
+        assert!(!task_rec);
+        m.write_u32(base + 0x1c, 0.0_f32.to_bits()).unwrap();
+        let (_, task_paused_dt, task_paused_rec) =
+            divax_get_delta(&m, base, DIVAX_TASK_ACCUM_LR, obj, 60.0);
+        assert_eq!(task_paused_dt, 0.0);
+        assert!(!task_paused_rec);
     }
 }
