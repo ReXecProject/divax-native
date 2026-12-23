@@ -10,6 +10,9 @@ cargo test --workspace
 cargo clippy --workspace -- -D warnings
 ```
 
+On Windows, build the launcher (`divax-ui`) with `CARGO_PROFILE_RELEASE_LTO=off`, as `bundle-windows.ps1`
+does: with LTO an accessibility object is released twice and the window hangs blank.
+
 From macOS/Linux, check cross-target builds cleanly without needing cross-linkers using `./scripts/cross-check.sh`.
 
 ### NEON on x86-64

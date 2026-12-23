@@ -126,7 +126,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (platform, api) = match std::env::consts::OS {
         "macos" => ("macOS", "Metal"),
         "linux" => ("Linux", "Vulkan"),
-        _ => ("Windows", "Direct3D 12 / 11"),
+        _ => ("Windows", "Vulkan"),
     };
     ui.set_platform(platform.into());
     ui.set_graphics_api(api.into());
