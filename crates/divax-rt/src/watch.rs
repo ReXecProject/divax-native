@@ -326,5 +326,21 @@ mod tests {
         let other = protect(&mem, 4 * page, page).unwrap();
         mem.write_bytes(page + 200, &[1, 2, 3]).unwrap();
         assert!(!written_since(&mem, 4 * page, page, other));
+        // Windows: a file read lands in a watched range, and counts as a write.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let path = std::env::temp_dir().join(format!("divax-watch-{}", std::process::id()));
+            let payload: Vec<u8> = (0..page).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &payload).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let epoch = protect(&mem, 8 * page, page).unwrap();
+            let dst = mem.slice_mut(8 * page, page).unwrap();
+            assert_eq!(file.seek_read(dst, 0).unwrap(), payload.len());
+            assert_eq!(mem.read_bytes(8 * page, page).unwrap(), payload);
+            assert!(written_since(&mem, 8 * page, page, epoch));
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

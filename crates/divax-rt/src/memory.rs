@@ -685,31 +685,6 @@ mod tests {
         assert_eq!(mem.read_u8(17), Some(0xAA));
         assert_eq!(mem.read_u8(17 + PAGE as u32), Some(0xBB));
         assert_eq!(mem.read_u8(17 + (PAGE * 2 + 52) as u32), Some(0xCC));
-
-        #[cfg(windows)]
-        {
-            use std::io::Write;
-            use std::os::windows::fs::FileExt;
-            let path = std::env::temp_dir().join(format!(
-                "divax_rt_slice_mut_{}.bin",
-                std::process::id()
-            ));
-            let payload: Vec<u8> = (0..(PAGE * 2 + 37)).map(|i| (i % 251) as u8).collect();
-            std::fs::File::create(&path)
-                .unwrap()
-                .write_all(&payload)
-                .unwrap();
-            let file = std::fs::File::open(&path).unwrap();
-            let epoch = crate::watch::protect(&mem, 64, payload.len() as u32);
-            let dst = mem.slice_mut(64, payload.len() as u32).unwrap();
-            let read = file.seek_read(dst, 0).unwrap();
-            assert_eq!(read, payload.len());
-            assert_eq!(mem.read_bytes(64, payload.len() as u32).unwrap(), payload);
-            if let Some(ep) = epoch {
-                assert!(crate::watch::written_since(&mem, 64, payload.len() as u32, ep));
-            }
-            let _ = std::fs::remove_file(path);
-        }
     }
 
     #[test]
