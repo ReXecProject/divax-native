@@ -208,14 +208,17 @@ fn build_windows(
 }
 
 /// Stage `<bundle>/divax.exe` + `<bundle>/Game/<TitleId>/{app0,exec}`: the folder a player
-/// runs (native Windows, or Proton/Wine with `DIVAX_DATA_DIR` pointed at the bundle).
+/// runs as it is (native Windows, or Proton/Wine).
 fn stage_bundle(layout: &Layout, exe: &Path) -> Result<PathBuf, String> {
     progress(0.82, "staging the Windows bundle folder");
     let bundle = layout.workspace.join("windows");
-    if bundle.exists() {
-        std::fs::remove_dir_all(&bundle).map_err(|e| format!("{}: {e}", bundle.display()))?;
-    }
     let game_dst = bundle.join("Game").join(layout.game.spec().title_id);
+    // Only what is staged again: the saves and settings of a bundle played from here stay.
+    for old in ["app0", "exec"].map(|dir| game_dst.join(dir)) {
+        if old.exists() {
+            std::fs::remove_dir_all(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+        }
+    }
     std::fs::create_dir_all(&game_dst).map_err(|e| format!("{}: {e}", game_dst.display()))?;
     divax_core::game::copy_tree(&layout.app0, &game_dst.join("app0"))
         .map_err(|e| e.to_string())?;
@@ -225,10 +228,8 @@ fn stage_bundle(layout: &Layout, exe: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("copy {}: {e}", exe.display()))?;
     let readme = format!(
         "DivaX Native — {} for Windows ({}).\n\n\
-         Native Windows: run divax.exe in this folder (data, saves and shader cache stay here).\n\
-         Proton / Wine:  DIVAX_DATA_DIR=<this folder> wine divax.exe\n\
-         (Steam: add divax.exe as a non-Steam game and set its launch options to\n\
-          DIVAX_DATA_DIR=\"<this folder>\" %command%.)\n",
+         Run divax.exe. Settings, saves and the shader cache stay in this folder.\n\
+         Proton: add divax.exe to Steam as a non-Steam game, or run it with Wine.\n",
         layout.game.spec().title, TARGET_TRIPLE
     );
     std::fs::write(bundle.join("README.txt"), readme).map_err(|e| e.to_string())?;

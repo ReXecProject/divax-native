@@ -9,7 +9,7 @@
 #[cfg(not(target_vendor = "uwp"))]
 mod desktop {
     use divax_input_core::{
-        Controller, ControllerKind, Pulse, RawGamepad, Target, detect_kind, pressed_inputs,
+        Controller, ControllerKind, Pulse, RawGamepad, Target, detect_kind,
     };
     use divax_core::GamepadLayout;
     use std::sync::OnceLock;
@@ -565,6 +565,7 @@ mod desktop {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use divax_input_core::pressed_inputs;
 
         #[test]
         fn axes_and_buttons_read_as_on_other_systems() {
