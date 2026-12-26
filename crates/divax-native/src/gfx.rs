@@ -147,21 +147,43 @@ pub(crate) fn try_fe() -> Option<&'static Frontend> {
 const DEVICE: u32 = 0x8153_a538;
 const DEVICE_DIVAF: u32 = 0x8198_56b8;
 const DEVICE_DIVAF2: u32 = 0x81d1_e2a8;
+const D_DIRTY_X: u32 = 0x3_047c;
+const D_DIRTY_F: u32 = 0x3_05ec;
+const D_DIRTY_F2: u32 = 0x3_0a94;
 static ACTIVE_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEVICE);
+static ACTIVE_D_DIRTY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(D_DIRTY_X);
 
-/// Select the guest `DEVICE` global address for the active title.
+/// Select the guest `DEVICE` and `D_DIRTY` offsets for the active title.
+/// Across all three titles: `DEPTH = DEVICE + D_DIRTY - 0x7c` and
+/// `POLYGON = DEVICE + D_DIRTY + 0x580`.
 pub fn set_title(title_id: &str) {
-    let addr = match title_id {
-        "PCSB00419" => DEVICE_DIVAF,
-        "PCSB00554" => DEVICE_DIVAF2,
-        _ => DEVICE,
+    let (addr, dirty) = match title_id {
+        "PCSB00419" => (DEVICE_DIVAF, D_DIRTY_F),
+        "PCSB00554" => (DEVICE_DIVAF2, D_DIRTY_F2),
+        _ => (DEVICE, D_DIRTY_X),
     };
     ACTIVE_DEVICE.store(addr, std::sync::atomic::Ordering::Relaxed);
+    ACTIVE_D_DIRTY.store(dirty, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[inline]
 fn device_addr() -> u32 {
     ACTIVE_DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+fn dirty_offset() -> u32 {
+    ACTIVE_D_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+fn depth_addr() -> u32 {
+    device_addr() + dirty_offset() - 0x7c
+}
+
+#[inline]
+fn polygon_addr() -> u32 {
+    device_addr() + dirty_offset() + 0x580
 }
 const D_CONTEXT: u32 = 0x3c;
 const D_TARGET_INDEX: u32 = 0x140;
@@ -169,8 +191,6 @@ const D_TARGET_STRIDE: u32 = 0x4c;
 const D_TARGET_COLOR: u32 = 0x64;
 const D_FRAGMENT_VARIANT: u32 = 0x3_0400;
 const D_BONES: u32 = 0x3_046c;
-const D_POLYGON: u32 = 0x3_09fc;
-const D_DIRTY: u32 = 0x3_047c;
 const D_TEXTURES: u32 = 0x12_11ac;
 const D_ATTRIBUTES: u32 = 0xc48;
 const D_INDEX_BASE: u32 = 0x2_cb70;
@@ -457,9 +477,10 @@ pub unsafe fn g_81362f0e(c: &mut Cpu, m: &mut GuestMemory) {
 }
 
 fn set_polygon(m: &mut GuestMemory, mode: u32) {
-    w32(m, DEVICE + D_POLYGON, mode);
-    let dirty = r32(m, DEVICE + D_DIRTY) | 8;
-    w32(m, DEVICE + D_DIRTY, dirty);
+    w32(m, polygon_addr(), mode);
+    let dirty_at = device_addr() + dirty_offset();
+    let dirty = r32(m, dirty_at) | 8;
+    w32(m, dirty_at, dirty);
     (fe().set_polygon_mode)(context(m), polygon_mode(mode));
 }
 
@@ -526,7 +547,6 @@ pub unsafe fn g_813770ce(c: &mut Cpu, m: &mut GuestMemory) {
 
 /// The device's own state block (`DEVICE + 0x30478`): dirty flags at `+4`, then GL-style state.
 const STATE: u32 = DEVICE + 0x3_0478;
-const DEPTH: u32 = DEVICE + 0x3_0400;
 const S_DIRTY: u32 = 0x4;
 const S_CULL_ON: u32 = 0x58c;
 const S_CULL_FACE: u32 = 0x590;
@@ -621,9 +641,10 @@ pub unsafe fn g_81362a42(c: &mut Cpu, m: &mut GuestMemory) {
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
 pub unsafe fn g_81362ab0(c: &mut Cpu, m: &mut GuestMemory) {
     let func = c.r[0];
-    mark(m, DEPTH + 0x7c, 0x100);
-    w32(m, DEPTH + 0xe0, func);
-    depth_func(m, m.read_u8(DEPTH + 0xf0).unwrap_or(0) != 0, func);
+    let depth = depth_addr();
+    mark(m, depth + 0x7c, 0x100);
+    w32(m, depth + 0xe0, func);
+    depth_func(m, m.read_u8(depth + 0xf0).unwrap_or(0) != 0, func);
 }
 
 /// Where `State::setEnabled` keeps a capability's switch: the byte's offset in the state and the
@@ -698,8 +719,9 @@ pub unsafe fn g_81362b2e(c: &mut Cpu, m: &mut GuestMemory) {
 #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
 pub unsafe fn g_81362b6c(c: &mut Cpu, m: &mut GuestMemory) {
     let on = c.r[0] as u8;
-    mark(m, DEPTH + 0x7c, 0x100);
-    let _ = m.write_u8(DEPTH + 0xf1, on);
+    let depth = depth_addr();
+    mark(m, depth + 0x7c, 0x100);
+    let _ = m.write_u8(depth + 0xf1, on);
     (fe().set_depth_write)(context(m), on != 0);
 }
 
@@ -1138,14 +1160,18 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
 
 pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
     (0x813d_5a54, g_81362a42),
+    (0x813d_5ac2, g_81362ab0),
     (0x813d_6060, g_81362eca),
+    (0x813d_60a4, g_81362f0e),
     (0x813d_73e4, g_81363c8a),
 ];
 
 pub static ENGINE_DIVAF2: &[(u32, GuestFn)] = &[
     (0x814d_c9de, g_813623be),
     (0x814d_d078, g_81362a42),
+    (0x814d_d0e6, g_81362ab0),
     (0x814d_d50c, g_81362eca),
+    (0x814d_d550, g_81362f0e),
     (0x814d_d61c, g_81362fd0),
     (0x814d_e642, g_81363c8a),
     (0x814e_1190, g_81367310),
@@ -1165,7 +1191,11 @@ pub fn engine_for(title_id: &str) -> &'static [(u32, GuestFn)] {
 #[unsafe(no_mangle)]
 pub unsafe fn g_813d5a54(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362a42(c, m) } }
 #[unsafe(no_mangle)]
+pub unsafe fn g_813d5ac2(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362ab0(c, m) } }
+#[unsafe(no_mangle)]
 pub unsafe fn g_813d6060(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362eca(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_813d60a4(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362f0e(c, m) } }
 #[unsafe(no_mangle)]
 pub unsafe fn g_813d73e4(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81363c8a(c, m) } }
 
@@ -1174,7 +1204,11 @@ pub unsafe fn g_814dc9de(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_813623be
 #[unsafe(no_mangle)]
 pub unsafe fn g_814dd078(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362a42(c, m) } }
 #[unsafe(no_mangle)]
+pub unsafe fn g_814dd0e6(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362ab0(c, m) } }
+#[unsafe(no_mangle)]
 pub unsafe fn g_814dd50c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362eca(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814dd550(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362f0e(c, m) } }
 #[unsafe(no_mangle)]
 pub unsafe fn g_814dd61c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362fd0(c, m) } }
 #[unsafe(no_mangle)]
