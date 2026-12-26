@@ -145,6 +145,24 @@ pub(crate) fn try_fe() -> Option<&'static Frontend> {
 
 /// The engine's graphics device and its fields.
 const DEVICE: u32 = 0x8153_a538;
+const DEVICE_DIVAF: u32 = 0x8198_56b8;
+const DEVICE_DIVAF2: u32 = 0x81d1_e2a8;
+static ACTIVE_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEVICE);
+
+/// Select the guest `DEVICE` global address for the active title.
+pub fn set_title(title_id: &str) {
+    let addr = match title_id {
+        "PCSB00419" => DEVICE_DIVAF,
+        "PCSB00554" => DEVICE_DIVAF2,
+        _ => DEVICE,
+    };
+    ACTIVE_DEVICE.store(addr, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn device_addr() -> u32 {
+    ACTIVE_DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+}
 const D_CONTEXT: u32 = 0x3c;
 const D_TARGET_INDEX: u32 = 0x140;
 const D_TARGET_STRIDE: u32 = 0x4c;
@@ -166,7 +184,7 @@ const TARGET_BEGIN: u32 = 0x8137_0070;
 const TARGET_END: u32 = 0x8137_0082;
 
 fn context(m: &GuestMemory) -> u32 {
-    r32(m, DEVICE + D_CONTEXT)
+    r32(m, device_addr() + D_CONTEXT)
 }
 
 /// The engine's polygon modes (GL's `GL_POINT`, `GL_LINE`, `GL_FILL` as 0x18c..0x18e in its own
@@ -1117,6 +1135,49 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8136_3106, g_81363106),
     (0x8136_3c8a, g_81363c8a),
 ];
+
+pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
+    (0x813d_5a54, g_81362a42),
+    (0x813d_6060, g_81362eca),
+    (0x813d_73e4, g_81363c8a),
+];
+
+pub static ENGINE_DIVAF2: &[(u32, GuestFn)] = &[
+    (0x814d_c9de, g_813623be),
+    (0x814d_d078, g_81362a42),
+    (0x814d_d50c, g_81362eca),
+    (0x814d_d61c, g_81362fd0),
+    (0x814d_e642, g_81363c8a),
+];
+
+/// Per-title graphics state override table (shared across all three titles once `DEVICE` is set
+/// via [`set_title`]).
+pub fn engine_for(title_id: &str) -> &'static [(u32, GuestFn)] {
+    match title_id {
+        "PCSB01007" => ENGINE,
+        "PCSB00419" => ENGINE_DIVAF,
+        "PCSB00554" => ENGINE_DIVAF2,
+        _ => &[],
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn g_813d5a54(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362a42(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_813d6060(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362eca(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_813d73e4(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81363c8a(c, m) } }
+
+#[unsafe(no_mangle)]
+pub unsafe fn g_814dc9de(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_813623be(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814dd078(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362a42(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814dd50c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362eca(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814dd61c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362fd0(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814de642(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81363c8a(c, m) } }
 
 #[cfg(test)]
 mod tests {
