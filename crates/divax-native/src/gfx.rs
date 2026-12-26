@@ -1148,6 +1148,7 @@ pub static ENGINE_DIVAF2: &[(u32, GuestFn)] = &[
     (0x814d_d50c, g_81362eca),
     (0x814d_d61c, g_81362fd0),
     (0x814d_e642, g_81363c8a),
+    (0x814e_1190, g_81367310),
 ];
 
 /// Per-title graphics state override table (shared across all three titles once `DEVICE` is set
@@ -1178,6 +1179,8 @@ pub unsafe fn g_814dd50c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362eca
 pub unsafe fn g_814dd61c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362fd0(c, m) } }
 #[unsafe(no_mangle)]
 pub unsafe fn g_814de642(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81363c8a(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814e1190(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81367310(c, m) } }
 
 #[cfg(test)]
 mod tests {
