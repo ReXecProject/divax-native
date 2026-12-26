@@ -1164,6 +1164,7 @@ pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
     (0x813d_6060, g_81362eca),
     (0x813d_60a4, g_81362f0e),
     (0x813d_73e4, g_81363c8a),
+    (0x813d_a09c, g_81367310),
 ];
 
 pub static ENGINE_DIVAF2: &[(u32, GuestFn)] = &[
@@ -1198,6 +1199,8 @@ pub unsafe fn g_813d6060(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362eca
 pub unsafe fn g_813d60a4(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81362f0e(c, m) } }
 #[unsafe(no_mangle)]
 pub unsafe fn g_813d73e4(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81363c8a(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_813da09c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_81367310(c, m) } }
 
 #[unsafe(no_mangle)]
 pub unsafe fn g_814dc9de(c: &mut Cpu, m: &mut GuestMemory) { unsafe { g_813623be(c, m) } }
