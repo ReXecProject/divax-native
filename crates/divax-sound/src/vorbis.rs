@@ -34,6 +34,7 @@ pub struct VorbisStream {
     /// Interleaved decoded `f32` samples in the stream's native channel count.
     pending: Vec<f32>,
     pending_pos: usize,
+    comments: Vec<String>,
     eof: bool,
 }
 
@@ -52,8 +53,19 @@ impl VorbisStream {
     /// Open an Ogg Vorbis stream from any Symphonia `MediaSource`.
     pub fn from_source(source: Box<dyn MediaSource>) -> Result<Self, String> {
         let mss = MediaSourceStream::new(source, Default::default());
-        let reader = OggReader::try_new(mss, FormatOptions::default())
+        let mut reader = OggReader::try_new(mss, FormatOptions::default())
             .map_err(|e| format!("ogg reader: {e}"))?;
+        let mut comments = Vec::new();
+        if let Some(rev) = reader.metadata().current() {
+            for tag in &rev.media.tags {
+                comments.push(format!("{}={}", tag.raw.key, tag.raw.value));
+            }
+            for per in &rev.per_track {
+                for tag in &per.metadata.tags {
+                    comments.push(format!("{}={}", tag.raw.key, tag.raw.value));
+                }
+            }
+        }
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or_else(|| "ogg: no audio track".to_string())?;
@@ -82,12 +94,18 @@ impl VorbisStream {
             },
             pending: Vec::new(),
             pending_pos: 0,
+            comments,
             eof: false,
         })
     }
 
     pub fn info(&self) -> VorbisInfo {
         self.info
+    }
+
+    /// Raw Vorbis comment entries formatted as `"KEY=VALUE"`.
+    pub fn comments(&self) -> &[String] {
+        &self.comments
     }
 
     /// Seek to `frame` (in source sample frames) and discard buffered samples.

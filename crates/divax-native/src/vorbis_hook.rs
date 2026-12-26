@@ -1,9 +1,9 @@
-//! Pure-Rust `libvorbisfile` override for Project DIVA X (`PCSB01007`).
+//! Full pure-Rust `libvorbisfile` replacement for Project DIVA X (`PCSB01007`).
 //!
-//! Routes `ov_read_float` (`0x8139_0bee`), `ov_pcm_seek` (`0x8139_1102`), and `ov_clear`
-//! (`0x8138_e86c`) to [`divax_sound::vorbis::VorbisStream`] (Symphonia), while leaving the
-//! game's `ov_open_callbacks`, `ov_info`, `ov_comment` (`loop_begin`/`loop_end`), and `SceNgs`
-//! bookkeeping untouched.
+//! Replaces all 10 `ov_*` entry points called by `SndOggDecoder` (`g35`), routing every open,
+//! metadata query, seek, decode, and close straight to [`divax_sound::vorbis::VorbisStream`]
+//! (Symphonia). The game's ARMv7 `libvorbisfile` never allocates on the guest heap, so song
+//! switching cannot leak memory or trigger `Illegal heap block @ 0`.
 //!
 //! Eliminates the ARMv7→Rust `SndOggDecoder` bug where 4-channel 48 kHz `.ogg` song streams
 //! (such as *Love Trial*) emitted full-scale left-only 4.3 kHz ringing.
@@ -17,6 +17,10 @@ use std::sync::{Mutex, OnceLock};
 
 // `OggVorbis_File` offsets verified against PCSB01007 `g36`:
 const VF_DATASOURCE: u32 = 0x00;
+const VF_SEEKABLE: u32 = 0x04;
+const VF_LINKS: u32 = 0x34;
+const VF_VI: u32 = 0x48;
+const VF_VC: u32 = 0x4c;
 const VF_PCM_OFFSET: u32 = 0x50;
 const VF_READY_STATE: u32 = 0x58;
 const VF_CURRENT_LINK: u32 = 0x60;
@@ -24,24 +28,39 @@ const VF_CB_READ: u32 = 0x2c0;
 const VF_CB_SEEK: u32 = 0x2c4;
 const VF_CB_CLOSE: u32 = 0x2c8;
 const VF_CB_TELL: u32 = 0x2cc;
+const VF_SIZE: usize = 0x2d0;
 
+const READY_OPENED: u32 = 3;
 const OV_EINVAL: u32 = (-130i32) as u32;
+const OV_ENOTVORBIS: u32 = (-132i32) as u32;
 const MAX_CHANNELS: usize = 8;
 const MAX_FRAMES: usize = 4096;
 const SCRATCH_BYTES: u32 = 65536;
+const VI_SIZE: u32 = 32;
+const VC_SIZE: u32 = 16;
+const META_ARENA_SIZE: u32 = 4096;
 
-/// Guest-side planar buffer backing `float **pcm_channels` returned by `ov_read_float`.
+/// Reusable guest-side buffers for one open stream.
+///
+/// Pooled in [`State::free_slots`] on `ov_clear`, so total guest memory stays bounded
+/// regardless of how many songs are opened and closed.
 #[derive(Clone, Copy)]
-struct GuestPlanar {
+struct GuestSlot {
     /// Guest address of `float *ptrs[MAX_CHANNELS]`.
     ptrs_addr: u32,
     /// Guest address of `float data[MAX_CHANNELS][MAX_FRAMES]`.
     data_addr: u32,
+    /// Guest address of `vorbis_info` (32 bytes).
+    vi_addr: u32,
+    /// Guest address of `vorbis_comment` (16 bytes).
+    vc_addr: u32,
+    /// Guest arena holding `user_comments`, `comment_lengths`, `vendor`, and C strings.
+    meta_addr: u32,
 }
 
 struct ActiveStream {
     stream: VorbisStream,
-    planar: GuestPlanar,
+    slot: GuestSlot,
     interleaved: Vec<f32>,
     pcm_offset: u64,
 }
@@ -49,7 +68,7 @@ struct ActiveStream {
 #[derive(Default)]
 struct State {
     streams: HashMap<u32, ActiveStream>,
-    free_planar: Vec<GuestPlanar>,
+    free_slots: Vec<GuestSlot>,
     scratch_guest: u32,
 }
 
@@ -75,26 +94,33 @@ fn alloc_guest_bytes(c: &mut Cpu, m: &mut GuestMemory, size: u32) -> u32 {
     })
 }
 
-fn acquire_planar(c: &mut Cpu, m: &mut GuestMemory) -> Option<GuestPlanar> {
-    if let Some(p) = state().free_planar.pop() {
-        return Some(p);
+fn acquire_slot(c: &mut Cpu, m: &mut GuestMemory) -> Option<GuestSlot> {
+    if let Some(s) = state().free_slots.pop() {
+        return Some(s);
     }
     let ptrs_size = (MAX_CHANNELS * 4) as u32;
     let data_size = (MAX_CHANNELS * MAX_FRAMES * 4) as u32;
-    let base = alloc_guest_bytes(c, m, ptrs_size + data_size);
+    let total = ptrs_size + data_size + VI_SIZE + VC_SIZE + META_ARENA_SIZE;
+    let base = alloc_guest_bytes(c, m, total);
     if base == 0 {
-        eprintln!("[vorbis] failed to allocate planar buffer");
+        eprintln!("[vorbis] failed to allocate guest slot");
         return None;
     }
     let ptrs_addr = base;
-    let data_addr = base + ptrs_size;
+    let data_addr = ptrs_addr + ptrs_size;
+    let vi_addr = data_addr + data_size;
+    let vc_addr = vi_addr + VI_SIZE;
+    let meta_addr = vc_addr + VC_SIZE;
     for ch in 0..MAX_CHANNELS {
         let ch_ptr = data_addr + (ch * MAX_FRAMES * 4) as u32;
         w32(m, ptrs_addr + (ch * 4) as u32, ch_ptr);
     }
-    Some(GuestPlanar {
+    Some(GuestSlot {
         ptrs_addr,
         data_addr,
+        vi_addr,
+        vc_addr,
+        meta_addr,
     })
 }
 
@@ -123,50 +149,154 @@ fn write_u64(m: &mut GuestMemory, addr: u32, val: u64) {
     w32(m, addr + 4, (val >> 32) as u32);
 }
 
-fn read_ogg_via_callbacks(c: &mut Cpu, m: &mut GuestMemory, vf: u32) -> Option<Vec<u8>> {
-    let ds = r32(m, vf + VF_DATASOURCE);
-    let read_fn = r32(m, vf + VF_CB_READ);
-    let seek_fn = r32(m, vf + VF_CB_SEEK);
-    let tell_fn = r32(m, vf + VF_CB_TELL);
-    if ds == 0 || read_fn == 0 || seek_fn == 0 {
+fn populate_info_and_comments(m: &mut GuestMemory, slot: GuestSlot, stream: &VorbisStream) {
+    let info = stream.info();
+    // vorbis_info (32 bytes)
+    w32(m, slot.vi_addr, 0); // version
+    w32(m, slot.vi_addr + 0x04, info.channels as u32);
+    w32(m, slot.vi_addr + 0x08, info.sample_rate);
+    w32(m, slot.vi_addr + 0x0c, u32::MAX); // bitrate_upper
+    w32(m, slot.vi_addr + 0x10, u32::MAX); // bitrate_nominal
+    w32(m, slot.vi_addr + 0x14, u32::MAX); // bitrate_lower
+    w32(m, slot.vi_addr + 0x18, u32::MAX); // bitrate_window
+    w32(m, slot.vi_addr + 0x1c, 0); // codec_setup
+
+    // vorbis_comment (16 bytes) backed by slot.meta_addr
+    let _ = m.write_bytes(slot.meta_addr, &[0u8; META_ARENA_SIZE as usize]);
+    let comments = stream.comments();
+    let max_entries = comments.len().min(64);
+    let ptrs_array = slot.meta_addr;
+    let lens_array = ptrs_array + ((max_entries + 1) * 4) as u32;
+    let mut cursor = lens_array + (max_entries * 4) as u32;
+    let arena_end = slot.meta_addr + META_ARENA_SIZE;
+
+    let vendor = b"symphonia\0";
+    let vendor_addr = if cursor + vendor.len() as u32 <= arena_end {
+        let a = cursor;
+        let _ = m.write_bytes(a, vendor);
+        cursor += (vendor.len() as u32).next_multiple_of(4);
+        a
+    } else {
+        0
+    };
+
+    let mut written = 0usize;
+    for entry in comments.iter().take(max_entries) {
+        let bytes = entry.as_bytes();
+        let needed = bytes.len() as u32 + 1;
+        if cursor + needed > arena_end {
+            break;
+        }
+        let str_addr = cursor;
+        let _ = m.write_bytes(str_addr, bytes);
+        let _ = m.write_bytes(str_addr + bytes.len() as u32, &[0]);
+        cursor += needed;
+        w32(m, ptrs_array + (written * 4) as u32, str_addr);
+        w32(m, lens_array + (written * 4) as u32, bytes.len() as u32);
+        written += 1;
+    }
+    w32(m, ptrs_array + (written * 4) as u32, 0); // NULL terminator
+
+    w32(m, slot.vc_addr, ptrs_array); // user_comments
+    w32(m, slot.vc_addr + 0x04, lens_array); // comment_lengths
+    w32(m, slot.vc_addr + 0x08, written as u32); // comments
+    w32(m, slot.vc_addr + 0x0c, vendor_addr); // vendor
+}
+
+fn read_ogg_via_callbacks(
+    c: &mut Cpu,
+    m: &mut GuestMemory,
+    ds: u32,
+    read_fn: u32,
+    seek_fn: u32,
+    tell_fn: u32,
+    initial: u32,
+    ibytes: usize,
+) -> Option<Vec<u8>> {
+    if ds == 0 || read_fn == 0 {
         return None;
     }
     let scratch = scratch_buf(c, m);
     if scratch == 0 {
         return None;
     }
-    let saved_pos = if tell_fn != 0 {
-        call(c, m, tell_fn, &[ds]) as i32
-    } else {
-        -1
-    };
-    // ARMv7 AAPCS: seek_func(void *ds, [pad], i64 offset_lo, offset_hi, int whence)
-    let _ = call(c, m, seek_fn, &[ds, 0, 0, 0, 0]);
     let mut data = Vec::with_capacity(4 << 20);
-    loop {
-        let got = call(c, m, read_fn, &[scratch, 1, SCRATCH_BYTES, ds]);
-        if got == 0 || got > SCRATCH_BYTES {
-            break;
-        }
-        let Some(slice) = m.slice(scratch, got) else {
-            break;
+    if seek_fn != 0 {
+        let saved_pos = if tell_fn != 0 {
+            call(c, m, tell_fn, &[ds]) as i32
+        } else {
+            -1
         };
-        data.extend_from_slice(slice);
-        if data.len() > 128 << 20 {
-            break;
+        // ARMv7 AAPCS: seek_func(void *ds, [pad], i64 offset_lo, offset_hi, int whence)
+        let _ = call(c, m, seek_fn, &[ds, 0, 0, 0, 0]);
+        loop {
+            let got = call(c, m, read_fn, &[scratch, 1, SCRATCH_BYTES, ds]);
+            if got == 0 || got > SCRATCH_BYTES {
+                break;
+            }
+            let Some(slice) = m.slice(scratch, got) else {
+                break;
+            };
+            data.extend_from_slice(slice);
+            if data.len() > 128 << 20 {
+                break;
+            }
         }
-    }
-    if saved_pos >= 0 {
-        let _ = call(c, m, seek_fn, &[ds, 0, saved_pos as u32, 0, 0]);
+        if saved_pos >= 0 {
+            let _ = call(c, m, seek_fn, &[ds, 0, saved_pos as u32, 0, 0]);
+        }
+    } else {
+        if initial != 0 && ibytes > 0 {
+            if let Some(prefix) = m.slice(initial, ibytes as u32) {
+                data.extend_from_slice(prefix);
+            }
+        }
+        loop {
+            let got = call(c, m, read_fn, &[scratch, 1, SCRATCH_BYTES, ds]);
+            if got == 0 || got > SCRATCH_BYTES {
+                break;
+            }
+            let Some(slice) = m.slice(scratch, got) else {
+                break;
+            };
+            data.extend_from_slice(slice);
+            if data.len() > 128 << 20 {
+                break;
+            }
+        }
     }
     (!data.is_empty()).then_some(data)
+}
+
+fn close_vf(c: &mut Cpu, m: &mut GuestMemory, vf: u32) {
+    let removed = {
+        let mut st = state();
+        let entry = st.streams.remove(&vf);
+        if let Some(active) = &entry {
+            st.free_slots.push(active.slot);
+        }
+        entry.is_some()
+    };
+    let ds = r32(m, vf + VF_DATASOURCE);
+    let close_fn = r32(m, vf + VF_CB_CLOSE);
+    if ds != 0 && close_fn != 0 {
+        let _ = call(c, m, close_fn, &[ds]);
+    }
+    let _ = m.write_bytes(vf, &[0u8; VF_SIZE]);
+    if trace_on() && removed {
+        eprintln!("[vorbis] vf={vf:#x} closed");
+    }
 }
 
 fn ensure_stream(c: &mut Cpu, m: &mut GuestMemory, vf: u32) -> bool {
     if state().streams.contains_key(&vf) {
         return true;
     }
-    let Some(bytes) = read_ogg_via_callbacks(c, m, vf) else {
+    let ds = r32(m, vf + VF_DATASOURCE);
+    let read_fn = r32(m, vf + VF_CB_READ);
+    let seek_fn = r32(m, vf + VF_CB_SEEK);
+    let tell_fn = r32(m, vf + VF_CB_TELL);
+    let Some(bytes) = read_ogg_via_callbacks(c, m, ds, read_fn, seek_fn, tell_fn, 0, 0) else {
         return false;
     };
     let mut stream = match VorbisStream::from_bytes(bytes) {
@@ -182,13 +312,16 @@ fn ensure_stream(c: &mut Cpu, m: &mut GuestMemory, vf: u32) -> bool {
     if target > 0 {
         let _ = stream.seek_frame(target);
     }
-    let Some(planar) = acquire_planar(c, m) else {
+    let Some(slot) = acquire_slot(c, m) else {
         return false;
     };
+    populate_info_and_comments(m, slot, &stream);
+    w32(m, vf + VF_VI, slot.vi_addr);
+    w32(m, vf + VF_VC, slot.vc_addr);
     let info = stream.info();
     if trace_on() {
         eprintln!(
-            "[vorbis] vf={vf:#x} opened via Symphonia: {} ch, {} Hz, total {:?}, start {}",
+            "[vorbis] vf={vf:#x} opened via Symphonia (fallback): {} ch, {} Hz, total {:?}, start {}",
             info.channels, info.sample_rate, info.total_frames, target
         );
     }
@@ -196,12 +329,245 @@ fn ensure_stream(c: &mut Cpu, m: &mut GuestMemory, vf: u32) -> bool {
         vf,
         ActiveStream {
             stream,
-            planar,
+            slot,
             interleaved: Vec::with_capacity(MAX_FRAMES * info.channels.min(MAX_CHANNELS)),
             pcm_offset: target,
         },
     );
     true
+}
+
+/// `int ov_open_callbacks(void *ds, OggVorbis_File *vf, const char *initial, long ibytes, ov_callbacks cb)`
+/// (`0x8138_f6ac`).
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_8138f6ac"))]
+pub unsafe fn ov_open_callbacks(c: &mut Cpu, m: &mut GuestMemory) {
+    let (ds, vf, initial, ibytes) = (c.r[0], c.r[1], c.r[2], c.r[3] as usize);
+    let sp = c.r[13];
+    let read_fn = r32(m, sp);
+    let seek_fn = r32(m, sp + 4);
+    let close_fn = r32(m, sp + 8);
+    let tell_fn = r32(m, sp + 12);
+
+    if vf == 0 {
+        c.r[0] = OV_EINVAL;
+        return;
+    }
+    // If a previous stream was left open on the same `vf`, recycle its slot first.
+    {
+        let mut st = state();
+        if let Some(prev) = st.streams.remove(&vf) {
+            st.free_slots.push(prev.slot);
+        }
+    }
+    let _ = m.write_bytes(vf, &[0u8; VF_SIZE]);
+    w32(m, vf + VF_DATASOURCE, ds);
+    w32(m, vf + VF_CB_READ, read_fn);
+    w32(m, vf + VF_CB_SEEK, seek_fn);
+    w32(m, vf + VF_CB_CLOSE, close_fn);
+    w32(m, vf + VF_CB_TELL, tell_fn);
+
+    let Some(bytes) =
+        read_ogg_via_callbacks(c, m, ds, read_fn, seek_fn, tell_fn, initial, ibytes)
+    else {
+        c.r[0] = OV_ENOTVORBIS;
+        return;
+    };
+    let stream = match VorbisStream::from_bytes(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            if trace_on() {
+                eprintln!("[vorbis] vf={vf:#x} ov_open_callbacks failed: {e}");
+            }
+            let _ = m.write_bytes(vf, &[0u8; VF_SIZE]);
+            c.r[0] = OV_ENOTVORBIS;
+            return;
+        }
+    };
+    let Some(slot) = acquire_slot(c, m) else {
+        let _ = m.write_bytes(vf, &[0u8; VF_SIZE]);
+        c.r[0] = OV_EINVAL;
+        return;
+    };
+    populate_info_and_comments(m, slot, &stream);
+    let info = stream.info();
+
+    w32(m, vf + VF_SEEKABLE, u32::from(seek_fn != 0));
+    w32(m, vf + VF_LINKS, 1);
+    w32(m, vf + VF_VI, slot.vi_addr);
+    w32(m, vf + VF_VC, slot.vc_addr);
+    write_u64(m, vf + VF_PCM_OFFSET, 0);
+    w32(m, vf + VF_READY_STATE, READY_OPENED);
+    w32(m, vf + VF_CURRENT_LINK, 0);
+
+    if trace_on() {
+        eprintln!(
+            "[vorbis] vf={vf:#x} opened via Symphonia: {} ch, {} Hz, total {:?}, {} comments",
+            info.channels,
+            info.sample_rate,
+            info.total_frames,
+            stream.comments().len()
+        );
+    }
+    state().streams.insert(
+        vf,
+        ActiveStream {
+            stream,
+            slot,
+            interleaved: Vec::with_capacity(MAX_FRAMES * info.channels.min(MAX_CHANNELS)),
+            pcm_offset: 0,
+        },
+    );
+    c.r[0] = 0;
+}
+
+/// `double ov_time_total(OggVorbis_File *vf, int i)` (`0x8139_0846`).
+/// Returns `f64` in `d0`.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390846"))]
+pub unsafe fn ov_time_total(c: &mut Cpu, _m: &mut GuestMemory) {
+    let vf = c.r[0];
+    let total = {
+        let st = state();
+        st.streams.get(&vf).and_then(|active| {
+            let info = active.stream.info();
+            let frames = info.total_frames?;
+            (info.sample_rate > 0).then(|| frames as f64 / f64::from(info.sample_rate))
+        })
+    };
+    c.d[0] = total.unwrap_or(-130.0).to_bits();
+}
+
+/// `int ov_time_seek(OggVorbis_File *vf, double s)` (`0x8139_0920`).
+/// ARMv7 VFP hard-float ABI: `r0 = vf`, `d0 = s`.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390920"))]
+pub unsafe fn ov_time_seek(c: &mut Cpu, m: &mut GuestMemory) {
+    let vf = c.r[0];
+    let seconds = f64::from_bits(c.d[0]);
+    if vf == 0 || !seconds.is_finite() || seconds < 0.0 {
+        c.r[0] = OV_EINVAL;
+        return;
+    }
+    let res = {
+        let mut st = state();
+        let Some(active) = st.streams.get_mut(&vf) else {
+            c.r[0] = OV_EINVAL;
+            return;
+        };
+        let rate = f64::from(active.stream.info().sample_rate);
+        let pos = (seconds * rate).round().max(0.0) as u64;
+        active.stream.seek_frame(pos).map(|()| {
+            active.pcm_offset = pos;
+            pos
+        })
+    };
+    match res {
+        Ok(pos) => {
+            write_u64(m, vf + VF_PCM_OFFSET, pos);
+            c.r[0] = 0;
+        }
+        Err(e) => {
+            if trace_on() {
+                eprintln!("[vorbis] vf={vf:#x} time_seek({seconds}) failed: {e}");
+            }
+            c.r[0] = OV_EINVAL;
+        }
+    }
+}
+
+/// `ogg_int64_t ov_pcm_tell(OggVorbis_File *vf)` (`0x8139_0a72`).
+/// Returns `i64` in `r0:r1`.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390a72"))]
+pub unsafe fn ov_pcm_tell(c: &mut Cpu, m: &mut GuestMemory) {
+    let vf = c.r[0];
+    if vf == 0 || (r32(m, vf + VF_READY_STATE) as i32) < 2 {
+        c.r[0] = OV_EINVAL;
+        c.r[1] = u32::MAX;
+        return;
+    }
+    let pos = read_u64(m, vf + VF_PCM_OFFSET);
+    c.r[0] = pos as u32;
+    c.r[1] = (pos >> 32) as u32;
+}
+
+/// `double ov_time_tell(OggVorbis_File *vf)` (`0x8139_0a88`).
+/// Returns `f64` in `d0`.
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390a88"))]
+pub unsafe fn ov_time_tell(c: &mut Cpu, m: &mut GuestMemory) {
+    let vf = c.r[0];
+    let time = {
+        let st = state();
+        st.streams.get(&vf).map(|active| {
+            let rate = f64::from(active.stream.info().sample_rate.max(1));
+            active.pcm_offset as f64 / rate
+        })
+    };
+    if let Some(t) = time {
+        c.d[0] = t.to_bits();
+    } else if vf != 0 && (r32(m, vf + VF_READY_STATE) as i32) >= 2 {
+        c.d[0] = (read_u64(m, vf + VF_PCM_OFFSET) as f64 / 48_000.0).to_bits();
+    } else {
+        c.d[0] = (-130.0f64).to_bits();
+    }
+}
+
+/// `vorbis_info *ov_info(OggVorbis_File *vf, int link)` (`0x8139_0b92`).
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390b92"))]
+pub unsafe fn ov_info(c: &mut Cpu, m: &mut GuestMemory) {
+    let (vf, link) = (c.r[0], c.r[1] as i32);
+    if vf == 0 {
+        c.r[0] = 0;
+        return;
+    }
+    if link > 0 {
+        c.r[0] = 0;
+        return;
+    }
+    let vi = state()
+        .streams
+        .get(&vf)
+        .map(|a| a.slot.vi_addr)
+        .unwrap_or_else(|| r32(m, vf + VF_VI));
+    c.r[0] = vi;
+}
+
+/// `vorbis_comment *ov_comment(OggVorbis_File *vf, int link)` (`0x8139_0bc0`).
+///
+/// # Safety
+/// Called by generated code with its CPU and memory.
+#[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390bc0"))]
+pub unsafe fn ov_comment(c: &mut Cpu, m: &mut GuestMemory) {
+    let (vf, link) = (c.r[0], c.r[1] as i32);
+    if vf == 0 {
+        c.r[0] = 0;
+        return;
+    }
+    if link > 0 {
+        c.r[0] = 0;
+        return;
+    }
+    let vc = state()
+        .streams
+        .get(&vf)
+        .map(|a| a.slot.vc_addr)
+        .unwrap_or_else(|| r32(m, vf + VF_VC));
+    c.r[0] = vc;
 }
 
 /// `long ov_read_float(OggVorbis_File *vf, float ***pcm_channels, int length, int *bitstream)`
@@ -225,7 +591,7 @@ pub unsafe fn ov_read_float(c: &mut Cpu, m: &mut GuestMemory) {
         return;
     }
     let max_frames = (length as usize).min(MAX_FRAMES);
-    let (got_frames, planar, channels, pcm_offset) = {
+    let (got_frames, slot, pcm_offset) = {
         let mut st = state();
         let Some(active) = st.streams.get_mut(&vf) else {
             c.r[0] = OV_EINVAL;
@@ -235,23 +601,22 @@ pub unsafe fn ov_read_float(c: &mut Cpu, m: &mut GuestMemory) {
         active.interleaved.resize(max_frames * ch, 0.0);
         let got_samples = active.stream.read_interleaved_f32(&mut active.interleaved);
         let got_frames = got_samples / ch;
-        let planar = active.planar;
+        let slot = active.slot;
         for f in 0..got_frames {
             let base_idx = f * ch;
             for c_idx in 0..ch {
                 let sample = active.interleaved[base_idx + c_idx];
                 let clean = if sample.is_finite() { sample } else { 0.0 };
-                let dst = planar.data_addr + ((c_idx * MAX_FRAMES + f) * 4) as u32;
+                let dst = slot.data_addr + ((c_idx * MAX_FRAMES + f) * 4) as u32;
                 w32(m, dst, clean.to_bits());
             }
         }
         active.pcm_offset = active.pcm_offset.saturating_add(got_frames as u64);
-        (got_frames, planar, ch, active.pcm_offset)
+        (got_frames, slot, active.pcm_offset)
     };
-    let _ = channels;
     write_u64(m, vf + VF_PCM_OFFSET, pcm_offset);
     if pcm_channels_out != 0 {
-        w32(m, pcm_channels_out, planar.ptrs_addr);
+        w32(m, pcm_channels_out, slot.ptrs_addr);
     }
     if bitstream_out != 0 {
         w32(m, bitstream_out, r32(m, vf + VF_CURRENT_LINK));
@@ -299,34 +664,21 @@ pub unsafe fn ov_pcm_seek(c: &mut Cpu, m: &mut GuestMemory) {
 #[cfg_attr(feature = "game-divax", unsafe(export_name = "g_8138e86c"))]
 pub unsafe fn ov_clear(c: &mut Cpu, m: &mut GuestMemory) {
     let vf = c.r[0];
-    if vf == 0 {
-        c.r[0] = 0;
-        return;
-    }
-    let removed = {
-        let mut st = state();
-        let entry = st.streams.remove(&vf);
-        if let Some(active) = &entry {
-            st.free_planar.push(active.planar);
-        }
-        entry.is_some()
-    };
-    let ds = r32(m, vf + VF_DATASOURCE);
-    let close_fn = r32(m, vf + VF_CB_CLOSE);
-    if ds != 0 && close_fn != 0 {
-        let _ = call(c, m, close_fn, &[ds]);
-    }
-    w32(m, vf + VF_DATASOURCE, 0);
-    w32(m, vf + VF_READY_STATE, 0);
-    write_u64(m, vf + VF_PCM_OFFSET, 0);
-    if trace_on() && removed {
-        eprintln!("[vorbis] vf={vf:#x} closed");
+    if vf != 0 {
+        close_vf(c, m, vf);
     }
     c.r[0] = 0;
 }
 
 pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8138_e86c, ov_clear),
+    (0x8138_f6ac, ov_open_callbacks),
+    (0x8139_0846, ov_time_total),
+    (0x8139_0920, ov_time_seek),
+    (0x8139_0a72, ov_pcm_tell),
+    (0x8139_0a88, ov_time_tell),
+    (0x8139_0b92, ov_info),
+    (0x8139_0bc0, ov_comment),
     (0x8139_0bee, ov_read_float),
     (0x8139_1102, ov_pcm_seek),
 ];
