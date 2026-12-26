@@ -682,3 +682,103 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8139_0bee, ov_read_float),
     (0x8139_1102, ov_pcm_seek),
 ];
+
+/// Project DIVA F (`PCSB00419`) `libvorbisfile` overrides (`g32`/`g39`).
+pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
+    (0x8142_1576, ov_clear),
+    (0x8142_359a, ov_time_total),
+    (0x8142_3914, ov_time_seek),
+    (0x8142_3bce, ov_pcm_tell),
+    (0x8142_3be4, ov_time_tell),
+    (0x8142_3cee, ov_info),
+    (0x8142_3d1c, ov_comment),
+    (0x8142_40ea, ov_read_float),
+    (0x8142_4778, ov_pcm_seek),
+];
+
+/// Project DIVA F 2nd (`PCSB00554`) `libvorbisfile` overrides (`g33`/`g42`).
+pub static ENGINE_DIVAF2: &[(u32, GuestFn)] = &[
+    (0x814d_3b30, ov_clear),
+    (0x814d_48d8, ov_open_callbacks),
+    (0x814d_5a34, ov_time_total),
+    (0x814d_5b0e, ov_time_seek),
+    (0x814d_5c60, ov_pcm_tell),
+    (0x814d_5c76, ov_time_tell),
+    (0x814d_5d80, ov_info),
+    (0x814d_5dae, ov_comment),
+    (0x814d_5ddc, ov_read_float),
+    (0x814d_62da, ov_pcm_seek),
+];
+
+/// Per-title `libvorbisfile` override table so all three games share the pure-Rust Symphonia
+/// decoder.
+pub fn engine_for(title_id: &str) -> &'static [(u32, GuestFn)] {
+    match title_id {
+        "PCSB01007" => ENGINE,
+        "PCSB00419" => ENGINE_DIVAF,
+        "PCSB00554" => ENGINE_DIVAF2,
+        _ => &[],
+    }
+}
+
+// Exported direct-call symbols for Diva F (`PCSB00419`).
+#[unsafe(no_mangle)]
+pub unsafe fn g_81421576(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_clear(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_8142359a(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_total(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_81423914(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_seek(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_81423bce(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_pcm_tell(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_81423be4(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_tell(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_81423cee(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_info(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_81423d1c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_comment(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814240ea(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_read_float(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_81424778(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_pcm_seek(c, m) } }
+
+// Exported direct-call symbols for Diva F 2nd (`PCSB00554`).
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d3b30(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_clear(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d48d8(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_open_callbacks(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5a34(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_total(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5b0e(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_seek(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5c60(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_pcm_tell(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5c76(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_tell(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5d80(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_info(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5dae(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_comment(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d5ddc(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_read_float(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_814d62da(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_pcm_seek(c, m) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_title_has_unique_vorbis_overrides() {
+        for (tid, expected) in [
+            ("PCSB01007", 10),
+            ("PCSB00419", 9),
+            ("PCSB00554", 10),
+        ] {
+            let table = engine_for(tid);
+            assert_eq!(table.len(), expected, "{tid} count");
+            let uniq: HashSet<u32> = table.iter().map(|(a, _)| *a).collect();
+            assert_eq!(uniq.len(), table.len(), "{tid} duplicate addresses");
+        }
+    }
+}
