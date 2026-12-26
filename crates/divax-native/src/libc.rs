@@ -232,6 +232,23 @@ pub static LIBC: &[(u32, GuestFn)] = &[
     (0xb211_42f0, g_b21142f0),
 ];
 
+/// Project DIVA F (`PCSB00419`) & F 2nd (`PCSB00554`) verified `SceLibc` addresses
+/// (`memcpy`, `memmove`, `memset` matched byte-for-byte against `PCSB01007`).
+pub static LIBC_DIVAF: &[(u32, GuestFn)] = &[
+    (0xb211_3d70, g_b2113d70),
+    (0xb211_3de8, g_b2113de8),
+    (0xb211_3e80, g_b2113e80),
+];
+
+/// Per-title `SceLibc` override table.
+pub fn engine_for(title_id: &str) -> &'static [(u32, GuestFn)] {
+    match title_id {
+        "PCSB01007" => LIBC,
+        "PCSB00419" | "PCSB00554" => LIBC_DIVAF,
+        _ => &[],
+    }
+}
+
 macro_rules! entry {
     ($name:ident, $inner:expr) => {
         #[cfg_attr(feature = "game-divax", unsafe(no_mangle))]
@@ -250,6 +267,19 @@ entry!(g_b2114244, memcmp);
 entry!(g_b211429e, strcmp);
 entry!(g_b21142b0, strcpy);
 entry!(g_b21142f0, strncpy);
+
+#[unsafe(no_mangle)]
+pub unsafe fn g_b2113d70(c: &mut Cpu, m: &mut GuestMemory) {
+    memcpy(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b2113de8(c: &mut Cpu, m: &mut GuestMemory) {
+    memmove(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b2113e80(c: &mut Cpu, m: &mut GuestMemory) {
+    memset(c, m)
+}
 
 #[cfg(test)]
 mod tests {

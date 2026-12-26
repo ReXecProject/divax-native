@@ -161,7 +161,7 @@ pub fn functions() -> impl Iterator<Item = (u32, GuestFn)> {
 }
 
 /// Every replaced engine function for a game: the full native engine on Project DIVA X, and the
-/// timing + pure-Rust Vorbis overrides on every title.
+/// timing + pure-Rust Vorbis + verified `SceLibc` overrides on every title.
 pub fn functions_for(has_native_overrides: bool, title_id: &str) -> Vec<(u32, GuestFn)> {
     register_sound_guest();
     let mut out = Vec::new();
@@ -171,6 +171,7 @@ pub fn functions_for(has_native_overrides: bool, title_id: &str) -> Vec<(u32, Gu
     out.extend(timing::engine_for(title_id).iter().copied());
     if !has_native_overrides {
         out.extend(vorbis_hook::engine_for(title_id).iter().copied());
+        out.extend(libc::engine_for(title_id).iter().copied());
     }
     out
 }
@@ -198,6 +199,7 @@ pub fn replaced_for(has_native_overrides: bool, title_id: &str) -> Vec<u32> {
         );
     } else {
         out.extend(vorbis_hook::engine_for(title_id).iter().map(|(a, _)| *a));
+        out.extend(libc::engine_for(title_id).iter().map(|(a, _)| *a));
     }
     out.extend(timing::engine_for(title_id).iter().map(|(address, _)| *address));
     out
