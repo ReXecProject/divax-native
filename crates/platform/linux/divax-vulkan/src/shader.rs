@@ -36,7 +36,91 @@ pub fn spirv(source: &str, entry: &str, stage: naga::ShaderStage) -> Result<Vec<
     if stage == naga::ShaderStage::Fragment && entry == "fmain" && half_math() {
         relax(&mut words, &function_names(&module, &info, entry));
     }
+    if stage == naga::ShaderStage::Vertex && invariant_vertex() {
+        mark_vertex_invariant(&mut words);
+    }
     Ok(words)
+}
+
+/// Whether vertex shaders emit SPIR-V `Invariant` on `Position` and `NoContraction` on FP
+/// arithmetic (`DIVAX_SHADER_INVARIANT=1`/`0`). Defaults to `true` on macOS (KosmicKrisp) via
+/// `divax-platform-macos::kosmickrisp_invariant_vertex_default()` so multi-pass character depth
+/// tests never z-fight from Metal FMA contraction.
+fn invariant_vertex() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| match std::env::var("DIVAX_SHADER_INVARIANT") {
+        Ok(v) => v != "0",
+        #[cfg(target_os = "macos")]
+        Err(_) => divax_platform::kosmickrisp_invariant_vertex_default(),
+        #[cfg(not(target_os = "macos"))]
+        Err(_) => false,
+    })
+}
+
+/// Decorate vertex `BuiltIn Position` outputs with `Invariant` (11) and vertex floating-point
+/// arithmetic with `NoContraction` (42) so distinct vertex shaders producing the same clip-space
+/// vertex depth always compute bit-identical results through KosmicKrisp/Metal.
+fn mark_vertex_invariant(words: &mut Vec<u32>) {
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const DECOR_INVARIANT: u32 = 1;
+    const DECOR_BUILTIN: u32 = 11;
+    const DECOR_NO_CONTRACTION: u32 = 42;
+    const BUILTIN_POSITION: u32 = 0;
+
+    let mut list = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return;
+        }
+        list.push(i..i + n);
+        i += n;
+    }
+
+    let mut pos_ids = Vec::new();
+    let mut pos_members = Vec::new();
+    let mut fp_ops = Vec::new();
+    let mut first_type = None;
+    for r in &list {
+        let op = words[r.start] & 0xFFFF;
+        let ins = &words[r.clone()];
+        if first_type.is_none() && (19..=39).contains(&op) {
+            first_type = Some(r.start);
+        }
+        match op {
+            OP_DECORATE if ins.len() >= 4 && ins[2] == DECOR_BUILTIN && ins[3] == BUILTIN_POSITION => {
+                pos_ids.push(ins[1]);
+            }
+            OP_MEMBER_DECORATE
+                if ins.len() >= 5 && ins[3] == DECOR_BUILTIN && ins[4] == BUILTIN_POSITION =>
+            {
+                pos_members.push((ins[1], ins[2]));
+            }
+            // OpFNegate, OpFAdd, OpFSub, OpFMul, OpFDiv, OpFRem, OpFMod,
+            // OpVectorTimesScalar, OpMatrixTimesScalar, OpVectorTimesMatrix,
+            // OpMatrixTimesVector, OpMatrixTimesMatrix, OpOuterProduct, OpDot.
+            127 | 129 | 131 | 133 | 136 | 138 | 140 | 142..=148 if ins.len() >= 3 => {
+                fp_ops.push(ins[2]);
+            }
+            _ => {}
+        }
+    }
+    let Some(at) = first_type else { return };
+    let mut decorations = Vec::with_capacity(pos_ids.len() * 3 + pos_members.len() * 4 + fp_ops.len() * 3);
+    for id in pos_ids {
+        decorations.extend_from_slice(&[(3 << 16) | OP_DECORATE, id, DECOR_INVARIANT]);
+    }
+    for (id, member) in pos_members {
+        decorations.extend_from_slice(&[(4 << 16) | OP_MEMBER_DECORATE, id, member, DECOR_INVARIANT]);
+    }
+    for id in fp_ops {
+        decorations.extend_from_slice(&[(3 << 16) | OP_DECORATE, id, DECOR_NO_CONTRACTION]);
+    }
+    if !decorations.is_empty() {
+        words.splice(at..at, decorations);
+    }
 }
 
 /// The names of the functions naga writes for `entry`, in the order it writes them (the

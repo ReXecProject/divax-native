@@ -121,7 +121,7 @@ pub unsafe fn audio_out_set_volume(c: &mut Cpu, m: &mut GuestMemory) {
 pub unsafe fn audio_out_output(c: &mut Cpu, m: &mut GuestMemory) {
     // sceAudioOutOutput(port, buf)
     let (port, buf) = (c.r[0], c.r[1]);
-    let (len, rate, channels, output, sleep_dur) = {
+    let (len, _rate, channels, output, sleep_dur) = {
         let mut state = audio_out();
         let Some(p) = state.ports.get_mut(&port) else {
             drop(state);

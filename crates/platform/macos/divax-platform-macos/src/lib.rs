@@ -151,4 +151,14 @@ mod stub {
     pub fn default_data_dir() -> PathBuf {
         PathBuf::from("divax-data")
     }
+
+    pub fn raise_nofile_limit() {}
+
+    pub const fn kosmickrisp_fast_f16_default() -> bool {
+        false
+    }
+
+    pub const fn kosmickrisp_invariant_vertex_default() -> bool {
+        true
+    }
 }

@@ -59,6 +59,7 @@ pub mod system;
 pub mod timing;
 pub mod transfer;
 pub mod ult;
+pub mod vorbis_hook;
 
 pub use divax_sound::set_mod_audio_hook;
 pub use syslib::set_cross_save_hook;
@@ -111,6 +112,7 @@ pub static SUBSYSTEMS: &[&[(u32, GuestFn)]] = &[
     syslib::DEAD,
     libc::LIBC,
     ult::ENGINE,
+    vorbis_hook::ENGINE,
 ];
 
 /// Direct-PCM sound on Project DIVA X, the default: the guest engine runs its own sound

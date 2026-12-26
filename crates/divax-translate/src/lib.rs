@@ -333,8 +333,6 @@ fn write(all: &mut Vec<Function>, out: &Path, game: GameId) -> std::io::Result<u
              [profile.release.package.divax-native]\nopt-level = 3\n\n\
              [profile.release.package.divax-engine]\nopt-level = 3\n\n\
              [profile.release.package.divax-vulkan]\nopt-level = 3\n\n\
-
-
              [profile.release.package.divax-gpu]\nopt-level = 3\n\n\
              [profile.release.package.divax-input]\nopt-level = 3\n\n\
              [profile.release.package.divax-cli]\nopt-level = 3\n\n\

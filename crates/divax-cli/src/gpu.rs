@@ -195,7 +195,7 @@ pub fn compare(args: &[String]) -> ExitCode {
     // and compiles nothing new, then forget the surfaces and render once for real — so
     // blending draws (the multiply light pools among them) execute exactly once.
     let total = frame.draw_count();
-    let mut warmed = divax_gpu::Outcome::default();
+    let mut warmed;
     // `compiled == 0` alone does not mean the workers are done (jobs in flight report
     // nothing), so stop only when passes stop making progress for a while.
     let mut last_draws = 0usize;

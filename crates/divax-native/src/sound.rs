@@ -412,19 +412,29 @@ fn refill(c: &mut Cpu, m: &mut GuestMemory, voice: u32, b: Buffer) {
 /// Mix updates handed to the device since the sound thread started (for limiter trace times).
 static QUANTUMS: AtomicU64 = AtomicU64::new(0);
 
-/// The limiter's gain at the end of the last update it touched (the sound thread only).
+// The limiter's gain at the end of the last update it touched (the sound thread only).
 thread_local! {
     static LIMITER_GAIN: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
-/// Scale one mixed update so its peak stays under full scale: the whole update is already
-/// mixed, so its peak is known before conversion (lookahead). Gain attacks over the first
-/// 16 frames and releases over the whole update, so the gain change itself does not click.
-/// Returns the gain this update ends at. Without this a loud hit summed over the BGM
-/// hard-clips in the i16 conversion — heard as an explosion.
+/// Scale one mixed update so its peak stays under full scale: fast attack (with a per-sample
+/// ceiling guard) and smooth ~150 ms release so loud treble passages never pump or crackle.
 fn limit(samples: &mut [[f32; 2]], peak: f32) -> f32 {
-    let target = if peak > 1.0 { 0.999 / peak } else { 1.0 };
+    let needed = if peak > 1.0 && peak.is_finite() {
+        0.999 / peak
+    } else {
+        1.0
+    };
     let prev = LIMITER_GAIN.with(|g| g.get());
+    let target = if needed < prev {
+        needed
+    } else {
+        let dt = samples.len().max(1) as f32 / RATE as f32;
+        let coeff = 1.0 - (-dt / 0.150).exp();
+        let next = prev + (1.0 - prev) * coeff;
+        let next = next.min(needed);
+        if 1.0 - next < 1e-4 { 1.0 } else { next }
+    };
     if prev == 1.0 && target == 1.0 {
         return 1.0;
     }
@@ -436,7 +446,12 @@ fn limit(samples: &mut [[f32; 2]], peak: f32) -> f32 {
         } else {
             (i + 1) as f32 / n
         };
-        let g = prev + (target - prev) * t;
+        let mut g = prev + (target - prev) * t;
+        // Guard against hard-clipping spikes that land inside the attack ramp.
+        let sample_peak = s[0].abs().max(s[1].abs());
+        if sample_peak.is_finite() && sample_peak * g > 0.999 {
+            g = 0.999 / sample_peak;
+        }
         s[0] *= g;
         s[1] *= g;
     }
@@ -1330,20 +1345,27 @@ mod tests {
 
     #[test]
     fn limiter_scales_a_burst_under_full_scale_and_recovers() {
+        LIMITER_GAIN.with(|g| g.set(1.0));
         let mut samples = vec![[0.0f32; 2]; 128];
         samples[100] = [2.0, -2.0];
-        let g = limit(&mut samples, 2.0);
+        let mut g = limit(&mut samples, 2.0);
         assert!(g < 0.5, "gain {g}");
         assert!(samples[100][0].abs() <= 1.0, "peak {}", samples[100][0]);
-        // Recovery ramps back over a quiet update instead of stepping straight to 1.
+        // Recovery ramps smoothly over ~150 ms instead of pumping back in 2.67 ms.
         let mut quiet = vec![[0.5f32; 2]; 128];
-        assert_eq!(limit(&mut quiet, 0.5), 1.0);
+        let g1 = limit(&mut quiet, 0.5);
+        assert!(g1 > g && g1 < 0.6, "smooth release first step {g} -> {g1}");
         assert!(
-            quiet[0][0] > 0.25 && quiet[0][0] < 0.5,
+            quiet[0][0] > 0.2 && quiet[0][0] < 0.5,
             "first recovered frame {}",
             quiet[0][0]
         );
-        assert!((quiet[127][0] - 0.5).abs() < 1e-6);
+        g = g1;
+        for _ in 0..600 {
+            quiet.fill([0.5, 0.5]);
+            g = limit(&mut quiet, 0.5);
+        }
+        assert_eq!(g, 1.0);
     }
 
     #[test]

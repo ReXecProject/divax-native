@@ -988,22 +988,6 @@ pub fn render_gpu(
     // A present failed with a removed device (Xbox suspend took it): reset at
     // the top of the next frame, as a ResetDevice message would.
     let mut reset_pending = false;
-    macro_rules! reset_device {
-        ($renderer:ident, $layer:ident, $ceiling:expr, $direct:expr) => {{
-            $renderer.finish();
-            drop($renderer);
-            divax_gpu::reset_context();
-            $renderer = divax_gpu::Renderer::new()?;
-            divax_engine::raster::forget_secondary();
-            $renderer.set_scale_q($ceiling);
-            if let Some(dir) = crate::shader_cache_dir() {
-                $renderer.set_shader_cache(&dir);
-            }
-            if $direct {
-                $renderer.on_completed(divax_boot::capture::frame_done);
-            }
-        }};
-    }
     let mut pacer = Pacer::default();
     let mut last_made: Option<Instant> = None;
     let mut last_frame_made: Option<Instant> = None;

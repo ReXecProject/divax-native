@@ -4,10 +4,24 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Scale one mixed update so its peak stays under full scale, ramping the gain from
-/// `prev_gain` (attack over the first 32 frames, release over the whole update) so the
-/// gain change itself does not click. Returns the gain the update ends at.
+/// `prev_gain` with fast attack (plus a per-sample ceiling guard) and smooth ~150 ms release
+/// so loud treble passages never pump or crackle. Returns the gain the update ends at.
 pub fn limit_peak(samples: &mut [[f32; 2]], peak: f32, prev_gain: f32) -> f32 {
-    let target = if peak > 1.0 { 0.999 / peak } else { 1.0 };
+    let needed = if peak > 1.0 && peak.is_finite() {
+        0.999 / peak
+    } else {
+        1.0
+    };
+    let target = if needed < prev_gain {
+        needed
+    } else {
+        // Smooth release scaled by update duration (~150 ms time constant at 48 kHz).
+        let dt = samples.len().max(1) as f32 / 48_000.0;
+        let coeff = 1.0 - (-dt / 0.150).exp();
+        let next = prev_gain + (1.0 - prev_gain) * coeff;
+        let next = next.min(needed);
+        if 1.0 - next < 1e-4 { 1.0 } else { next }
+    };
     if prev_gain == 1.0 && target == 1.0 {
         return 1.0;
     }
@@ -19,7 +33,12 @@ pub fn limit_peak(samples: &mut [[f32; 2]], peak: f32, prev_gain: f32) -> f32 {
         } else {
             (i + 1) as f32 / n
         };
-        let g = prev_gain + (target - prev_gain) * t;
+        let mut g = prev_gain + (target - prev_gain) * t;
+        // Guard against hard-clipping spikes that land inside the attack ramp.
+        let sample_peak = s[0].abs().max(s[1].abs());
+        if sample_peak.is_finite() && sample_peak * g > 0.999 {
+            g = 0.999 / sample_peak;
+        }
         s[0] *= g;
         s[1] *= g;
     }
@@ -137,17 +156,20 @@ pub fn hevag(f: &[u8], history: &mut [i32; 4], out: &mut [i16; 28]) {
         let sample = if silent {
             0
         } else {
-            let scaled = (i32::from(nibble) << 28 >> 28) << shift;
-            let predicted = history.iter().zip(coefs).fold(0i32, |sum, (h, c)| {
-                sum.wrapping_add(h.wrapping_mul(i32::from(*c)))
+            let scaled = i64::from(i32::from(nibble) << 28 >> 28) << shift;
+            let predicted = history.iter().zip(coefs).fold(0i64, |sum, (h, c)| {
+                sum + i64::from(*h) * i64::from(*c)
             }) >> 5;
-            scaled.wrapping_add(predicted) >> 8
+            (scaled + predicted) >> 8
         };
         if sample > 32767 || sample < -32768 {
             HEVAG_OVER.fetch_add(1, Ordering::Relaxed);
         }
-        *o = sample.clamp(-32768, 32767) as i16;
-        *history = [sample, history[0], history[1], history[2]];
+        // Clamp before storing into IIR history so a loud transient cannot overflow
+        // the predictor and trigger high-pitched wrap-around oscillation.
+        let clamped = sample.clamp(-32768, 32767) as i32;
+        *o = clamped as i16;
+        *history = [clamped, history[0], history[1], history[2]];
     }
 }
 
@@ -291,12 +313,19 @@ mod tests {
     fn limit_peak_scales_a_burst_and_recovers() {
         let mut samples = vec![[0.0f32; 2]; 128];
         samples[100] = [2.0, -2.0];
-        let g = limit_peak(&mut samples, 2.0, 1.0);
+        let mut g = limit_peak(&mut samples, 2.0, 1.0);
         assert!(g < 0.5, "gain {g}");
         assert!(samples[100][0].abs() <= 1.0, "peak {}", samples[100][0]);
         let mut quiet = vec![[0.5f32; 2]; 128];
-        assert_eq!(limit_peak(&mut quiet, 0.5, g), 1.0);
+        let g1 = limit_peak(&mut quiet, 0.5, g);
+        assert!(g1 > g && g1 < 0.6, "smooth release first step {g} -> {g1}");
         assert!(quiet[0][0] > 0.2 && quiet[0][0] < 0.5, "first frame {}", quiet[0][0]);
+        g = g1;
+        for _ in 0..600 {
+            quiet.fill([0.5, 0.5]);
+            g = limit_peak(&mut quiet, 0.5, g);
+        }
+        assert_eq!(g, 1.0);
     }
     #[test]
     fn mix_f32_to_i16_matches_scalar_edge_cases() {

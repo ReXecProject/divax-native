@@ -1277,6 +1277,9 @@ fn fast_f16() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FAST.get_or_init(|| match std::env::var_os("DIVAX_SHADER_FAST") {
         Some(v) => v != "0",
+        #[cfg(target_os = "macos")]
+        None => divax_platform::kosmickrisp_fast_f16_default(),
+        #[cfg(not(target_os = "macos"))]
         None => true,
     })
 }

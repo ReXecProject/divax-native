@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The profile's granularity: large enough to read efficiently, small enough not to drag in
@@ -192,6 +192,8 @@ fn save(file: &Path) {
 /// Start reading ahead what earlier runs read of the device mounted from `root` (`app0:`), and
 /// record this run's reads into the profile kept in `root`'s parent folder.
 pub(crate) fn start(device: &str, root: &Path) {
+    #[cfg(target_os = "macos")]
+    crate::platform::raise_nofile_limit();
     if !enabled() {
         return;
     }
@@ -262,11 +264,15 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
     let started = Instant::now();
     let budget = budget(kind);
     let mut planned = 0u64;
-    let mut spans: Vec<(Arc<File>, u64, u64, usize)> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut spans: Vec<(usize, u64, u64, usize)> = Vec::new();
     'collect: for (host, order) in &work {
-        let Ok(file) = File::open(host) else { continue };
-        let size = file.metadata().map_or(0, |m| m.len());
-        let file = Arc::new(file);
+        let Ok(meta) = std::fs::metadata(host) else {
+            continue;
+        };
+        let size = meta.len();
+        let file_idx = files.len();
+        let mut pushed_any = false;
         let mut i = 0;
         while i < order.len() {
             let first = order[i];
@@ -284,10 +290,17 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
             }
             let len = (n as u64 * CHUNK).min(size - offset);
             if planned + len > budget {
+                if pushed_any {
+                    files.push(host.clone());
+                }
                 break 'collect;
             }
             planned += len;
-            spans.push((file.clone(), offset, len, n));
+            spans.push((file_idx, offset, len, n));
+            pushed_any = true;
+        }
+        if pushed_any {
+            files.push(host.clone());
         }
     }
     let read_total = AtomicU64::new(0);
@@ -302,10 +315,20 @@ fn run(profile_file: &Path, work: Vec<(PathBuf, Vec<u32>)>, kind: crate::platfor
                         crate::platform::background_thread();
                     }
                     let mut buf = Vec::new();
+                    let mut current: Option<(usize, File)> = None;
                     loop {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some((file, offset, len, chunks)) = spans.get(idx) else {
+                        let Some((file_idx, offset, len, chunks)) = spans.get(idx) else {
                             break;
+                        };
+                        let file = match &current {
+                            Some((open_idx, f)) if open_idx == file_idx => f,
+                            _ => {
+                                let Ok(f) = File::open(&files[*file_idx]) else {
+                                    continue;
+                                };
+                                &current.insert((*file_idx, f)).1
+                            }
                         };
                         wait_turn(quiet_ms);
                         let advised =

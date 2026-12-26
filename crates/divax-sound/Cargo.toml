@@ -10,3 +10,6 @@ description = "The sound layer shared by all titles: SceNgs/SceAudio HLE, HEVAG/
 [dependencies]
 divax-rt.workspace = true
 divax-audio.workspace = true
+symphonia-core = "0.6.1"
+symphonia-format-ogg = "0.6.1"
+symphonia-codec-vorbis = "0.6.1"

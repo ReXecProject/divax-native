@@ -92,11 +92,13 @@ impl WindowLayer {
         window: &(impl HasWindowHandle + HasDisplayHandle),
     ) -> Result<Self, String> {
         let cx = context::get()?;
+        #[cfg(not(target_os = "macos"))]
         let display = window.display_handle().map_err(|e| e.to_string())?;
         let handle = window.window_handle().map_err(|e| e.to_string())?;
         // SAFETY: the handles are live; the caller keeps the window alive.
         // KosmicKrisp (Vulkan on Metal) surfaces are made from a CAMetalLayer; winit hands
-        // us the NSView, so resolve (or install) its layer first.
+        // us the NSView, so resolve (or install) its layer first and call VK_EXT_metal_surface
+        // directly (avoiding ash-window → raw-window-metal → deprecated cocoa/block 0.1.6).
         #[cfg(target_os = "macos")]
         let surface = {
             let view = match handle.as_raw() {
@@ -104,14 +106,9 @@ impl WindowLayer {
                 _ => std::ptr::null_mut(),
             };
             let layer = unsafe { metal_layer(view) };
-            let ns_view = std::ptr::NonNull::new(layer)
-                .unwrap_or_else(|| unsafe { std::ptr::NonNull::new_unchecked(view) });
-            let metal_handle = raw_window_handle::RawWindowHandle::AppKit(
-                raw_window_handle::AppKitWindowHandle::new(ns_view),
-            );
-            unsafe {
-                ash_window::create_surface(&cx.entry, &cx.instance, display.as_raw(), metal_handle, None)
-            }
+            let metal = ash::ext::metal_surface::Instance::new(&cx.entry, &cx.instance);
+            let info = vk::MetalSurfaceCreateInfoEXT::default().layer(layer);
+            unsafe { metal.create_metal_surface(&info, None) }
         };
         #[cfg(not(target_os = "macos"))]
         let surface = unsafe {
@@ -554,7 +551,7 @@ unsafe fn metal_layer(view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
         return view;
     }
     let sel = |s: &std::ffi::CStr| unsafe { sel_registerName(s.as_ptr()) };
-    let send: Send = unsafe { std::mem::transmute(objc_msgSend as usize) };
+    let send: Send = unsafe { std::mem::transmute(objc_msgSend as *const () as usize) };
     let _ = sel;
     let layer_sel = sel(c"layer");
     let layer = unsafe { send(view, layer_sel) };
@@ -565,7 +562,7 @@ unsafe fn metal_layer(view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
             return layer;
         }
     }
-    let set_wants: BoolSend = unsafe { std::mem::transmute(objc_msgSend as usize) };
+    let set_wants: BoolSend = unsafe { std::mem::transmute(objc_msgSend as *const () as usize) };
     unsafe { set_wants(view, sel(c"setWantsLayer:"), true) };
     let metal = unsafe { objc_getClass(c"CAMetalLayer".as_ptr()) };
     if metal.is_null() {
@@ -581,7 +578,7 @@ unsafe fn metal_layer(view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
         return view;
     }
     type Send3 = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    let send3: Send3 = unsafe { std::mem::transmute(objc_msgSend as usize) };
+    let send3: Send3 = unsafe { std::mem::transmute(objc_msgSend as *const () as usize) };
     unsafe { send3(view, sel(c"setLayer:"), made) };
     made
 }

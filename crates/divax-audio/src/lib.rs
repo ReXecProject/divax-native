@@ -103,7 +103,7 @@ impl Ring {
         for (i, s) in out[..n].iter_mut().enumerate() {
             let v = self.samples[(r + i) % CAPACITY].load(Ordering::Relaxed) as u16 as i16;
             let c = (i % channels).min(1);
-            last[c] = f32::from(v) * volume[c];
+            last[c] = (f32::from(v) * volume[c]).clamp(-32767.0, 32767.0);
             *s = last[c] as i16;
         }
         self.read.store(r.wrapping_add(n), Ordering::Release);

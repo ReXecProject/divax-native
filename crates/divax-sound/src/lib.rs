@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 pub mod dsp;
 pub mod ngs;
+pub mod vorbis;
 
 /// Guest access the sound HLE needs from the host engine: memory reads/writes, guest code
 /// calls, stack frames, and guest-space allocation.

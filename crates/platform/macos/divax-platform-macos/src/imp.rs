@@ -211,3 +211,60 @@ pub fn default_data_dir() -> std::path::PathBuf {
     }
     std::path::PathBuf::from("divax-data")
 }
+
+// ---- macOS / KosmicKrisp quirks ------------------------------------------------------------
+
+#[repr(C)]
+struct Rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+unsafe extern "C" {
+    fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+    fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+}
+
+/// Raise the soft open-file limit (`RLIMIT_NOFILE`) from macOS's GUI LaunchServices default of
+/// `256` up to `8192` (capped by `rlim_max`). Without this, titles with many prefetched files
+/// (such as Project DIVA f's 265-file `read-profile.txt`) hit `EMFILE` (`errno=24`), failing
+/// `dlopen` for `libvulkan.dylib` and `libobjc-trampolines.dylib`.
+pub fn raise_nofile_limit() {
+    const RLIMIT_NOFILE: i32 = 8;
+    const TARGET: u64 = 8192;
+    let mut lim = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid pointer to `Rlimit` for `RLIMIT_NOFILE`.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut lim) } != 0 {
+        return;
+    }
+    let want = TARGET.min(lim.rlim_max);
+    if lim.rlim_cur < want {
+        lim.rlim_cur = want;
+        // SAFETY: valid pointer to `Rlimit` with `rlim_cur <= rlim_max`.
+        let _ = unsafe { setrlimit(RLIMIT_NOFILE, &lim) };
+    }
+}
+
+/// Default for `DIVAX_SHADER_FAST` on macOS (KosmicKrisp Vulkan-on-Metal translation).
+///
+/// Skipping `h16` half-precision range clamping and NaN/Inf sanitization (`fast_f16 = true`)
+/// causes sparkling/shimmering static ("fireflies") on character lighting shaders translated
+/// through KosmicKrisp. Returning `false` keeps `h16` sanitization active on macOS while
+/// leaving Windows and Linux Vulkan defaults untouched.
+pub const fn kosmickrisp_fast_f16_default() -> bool {
+    false
+}
+
+/// Default for `DIVAX_SHADER_INVARIANT` on macOS (KosmicKrisp Vulkan-on-Metal translation).
+///
+/// Project DIVA f / F 2nd / X draw characters in two passes using different vertex shaders
+/// with `LESS_OR_EQUAL` depth testing. Without SPIR-V `Invariant` + `NoContraction`, Apple's
+/// Metal compiler fuses different `a * b + c` sequences into `fma`, causing 1-ULP depth
+/// mismatches (black/white speckled z-fighting hatches). Returning `true` keeps vertex
+/// position math bit-exact across passes on macOS while leaving Windows/Linux untouched.
+pub const fn kosmickrisp_invariant_vertex_default() -> bool {
+    true
+}

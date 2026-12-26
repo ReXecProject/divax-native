@@ -5642,7 +5642,7 @@ impl Renderer {
         })
     }
 
-    fn samples_surface(&mut self, draw: &Draw, surface: u32, store: &dyn Store) -> bool {
+    fn samples_surface(&mut self, draw: &Draw, surface: u32, _store: &dyn Store) -> bool {
         let Some(fp) = &draw.fragment else {
             return false;
         };

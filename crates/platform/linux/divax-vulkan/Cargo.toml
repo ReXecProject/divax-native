@@ -9,13 +9,16 @@ description = "Draws captured GXM frames on the GPU with Vulkan (Linux, Windows,
 
 [dependencies]
 divax-engine.workspace = true
+divax-platform.workspace = true
 
 # Everything is loaded at run time (libvulkan.so.1) or pure Rust (naga), so building the game
 # on the player's machine needs no Vulkan SDK or system headers.
 [target.'cfg(any(target_os = "linux", target_os = "android", windows, target_os = "macos"))'.dependencies]
 divax-core.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug", "std"] }
-ash-window = "0.13"
 raw-window-handle = "0.6"
 naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out", "glsl-out"] }
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android", windows))'.dependencies]
+ash-window = "0.13"

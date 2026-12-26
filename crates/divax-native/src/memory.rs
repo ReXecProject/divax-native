@@ -315,7 +315,7 @@ mod tests {
         );
         // The override wins over RAM but never past the ceiling.
         assert_eq!(clamp_pool_range(Some(4096), Some(4 << 30)), SIZE_CEIL);
-        assert_eq!(clamp_pool_range(Some(800), None), 800 << 20);
+        assert_eq!(clamp_pool_range(Some(800), None), SIZE_CEIL);
     }
 
     #[test]

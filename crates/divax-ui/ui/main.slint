@@ -316,51 +316,6 @@ component SwitchRow inherits HorizontalLayout {
     }
 }
 
-// One choice among a few, as a segmented control.
-component Segmented inherits Rectangle {
-    in property <[string]> options;
-    in-out property <int> selected;
-    callback changed(int);
-    height: 36px;
-    border-radius: 9px;
-    background: Theme.bg;
-    border-width: 1px;
-    border-color: Theme.line;
-    HorizontalLayout {
-        padding: 3px;
-        spacing: 3px;
-        for option[i] in root.options: Rectangle {
-            border-radius: 7px;
-            background: i == root.selected ? Theme.raised : t.has-hover ? Theme.surface : transparent;
-            border-width: i == root.selected ? 1px : 0px;
-            border-color: Theme.line;
-            min-width: 84px;
-            accessible-role: button;
-            accessible-label: option;
-            accessible-checked: i == root.selected;
-            accessible-action-default => {
-                root.selected = i;
-                root.changed(i);
-            }
-            Text {
-                text: option;
-                color: i == root.selected ? Theme.text : Theme.muted;
-                font-size: 13px;
-                font-weight: i == root.selected ? 600 : 450;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            t := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.selected = i;
-                    root.changed(i);
-                }
-            }
-        }
-    }
-}
-
 component StatusDot inherits Rectangle {
     in property <int> state; // 0 unknown, 1 ok, 2 bad
     width: 8px;
