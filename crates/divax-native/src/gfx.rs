@@ -651,7 +651,7 @@ pub unsafe fn g_81362ab0(c: &mut Cpu, m: &mut GuestMemory) {
 /// dirty bits it sets. `None`: a capability the engine ignores.
 fn capability(m: &GuestMemory, cap: u32) -> Option<(u32, u32)> {
     // The byte some capabilities share, at an offset the device keeps.
-    let indirect = || (0x5bc + r32(m, DEVICE + 0x12_11f4), 0);
+    let indirect = || (0x5bc + r32(m, device_addr() + 0x12_11f4), 0);
     Some(match cap {
         0x7a => (S_CULL_ON, 0x2008),
         0x7d => (0x524, 0x2040),

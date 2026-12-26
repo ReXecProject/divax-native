@@ -226,9 +226,9 @@ unsafe extern "C" {
 }
 
 /// Raise the soft open-file limit (`RLIMIT_NOFILE`) from macOS's GUI LaunchServices default of
-/// `256` up to `8192` (capped by `rlim_max`). Without this, titles with many prefetched files
-/// (such as Project DIVA f's 265-file `read-profile.txt`) hit `EMFILE` (`errno=24`), failing
-/// `dlopen` for `libvulkan.dylib` and `libobjc-trampolines.dylib`.
+/// `256` up to `8192` (capped by `rlim_max`). Without this, workloads that open many prefetched
+/// asset files hit `EMFILE` (`errno=24`), failing `dlopen` for `libvulkan.dylib` and
+/// `libobjc-trampolines.dylib`.
 pub fn raise_nofile_limit() {
     const RLIMIT_NOFILE: i32 = 8;
     const TARGET: u64 = 8192;
@@ -250,20 +250,20 @@ pub fn raise_nofile_limit() {
 
 /// Default for `DIVAX_SHADER_FAST` on macOS (KosmicKrisp Vulkan-on-Metal translation).
 ///
-/// Skipping `h16` half-precision range clamping and NaN/Inf sanitization (`fast_f16 = true`)
-/// causes sparkling/shimmering static ("fireflies") on character lighting shaders translated
-/// through KosmicKrisp. Returning `false` keeps `h16` sanitization active on macOS while
-/// leaving Windows and Linux Vulkan defaults untouched.
+/// Skipping half-precision range clamping and NaN/Inf sanitization (`fast_f16 = true`) causes
+/// sparkling/shimmering static ("fireflies") on lighting shaders translated through KosmicKrisp.
+/// Returning `false` keeps sanitization active on macOS while leaving Windows and Linux Vulkan
+/// defaults untouched.
 pub const fn kosmickrisp_fast_f16_default() -> bool {
     false
 }
 
 /// Default for `DIVAX_SHADER_INVARIANT` on macOS (KosmicKrisp Vulkan-on-Metal translation).
 ///
-/// Project DIVA f / F 2nd / X draw characters in two passes using different vertex shaders
-/// with `LESS_OR_EQUAL` depth testing. Without SPIR-V `Invariant` + `NoContraction`, Apple's
-/// Metal compiler fuses different `a * b + c` sequences into `fma`, causing 1-ULP depth
-/// mismatches (black/white speckled z-fighting hatches). Returning `true` keeps vertex
+/// Multi-pass geometry rendering using distinct vertex shaders with `LESS_OR_EQUAL` depth
+/// testing is sensitive to floating-point contraction. Without SPIR-V `Invariant` +
+/// `NoContraction`, Apple's Metal compiler fuses different `a * b + c` sequences into `fma`,
+/// causing 1-ULP depth mismatches (speckled z-fighting hatches). Returning `true` keeps vertex
 /// position math bit-exact across passes on macOS while leaving Windows/Linux untouched.
 pub const fn kosmickrisp_invariant_vertex_default() -> bool {
     true

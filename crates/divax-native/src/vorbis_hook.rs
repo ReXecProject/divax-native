@@ -1,12 +1,11 @@
-//! Full pure-Rust `libvorbisfile` replacement for Project DIVA X (`PCSB01007`).
+//! Full pure-Rust `libvorbisfile` replacement.
 //!
-//! Replaces all 10 `ov_*` entry points called by `SndOggDecoder` (`g35`), routing every open,
-//! metadata query, seek, decode, and close straight to [`divax_sound::vorbis::VorbisStream`]
-//! (Symphonia). The game's ARMv7 `libvorbisfile` never allocates on the guest heap, so song
-//! switching cannot leak memory or trigger `Illegal heap block @ 0`.
+//! Replaces the 10 `libvorbisfile` (`ov_*`) entry points used by the guest Ogg Vorbis streaming
+//! decoder, routing every open, metadata query, seek, decode, and close straight to
+//! [`divax_sound::vorbis::VorbisStream`] (Symphonia). Avoids guest-heap allocations during song
+//! switches so repeated opens and closes keep guest memory strictly bounded.
 //!
-//! Eliminates the ARMv7→Rust `SndOggDecoder` bug where 4-channel 48 kHz `.ogg` song streams
-//! (such as *Love Trial*) emitted full-scale left-only 4.3 kHz ringing.
+//! Eliminates multi-channel 48 kHz Ogg Vorbis decoding artifacts on the guest audio path.
 
 use crate::guest::{call, r32, w32};
 use crate::memory;
@@ -15,7 +14,7 @@ use divax_sound::vorbis::VorbisStream;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-// `OggVorbis_File` offsets verified against PCSB01007 `g36`:
+// Guest `OggVorbis_File` struct layout offsets (32-bit ARMv7 ABI):
 const VF_DATASOURCE: u32 = 0x00;
 const VF_SEEKABLE: u32 = 0x04;
 const VF_LINKS: u32 = 0x34;
@@ -227,7 +226,7 @@ fn read_ogg_via_callbacks(
         } else {
             -1
         };
-        // ARMv7 AAPCS: seek_func(void *ds, [pad], i64 offset_lo, offset_hi, int whence)
+        // 32-bit guest ABI: seek_func(void *ds, [pad], i64 offset_lo, offset_hi, int whence)
         let _ = call(c, m, seek_fn, &[ds, 0, 0, 0, 0]);
         loop {
             let got = call(c, m, read_fn, &[scratch, 1, SCRATCH_BYTES, ds]);
@@ -321,7 +320,7 @@ fn ensure_stream(c: &mut Cpu, m: &mut GuestMemory, vf: u32) -> bool {
     let info = stream.info();
     if trace_on() {
         eprintln!(
-            "[vorbis] vf={vf:#x} opened via Symphonia (fallback): {} ch, {} Hz, total {:?}, start {}",
+            "[vorbis] vf={vf:#x} opened stream lazily: {} ch, {} Hz, total {:?}, start {}",
             info.channels, info.sample_rate, info.total_frames, target
         );
     }
@@ -404,7 +403,7 @@ pub unsafe fn ov_open_callbacks(c: &mut Cpu, m: &mut GuestMemory) {
 
     if trace_on() {
         eprintln!(
-            "[vorbis] vf={vf:#x} opened via Symphonia: {} ch, {} Hz, total {:?}, {} comments",
+            "[vorbis] vf={vf:#x} opened stream: {} ch, {} Hz, total {:?}, {} comments",
             info.channels,
             info.sample_rate,
             info.total_frames,
@@ -443,7 +442,7 @@ pub unsafe fn ov_time_total(c: &mut Cpu, _m: &mut GuestMemory) {
 }
 
 /// `int ov_time_seek(OggVorbis_File *vf, double s)` (`0x8139_0920`).
-/// ARMv7 VFP hard-float ABI: `r0 = vf`, `d0 = s`.
+/// Guest hard-float ABI: `r0 = vf`, `d0 = s`.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
@@ -625,7 +624,7 @@ pub unsafe fn ov_read_float(c: &mut Cpu, m: &mut GuestMemory) {
 }
 
 /// `int ov_pcm_seek(OggVorbis_File *vf, ogg_int64_t pos)` (`0x8139_1102`).
-/// ARMv7 AAPCS: `r0 = vf`, `r2 = pos_lo`, `r3 = pos_hi`.
+/// Guest 32-bit ABI: `r0 = vf`, `r2 = pos_lo`, `r3 = pos_hi`.
 ///
 /// # Safety
 /// Called by generated code with its CPU and memory.
@@ -683,7 +682,7 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
     (0x8139_1102, ov_pcm_seek),
 ];
 
-/// Project DIVA F (`PCSB00419`) `libvorbisfile` overrides (`g32`/`g39`).
+/// Project DIVA F (`PCSB00419`) `libvorbisfile` overrides.
 pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
     (0x8142_1576, ov_clear),
     (0x8142_359a, ov_time_total),
@@ -696,7 +695,7 @@ pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
     (0x8142_4778, ov_pcm_seek),
 ];
 
-/// Project DIVA F 2nd (`PCSB00554`) `libvorbisfile` overrides (`g33`/`g42`).
+/// Project DIVA F 2nd (`PCSB00554`) `libvorbisfile` overrides.
 pub static ENGINE_DIVAF2: &[(u32, GuestFn)] = &[
     (0x814d_3b30, ov_clear),
     (0x814d_48d8, ov_open_callbacks),

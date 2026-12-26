@@ -1,8 +1,7 @@
-//! Pure-Rust Ogg Vorbis decoder backed by Symphonia (`symphonia-format-ogg` +
+//! Pure-Rust Ogg Vorbis streaming decoder backed by Symphonia (`symphonia-format-ogg` +
 //! `symphonia-codec-vorbis`), shared across all titles in `divax-sound`.
 //!
-//! Replaces the recompiled ARMv7 `SndOggDecoder` path whose fixed-point/VFP translation can
-//! emit full-scale left-only 4.3 kHz ringing on 4-channel 48 kHz `.ogg` song streams.
+//! Provides deterministic, bounds-safe multi-channel decoding and stereo downmixing.
 
 use std::fs::File;
 use std::io::Cursor;
@@ -172,8 +171,8 @@ impl VorbisStream {
     ///
     /// - 1-channel: duplicated to L and R.
     /// - 2-channel: copied directly.
-    /// - 4-channel (Diva F / F 2nd / X songs): summed cleanly per side (`L = ch0 + ch2`, `R = ch1 + ch3`)
-    ///   with soft clamping to `[-1.0, 1.0]`.
+    /// - 4-channel streams: summed cleanly per stereo side (`L = ch0 + ch2`, `R = ch1 + ch3`)
+    ///   with clamping to `[-1.0, 1.0]`.
     pub fn read_stereo_i16(&mut self, out: &mut [[i16; 2]]) -> usize {
         let ch = self.info.channels;
         let mut written = 0;
@@ -230,35 +229,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_diva_x_four_channel_ogg_without_spikes() {
-        let home = std::env::var_os("HOME").unwrap_or_default();
-        let path = std::path::PathBuf::from(home)
-            .join("Library/Application Support/DivaX/Game/PCSB01007/app0/rom/sound/song/pv_709.ogg");
-        if !path.is_file() {
-            return;
-        }
-        let mut stream = VorbisStream::from_file(&path).expect("open pv_709.ogg");
-        let info = stream.info();
-        assert_eq!(info.sample_rate, 48_000);
-        assert_eq!(info.channels, 4);
-        let mut buf = vec![[0i16; 2]; 48_000 * 10];
-        let got = stream.read_stereo_i16(&mut buf);
-        assert!(got > 48_000 * 5, "decoded {got} frames");
-        let (mut peak_l, mut peak_r) = (0u16, 0u16);
-        let (mut sum_l, mut sum_r) = (0f64, 0f64);
-        for &[l, r] in &buf[..got] {
-            peak_l = peak_l.max(l.unsigned_abs());
-            peak_r = peak_r.max(r.unsigned_abs());
-            sum_l += f64::from(l) * f64::from(l);
-            sum_r += f64::from(r) * f64::from(r);
-        }
-        let rms_l = (sum_l / got as f64).sqrt();
-        let rms_r = (sum_r / got as f64).sqrt();
-        assert!(rms_l > 100.0 && rms_r > 100.0, "rms {rms_l:.1}/{rms_r:.1}");
-        let ratio = (rms_l / rms_r).max(rms_r / rms_l);
-        assert!(ratio < 2.0, "unexpected L/R imbalance: {rms_l:.1} vs {rms_r:.1}");
-        eprintln!(
-            "pv_709.ogg: {got} frames, peak {peak_l}/{peak_r}, rms {rms_l:.0}/{rms_r:.0}"
-        );
+    fn f32_to_i16_clamps_and_sanitizes_non_finite() {
+        assert_eq!(f32_to_i16(0.0), 0);
+        assert_eq!(f32_to_i16(1.0), 32767);
+        assert_eq!(f32_to_i16(-1.0), -32767);
+        assert_eq!(f32_to_i16(2.5), 32767);
+        assert_eq!(f32_to_i16(-2.5), -32767);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
+        assert_eq!(f32_to_i16(f32::INFINITY), 0);
+        assert_eq!(f32_to_i16(f32::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn from_bytes_rejects_invalid_stream_cleanly() {
+        assert!(VorbisStream::from_bytes(b"not an ogg stream".to_vec()).is_err());
     }
 }

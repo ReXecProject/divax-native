@@ -44,8 +44,8 @@ pub fn spirv(source: &str, entry: &str, stage: naga::ShaderStage) -> Result<Vec<
 
 /// Whether vertex shaders emit SPIR-V `Invariant` on `Position` and `NoContraction` on FP
 /// arithmetic (`DIVAX_SHADER_INVARIANT=1`/`0`). Defaults to `true` on macOS (KosmicKrisp) via
-/// `divax-platform-macos::kosmickrisp_invariant_vertex_default()` so multi-pass character depth
-/// tests never z-fight from Metal FMA contraction.
+/// `divax_platform::kosmickrisp_invariant_vertex_default()` so multi-pass depth tests never
+/// z-fight from Metal FMA contraction.
 fn invariant_vertex() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| match std::env::var("DIVAX_SHADER_INVARIANT") {

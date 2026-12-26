@@ -1,10 +1,8 @@
-//! SceLibc's memory and string functions, native: `memcpy`, `memmove`, `memset`, `memchr`,
+//! The engine's memory and string functions, native: `memcpy`, `memmove`, `memset`, `memchr`,
 //! `memcmp`, `strlen`, `strcmp`, `strcpy`, `strncpy`.
 //!
-//! The bundled SceLibc runs as recompiled guest code, and its `memcpy` is the hottest function
-//! in the whole game (scene and buffer copies on the main thread, every frame). The Thumb
-//! originals move one word at a time through guest-memory helpers; these move whole ranges with
-//! one bounds-checked copy each.
+//! Replaces the guest `SceLibc` memory/string routines with bulk bounds-checked host copies
+//! (the hottest copy path on the main thread every frame).
 //!
 //! Bound at the shifted addresses the module is placed at (SceLibc is first in
 //! `divax_boot::module_layout`, at `0xb210_0000`): the recompiler leaves these addresses out of
