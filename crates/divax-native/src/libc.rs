@@ -233,11 +233,17 @@ pub static LIBC: &[(u32, GuestFn)] = &[
 ];
 
 /// Project DIVA F (`PCSB00419`) & F 2nd (`PCSB00554`) verified `SceLibc` addresses
-/// (`memcpy`, `memmove`, `memset` matched byte-for-byte against `PCSB01007`).
+/// (all 9 matched by exact `SceLibc` export NID against `PCSB01007`).
 pub static LIBC_DIVAF: &[(u32, GuestFn)] = &[
     (0xb211_3d70, g_b2113d70),
     (0xb211_3de8, g_b2113de8),
     (0xb211_3e80, g_b2113e80),
+    (0xb210_55ac, g_b21055ac),
+    (0xb210_6938, g_b2106938),
+    (0xb210_55c4, g_b21055c4),
+    (0xb210_6768, g_b2106768),
+    (0xb210_68c0, g_b21068c0),
+    (0xb210_69fc, g_b21069fc),
 ];
 
 /// Per-title `SceLibc` override table.
@@ -279,6 +285,30 @@ pub unsafe fn g_b2113de8(c: &mut Cpu, m: &mut GuestMemory) {
 #[unsafe(no_mangle)]
 pub unsafe fn g_b2113e80(c: &mut Cpu, m: &mut GuestMemory) {
     memset(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b21055ac(c: &mut Cpu, m: &mut GuestMemory) {
+    memchr(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b2106938(c: &mut Cpu, m: &mut GuestMemory) {
+    strlen(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b21055c4(c: &mut Cpu, m: &mut GuestMemory) {
+    memcmp(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b2106768(c: &mut Cpu, m: &mut GuestMemory) {
+    strcmp(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b21068c0(c: &mut Cpu, m: &mut GuestMemory) {
+    strcpy(c, m)
+}
+#[unsafe(no_mangle)]
+pub unsafe fn g_b21069fc(c: &mut Cpu, m: &mut GuestMemory) {
+    strncpy(c, m)
 }
 
 #[cfg(test)]
