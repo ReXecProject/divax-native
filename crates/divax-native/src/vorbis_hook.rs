@@ -685,6 +685,7 @@ pub static ENGINE: &[(u32, GuestFn)] = &[
 /// Project DIVA F (`PCSB00419`) `libvorbisfile` overrides.
 pub static ENGINE_DIVAF: &[(u32, GuestFn)] = &[
     (0x8142_1576, ov_clear),
+    (0x8142_225c, ov_open_callbacks),
     (0x8142_359a, ov_time_total),
     (0x8142_3914, ov_time_seek),
     (0x8142_3bce, ov_pcm_tell),
@@ -723,6 +724,8 @@ pub fn engine_for(title_id: &str) -> &'static [(u32, GuestFn)] {
 // Exported direct-call symbols for Diva F (`PCSB00419`).
 #[unsafe(no_mangle)]
 pub unsafe fn g_81421576(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_clear(c, m) } }
+#[unsafe(no_mangle)]
+pub unsafe fn g_8142225c(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_open_callbacks(c, m) } }
 #[unsafe(no_mangle)]
 pub unsafe fn g_8142359a(c: &mut Cpu, m: &mut GuestMemory) { unsafe { ov_time_total(c, m) } }
 #[unsafe(no_mangle)]
@@ -771,7 +774,7 @@ mod tests {
     fn every_title_has_unique_vorbis_overrides() {
         for (tid, expected) in [
             ("PCSB01007", 10),
-            ("PCSB00419", 9),
+            ("PCSB00419", 10),
             ("PCSB00554", 10),
         ] {
             let table = engine_for(tid);

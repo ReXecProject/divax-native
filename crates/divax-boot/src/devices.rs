@@ -449,12 +449,6 @@ fn smooth_vblank_anchor(prev_anchor: u64, at: u64, period: u64) -> u64 {
     (predicted as i128 + err / 16).max(1) as u64
 }
 
-/// True only when a standalone cutscene/movie is playing, not during a 3D rhythm song that
-/// decodes a stage background video on a concert screen (e.g. Project DIVA X stages).
-fn standalone_movie_playing(now_ns: u64) -> bool {
-    crate::video::movie_playing(now_ns) && !divax_rt::system::song_playing()
-}
-
 /// A frame reached the screen at `media_seconds` (`CACurrentMediaTime`, the mach clock): a
 /// vertical blank of the display. Pacing follows these, so with VSync on the game's frames start
 /// in step with the display instead of drifting against it (which shows a repeated or skipped
@@ -749,10 +743,14 @@ const MOVIE_SHORT_NS: u64 = 16_000_000;
 /// that frame began less than 16.667 ms (in whole microseconds, via `sceKernelGetProcessTimeWide`)
 /// after the previous one. At fixed 60 FPS, each movie picture (two Vita vblanks, 33.37 ms) gets
 /// two slots laid out at `16.0 ms` and `17.37 ms` apart so both sides clear the threshold cleanly.
+/// This must run whenever a movie is decoding — standalone cutscene or stage background
+/// video alike: gating it on `!song_playing` starved the picture (traced: output falls
+/// from 30/s to ~10/s once the PV clock ticks during Diva X's opening movie, and from
+/// the first frame in F 2nd, whose BGM ticks the song gate under the movie).
 pub(crate) fn align_movie_frame() {
     mark_frame_thread();
     let now = boot_time().elapsed().as_nanos() as u64;
-    if !standalone_movie_playing(now) {
+    if !crate::video::movie_playing(now) {
         MOVIE_PICTURE.store(0, Ordering::Relaxed);
         return;
     }
@@ -865,9 +863,9 @@ pub(crate) fn wait_vblank(count: u32) {
         }
     }
     let period = divax_engine::clock::VBLANK_PERIOD_NS;
-    let movie = standalone_movie_playing(now);
-    // While playing a standalone movie, skip vblank sleeps: `align_movie_frame` spaces the
-    // pictures on its own deterministic 60 Hz grid.
+    let movie = crate::video::movie_playing(now);
+    // While a movie is decoding, skip vblank sleeps: `align_movie_frame` spaces the
+    // pictures on its own deterministic 60 Hz grid (the guest player's >16.667 ms gate).
     let target = if movie {
         THREAD_LAST_VBLANK_TICK.with(|t| t.set(0));
         THREAD_LOCKED_TARGET.with(|t| t.set(0));
