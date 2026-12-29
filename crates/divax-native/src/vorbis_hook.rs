@@ -428,8 +428,14 @@ pub unsafe fn ov_open_callbacks(c: &mut Cpu, m: &mut GuestMemory) {
 /// # Safety
 /// Called by generated code with its CPU and memory.
 #[cfg_attr(feature = "game-divax", unsafe(export_name = "g_81390846"))]
-pub unsafe fn ov_time_total(c: &mut Cpu, _m: &mut GuestMemory) {
+pub unsafe fn ov_time_total(c: &mut Cpu, m: &mut GuestMemory) {
     let vf = c.r[0];
+    if vf != 0
+        && !state().streams.contains_key(&vf)
+        && (r32(m, vf + VF_READY_STATE) as i32) >= 2
+    {
+        let _ = ensure_stream(c, m, vf);
+    }
     let total = {
         let st = state();
         st.streams.get(&vf).and_then(|active| {
@@ -451,6 +457,10 @@ pub unsafe fn ov_time_seek(c: &mut Cpu, m: &mut GuestMemory) {
     let vf = c.r[0];
     let seconds = f64::from_bits(c.d[0]);
     if vf == 0 || !seconds.is_finite() || seconds < 0.0 {
+        c.r[0] = OV_EINVAL;
+        return;
+    }
+    if (r32(m, vf + VF_READY_STATE) as i32) >= 2 && !ensure_stream(c, m, vf) {
         c.r[0] = OV_EINVAL;
         return;
     }
@@ -517,7 +527,14 @@ pub unsafe fn ov_time_tell(c: &mut Cpu, m: &mut GuestMemory) {
     if let Some(t) = time {
         c.d[0] = t.to_bits();
     } else if vf != 0 && (r32(m, vf + VF_READY_STATE) as i32) >= 2 {
-        c.d[0] = (read_u64(m, vf + VF_PCM_OFFSET) as f64 / 48_000.0).to_bits();
+        let vi = r32(m, vf + VF_VI);
+        let rate = if vi != 0 {
+            let r = r32(m, vi + 0x08);
+            if r > 0 { f64::from(r) } else { 48_000.0 }
+        } else {
+            48_000.0
+        };
+        c.d[0] = (read_u64(m, vf + VF_PCM_OFFSET) as f64 / rate).to_bits();
     } else {
         c.d[0] = (-130.0f64).to_bits();
     }
