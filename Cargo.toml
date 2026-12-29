@@ -73,7 +73,6 @@ divax-sound = { path = "crates/divax-sound" }
 divax-platform-macos = { path = "crates/platform/macos/divax-platform-macos" }
 divax-platform-linux = { path = "crates/platform/linux/divax-platform-linux" }
 divax-platform-windows = { path = "crates/platform/windows/divax-platform-windows" }
-divax-cli = { path = "crates/divax-cli", default-features = false }
 divax-gpu = { path = "crates/divax-gpu" }
 divax-engine = { path = "crates/divax-engine" }
 divax-input = { path = "crates/divax-input" }

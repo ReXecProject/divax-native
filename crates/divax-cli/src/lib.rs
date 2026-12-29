@@ -1664,11 +1664,7 @@ fn precache(args: &[String]) -> ExitCode {
 /// Boot on a thread of its own, report how it ended, and give the process's exit code.
 fn boot_guest(path: PathBuf, config: divax_boot::Config) -> u8 {
     let started = std::time::Instant::now();
-    let stack = if cfg!(target_vendor = "uwp") {
-        32 << 20
-    } else {
-        256 << 20
-    };
+    let stack = 256 << 20;
     let path2 = path.clone();
     let config2 = config.clone();
     let spawn = |bytes: usize, p: PathBuf, cfg: divax_boot::Config| {

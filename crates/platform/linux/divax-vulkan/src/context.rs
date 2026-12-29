@@ -537,7 +537,6 @@ impl Context {
             crate::shader::set_default_half_math(true);
         }
         let low_bw_gpu = vendor.is_mobile()
-            || cfg!(target_os = "android")
             || (vendor == GpuVendor::Intel
                 && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU);
         divax_engine::wgsl::set_default_fxaa(!low_bw_gpu);

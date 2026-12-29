@@ -1,65 +1,54 @@
 # Architecture
 
-## The pipeline
+DivaX Native splits cleanly into a **platform-independent core** (recompiler, runtime, Vita HLE, shader translation) and **per-OS backends** under `crates/platform/<os>/` for the three supported desktop platforms: **Linux**, **macOS**, and **Windows**.
+
+## Data flow
 
 ```text
-your decrypted game folder (app0/ + exec/eboot.elf)
-            │
-            ▼
- ┌──────────────────────┐   param.sfo, eboot.elf, guest modules; no decryption here
- │ divax-core           │   (`param.sfo` reader and the installer's file checks)
- └──────────┬───────────┘
-            ▼
- ┌──────────────────────┐   ELF/PRX segments, SCE module info, NID imports & exports
- │ divax-loader         │
- └──────────┬───────────┘
-            ▼
- ┌──────────────────────┐   Discovers functions & exact body ranges (exports, calls,
- │ divax-analyze        │   jump tables, code pointers)
- └──────────┬───────────┘
-            ▼
- ┌──────────────────────┐   ARMv7 Thumb-2 / VFPv3 / NEON → IR → Rust workspace
- │ divax-codegen        │   (sharded guest crates g00 … g47)
- └──────────┬───────────┘
-            ▼
- ┌──────────────────────┐   Links guest crates with shared native runtime crates
- │ cargo build / target │   -> Native binary (macOS .app, Windows .exe, Linux ELF)
- └──────────────────────┘
+Decrypted game folder (app0/, exec/eboot.elf, sce_sys/param.sfo)
+        │
+        ▼
+  divax-loader / divax-analyze   (ELF segments, imports, function discovery)
+        │
+        ▼
+  divax-codegen / divax-translate (ARMv7 Thumb-2 / VFP / NEON -> sharded Rust g00..g47)
+        │
+        ▼
+  cargo build --release          (links g00..g47 + divax-rt + divax-native + divax-vulkan)
+        │
+        ▼
+  Native game binary             (Linux ELF, macOS .app, or Windows .exe)
 ```
 
-`divaxctl install` drives this pipeline natively on each supported desktop platform (Linux, Windows, and macOS).
+`divaxctl install` runs this pipeline natively for the host operating system.
 
 ## Workspace crates
 
 | Crate | Role |
-| :--- | :--- |
-| `divax-core` | Shared game catalog (`DivaX`, `DivaF2nd`, `DivaF`), `param.sfo` reader, TOML settings, cross-OS data paths, install stages, toolchain detection |
-| `divax-loader` | ELF/PRX segment loader, `sceModuleInfo` parser, minimal userland runtime NID map (`nidmap.tsv`) |
-| `divax-analyze` | Static ARM/Thumb-2 control-flow discovery and exact function body range solver |
+|---|---|
+| `divax-core` | Game catalog (`DivaX`, `DivaF2nd`, `DivaF`), `param.sfo` reader, TOML settings, data paths, install stages, toolchain detection |
+| `divax-loader` | ELF/PRX segment loader, `sceModuleInfo` parser, NID map (`nidmap.tsv`) |
+| `divax-analyze` | Static ARM/Thumb-2 control-flow discovery and function range solver |
 | `divax-codegen` | Thumb-2 / VFPv3 / NEON decoder, IR builder, reference IR executor, sharded Rust code generator |
-| `divax-rt` | Execution runtime: 4 GiB guest memory (`mmap`/`VirtualAlloc`/`VirtualAllocFromApp`), thread CPU state, exact ALU/VFP/NEON semantics, atomic `LDREX`/`STREX`, write watches |
-| `divax-native` | Shared PS Vita OS/library HLE plus optional isolated per-game native fast paths (`game-divax`) |
-| `divax-boot` | Process bootstrap, module loader, host thread/file/display/input/video platform table, frame pacer, slow-storage prefetcher |
-| `divax-engine` | GXP shader parser, PowerVR USSE → MSL/WGSL translators, software rasterizer, Vita texture decoders, wide-screen compositor, shader cache |
-| `divax-gpu` | Common renderer frontend selecting Vulkan (Linux, Windows, macOS/KosmicKrisp) or software |
-| `divax-sound` | Shared sound layer: `sceNgs`/`sceAudioOut` HLE, HEVAG/PCM DSP, direct device output (per-OS audio backends) |
-| `crates/platform/linux/divax-vulkan` | Vulkan 1.3/1.1 renderer (WGSL → SPIR-V via `naga`) for Linux, Steam Deck, Windows, and macOS (KosmicKrisp) |
-| `crates/platform/<os>/divax-platform-<os>` | Boot-layer OS services per platform (frame-pacer clock, thread policy, file advice): macOS, Linux, Windows |
-| `crates/platform/<os>/divax-video-<os>` | H.264 decoder per platform behind the shared `divax_video::VideoDecoder` trait: VideoToolbox (macOS), Vulkan video decode in the renderer device (Linux/Windows where offered), libavcodec/VA-API (Linux fallback), Media Foundation (Windows) |
-| `divax-audio` | Core Audio (macOS), ALSA/PipeWire (Linux), WASAPI (Windows) |
-| `divax-input` | Native controllers & haptics (`GameController`, `evdev` + Steam Deck, XInput + HID `RawGameController`) |
-| `divax-cli` | `divaxctl` CLI, game host `main_with_game`, installer, shared game window; dispatches packaging to the per-platform crates above |
-| `divax-ui` | Cross-platform Slint launcher (`DivaX Native`) |
+| `divax-translate` | Emits the generated Cargo workspace (`g00` … `g47` + `divax`) for a game |
+| `divax-rt` | 4 GiB guest memory, CPU register state, ALU/VFP/NEON semantics, atomics, write watches |
+| `divax-native` | Clean-room PS Vita OS/library HLE, `SceLibc` routines, `gfx` overrides, `vorbis_hook`, and optional DIVA X fast paths (`game-divax`) |
+| `divax-sound` | Shared `sceNgs`/`sceAudioOut` HLE, HEVAG/PCM DSP, pure-Rust Symphonia Vorbis streaming |
+| `divax-boot` | Process bootstrap, module loader, frame pacer, movie pacing, storage prefetcher |
+| `divax-engine` | GXP shader parser, USSE → WGSL/MSL translators, texture decoders, shader cache, `FrameClock` |
+| `divax-gpu` | Common renderer facade selecting `divax-vulkan` (Linux, macOS via KosmicKrisp, Windows) or software fallback |
+| `divax-audio` | Audio output facade selecting `divax-audio-{linux,macos,windows}` |
+| `divax-video` | Shared H.264 picture types and Vulkan video decode helpers |
+| `divax-input` / `divax-input-core` | Controller facade, remapping, layouts, and haptics |
+| `divax-platform` | OS services facade (high-res clock, thread priority, storage probing, file dialogs) |
+| `divax-cli` | `divaxctl` CLI, game host `main_with_game`, installer, and shared game window |
+| `divax-debug` | Diagnostic runner (`trace`, `debug`, `profile`, `save`, `analyze`) |
+| `divax-ui` | Slint desktop launcher (`DivaX Native`) |
 
-## How translated and native code meet
+## Per-OS backends (`crates/platform/`)
 
-Every discovered guest function compiles as `g_<address>(cpu, mem)`.
-
-1. **Direct calls (`bl`)** emit direct Rust calls to `g_<target>`.
-2. **Indirect calls** dispatch through a static sorted address table (`divax_rt::exec`).
-3. **Engine fast paths (`divax-native`):** Games with `has_native_overrides` (currently *Project DIVA X* via feature `game-divax`) substitute selected hot engine functions directly at link time cleanly separated from other titles.
-4. **System imports:** Every import stub resolves statically to either a translated bundled module (`libc`, `libfios2`, `libult`, etc.), a native `divax-native` implementation (`sceGxm*`, `sceNgs*`, `sceAudioOut*`, `sceKernel*`, `sceIo*`, `sceFios2*`, `sceCtrl*`, `sceTouch*`, `sceAvcdec*`, `sceSaveDataDialog*`), or an explicit `unreachable`/`unsupported` trap.
-
-## Platform isolation
-
-Platform-specific graphics, audio, video, memory reservation, and input live inside dedicated OS backends (`divax-metal`, `divax-vulkan`, `divax-d3d12`, `divax-xbone`, `divax-audio`, `divax-input`, `divax-boot/src/{platform,video}`), leaving `divax-core`, `divax-codegen`, `divax-analyze`, `divax-rt`, and `divax-native` independent of OS APIs. On Xbox One (`target_vendor = "uwp"`), `divax-d3d12` compiles strictly without D3D11 and `divax-input` compiles strictly with the dedicated Xbox One controller backend.
+| OS | Crates |
+|---|---|
+| `linux/` | `divax-vulkan`, `divax-platform-linux`, `divax-audio-linux`, `divax-video-linux`, `divax-input-linux` |
+| `macos/` | `divax-platform-macos`, `divax-audio-macos`, `divax-video-macos`, `divax-input-macos` (uses `divax-vulkan` via KosmicKrisp) |
+| `windows/` | `divax-platform-windows`, `divax-audio-windows`, `divax-video-windows`, `divax-input-windows` (uses `divax-vulkan`) |

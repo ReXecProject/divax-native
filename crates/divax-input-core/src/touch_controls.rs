@@ -143,7 +143,7 @@ impl Controls {
         )
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn size(&self) -> (u32, u32) {
         (self.width as u32, self.height as u32)
     }

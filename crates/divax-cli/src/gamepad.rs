@@ -184,7 +184,7 @@ fn feel(
 static STRENGTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// What the touch screen pressed, for the device's own vibration.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touched<'a> {
     /// An on-screen button, by `devices::button` name.
@@ -196,7 +196,7 @@ pub enum Touched<'a> {
 }
 
 /// The strongest pulse a batch of touch events calls for in one frame.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(dead_code)]
 fn touch_effect(pair: &mut Pair, whats: &[Touched], song: bool, at: Instant) -> Option<Effect> {
     let mut effect = None;
     for &what in whats {
@@ -219,7 +219,7 @@ fn touch_effect(pair: &mut Pair, whats: &[Touched], song: bool, at: Instant) -> 
 
 /// The touch screen pressed one or more things in the same event: play the strongest pulse once,
 /// so simultaneous W-note taps never race two vibration calls.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn touched_many(whats: &[Touched]) {
     if whats.is_empty() {
         return;

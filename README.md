@@ -11,15 +11,15 @@
 
 ---
 
-**DivaX Native** statically recompiles PlayStation Vita ELF executables into ordinary native Rust binaries ahead of time and links them against a **clean-room** Rust implementation of the Vita system services, a unified **Vulkan** renderer, a pure-Rust audio pipeline, a deterministic **60 FPS** clock, and **native OS controller input**.
+**DivaX Native** statically recompiles PlayStation Vita ELF executables ahead of time into ordinary native Rust binaries and links them against a **clean-room** Rust implementation of the Vita system services, a unified **Vulkan** renderer, a pure-Rust audio pipeline, a deterministic **60 FPS** clock, and **native OS controller input**.
 
-> **Clean-room & Legal Notice:** DivaX Native contains no game assets, firmware, keys, or proprietary game code. It builds exclusively from legally owned decrypted game files provided by the user. All runtime, graphics, audio, video, input, and compatibility layers are independently implemented in Rust. DivaX is an independent open-source project not affiliated with Sony Interactive Entertainment, SEGA, or Crypton Future Media.
+> **Clean-room & Legal Notice:** DivaX Native contains no game assets, firmware, keys, or proprietary game code. It builds exclusively from legally owned decrypted game files provided by the user. DivaX is an independent open-source project not affiliated with Sony Interactive Entertainment, SEGA, or Crypton Future Media.
 
 ---
 
 ## Supported Games
 
-All three titles now run **stably at a locked 60 FPS** with native audio, graphics, input, and pure-Rust Ogg Vorbis streaming:
+All three titles run at a locked **60 FPS** with native graphics, pure-Rust Ogg Vorbis streaming, and native OS input:
 
 | Title | Title ID | Status |
 |---|---|---|
@@ -29,53 +29,52 @@ All three titles now run **stably at a locked 60 FPS** with native audio, graphi
 
 ---
 
-## Standout Features
+## Supported Platforms
 
-- **Pure-Rust Ogg Vorbis streaming (`divax-sound` + `divax-native::vorbis_hook`)**: Powered by **Symphonia** across all three titles, with clean multi-channel downmixing (`4ch → stereo`), pooled guest buffers (zero heap leak across song switches), and full metadata/comment support.
-- **Hardened audio DSP**: `i64`-accumulated HEVAG decoding with saturation clamping, attack-safe peak limiting with smooth exponential release, and finite-sample guards preventing harsh spikes or clipping.
-- **Clean-room native subsystem layer (`divax-native`)**:
-  - `SceLibc` bulk memory/string routines (`memcpy`, `memmove`, `memset`, `memchr`, `strlen`, `memcmp`, `strcmp`, `strcpy`, `strncpy`) running natively on **all three titles**.
-  - Parameterized `gfx` state setters & `DrawCommand::draw` shared natively across all three titles, on top of unified `sceGxm*` HLE.
-  - Native `sceNgs*`, `sceAudioOut*`, `sceAudiodec*`, `sceAvPlayer*`, `sceCtrl*`, `sceTouch*`, `sceDisplay*`, file I/O, threading, and memory management.
-- **Unified Vulkan renderer (`divax-vulkan`)**: USSE → WGSL → SPIR-V shader translation with NaN/Inf guards, pipeline pre-caching, and zero-copy DMA-BUF video import on Linux.
-- **macOS / KosmicKrisp accuracy defaults (`divax-platform-macos`)**:
-  - Automatic SPIR-V `Invariant` + `NoContraction` on vertex shaders and safe half-precision sanitization on macOS (eliminating Metal FMA z-fighting and lighting shimmer) **without altering Windows or Linux Vulkan defaults**.
-  - Automatic `RLIMIT_NOFILE` raise on launch + single-fd-per-worker prefetching to prevent `EMFILE` on large asset profiles.
-  - Direct `ash::ext::metal_surface` creation — zero `ash-window` / `block v0.1.6` future-incompatibility warnings.
-- **Deterministic 60 FPS timing (`divax-engine::clock::FrameClock`)**: Smooth wall-clock locking across menus, songs, pauses, and movies.
-- **Balanced dynamic resolution**: Targets 1080p @ 60 FPS, scaling gently under sustained GPU load without reacting to CPU-only stalls.
-- **Translucent in-game FPS overlay**: Toggle anytime with `F10` (`DIVAX_SHOW_FPS=0` to start hidden).
-- **Native OS controller input**: Direct low-latency bindings to each OS's native API with full keyboard remapping, rumble, and automatic per-game save backups.
-
----
-
-## Platforms & Native Backends
+Each operating system builds and installs games **natively for itself** — no cross-build targets or extra packaging options in the launcher:
 
 | Platform | Graphics | Audio | Video | Input |
 |---|---|---|---|---|
-| **Linux / Steam Deck** | Vulkan | ALSA `default` (PipeWire / PulseAudio / dmix; `hw:` fallback) | DMA-BUF zero-copy / software fallback | Kernel `evdev` + force feedback |
+| **Linux / Steam Deck** | Vulkan 1.3 | ALSA `default` (PipeWire / PulseAudio; `hw:` fallback) | Vulkan / libavcodec (DMA-BUF or CPU) | Kernel `evdev` + force feedback |
 | **macOS (Apple Silicon)** | Vulkan (KosmicKrisp) | Core Audio | VideoToolbox | Apple `GameController` |
-| **Windows** | Vulkan | WASAPI | Media Foundation | XInput + WinRT HID |
+| **Windows 10/11 (x86-64)** | Vulkan 1.3 | WASAPI | Vulkan / Media Foundation | XInput + WinRT HID |
+
+---
+
+## Highlights
+
+- **Pure-Rust Ogg Vorbis streaming (`divax-sound` + `divax-native::vorbis_hook`)**: Powered by **Symphonia** across all three titles, with lazy stream opening for `ov_fopen`, clean 4ch → stereo downmixing, pooled guest buffers, and full metadata/comment support.
+- **Hardened audio DSP**: `i64`-accumulated HEVAG decoding with saturation clamping, attack-safe peak limiting, and finite-sample guards.
+- **Clean-room native subsystem layer (`divax-native`)**:
+  - `SceLibc` bulk memory/string routines (`memcpy`, `memmove`, `memset`, `memchr`, `strlen`, `memcmp`, `strcmp`, `strcpy`, `strncpy`) on all three titles.
+  - Shared `gfx` state setters & `DrawCommand::draw` across all three titles on top of unified `sceGxm*` HLE.
+  - Native `sceNgs*`, `sceAudioOut*`, `sceAudiodec*`, `sceAvPlayer*`, `sceCtrl*`, `sceTouch*`, `sceDisplay*`, file I/O, threading, and memory management.
+- **Unified Vulkan renderer (`divax-vulkan`)**: USSE → WGSL → SPIR-V shader translation via `naga`, pipeline pre-caching, per-rect surface copy tracking, optional `VK_EXT_attachment_feedback_loop_layout`, and zero-copy DMA-BUF video import on Linux.
+- **Deterministic 60 FPS timing (`divax-engine::clock::FrameClock`)**: Smooth wall-clock pacing across menus, songs, pauses, and movies.
+- **Optional balanced dynamic resolution** (`dynamic-resolution` setting) targeting 60 FPS.
+- **Translucent FPS overlay** (`F10`), fullscreen toggle (`F11`), and `F12` frame dump capture.
 
 ---
 
 ## Quick Start
 
-### Build from source
+Requires Rust **1.88 or newer**.
 
 ```bash
-cargo build --release --bins
+cargo build --release -p divax-ui -p divax-cli -p divax-debug
 ```
 
-Produces:
-- `target/release/divax` — desktop launcher UI (Slint)
-- `target/release/divaxctl` — CLI installer, recompiler, and shader tools
-- `target/release/divax-debug` — verbose diagnostic runner (auto-enables tracing and `F12` frame dumps)
+Produces (under `target/release/`):
+- `divax` — desktop launcher UI (Slint)
+- `divaxctl` — CLI installer, recompiler, and shader tools
+- `divax-debug` — verbose diagnostic runner
 
-On macOS, build the self-contained app bundle with:
+Platform bundle scripts:
 
 ```bash
-./scripts/bundle-macos.sh
+./scripts/bundle-linux.sh                    # Linux AppImage
+./scripts/bundle-macos.sh                    # macOS .app bundle
+powershell -File scripts\bundle-windows.ps1  # Windows portable .exe
 ```
 
 ### In-game hotkeys
@@ -84,26 +83,26 @@ On macOS, build the self-contained app bundle with:
 |---|---|
 | `F10` | Toggle top-right FPS overlay |
 | `F11` | Toggle fullscreen |
-| `F12` | Capture current frame dump (when `DIVAX_DUMP_DIR` is set, automatic in `divax-debug`) |
+| `F12` | Capture current frame dump (when `DIVAX_DUMP_DIR` is set) |
 
-### Useful environment variables
+### Common environment variables
 
 | Variable | Purpose |
 |---|---|
-| `DIVAX_SHADER_INVARIANT=0\|1` | Override vertex SPIR-V `Invariant`/`NoContraction` (defaults `1` on macOS, `0` elsewhere) |
-| `DIVAX_SHADER_FAST=0\|1` | Override half-precision sanitization shortcut (defaults `0` on macOS) |
-| `DIVAX_MAILBOX=1` | Prefer mailbox present mode (reduces `wait_image` hitches on Linux/Intel) |
-| `DIVAX_SHOW_FPS=0` | Start with the in-game FPS overlay hidden |
-| `DIVAX_ALSA_DEVICE=hw:0,0` | Override Linux ALSA output device |
-| `DIVAX_VIDEO_ZERO_COPY=0` | Force CPU copies instead of DMA-BUF video import |
-| `DIVAX_TEXTURE_MB=<n>` | Override texture cache budget (MiB) |
+| `DIVAX_DATA_DIR` | Override DivaX data directory (installs, saves, cache, logs) |
+| `DIVAX_RUNTIME` | Override runtime source path during `install --rebuild` |
+| `DIVAX_FEEDBACK_LOOP=1` | Keep self-sampling passes in one render pass (zero surface copies) |
+| `DIVAX_LOG_FPS=1` | Log periodic frame timing summaries |
+| `DIVAX_LOG_PASSES=1` | Log per-pass GPU timings |
+| `DIVAX_LOG_DRAWS=1` | Log the slowest indexed draws |
+| `DIVAX_SHOW_FPS=0\|1` | Override initial FPS overlay visibility |
 | `DIVAX_TRACE_SOUND=1` | Trace Vorbis stream open/close and audio diagnostics |
 
 ---
 
 ## Documentation
 
-See [docs/README.md](docs/README.md) for architecture, installing, graphics & timing, recompiler, runtime, native layer, platform notes, and development guides.
+See [docs/README.md](docs/README.md) for architecture, installing, graphics & timing, recompiler, runtime, native layer, platform guides, and development reference.
 
 ## License
 

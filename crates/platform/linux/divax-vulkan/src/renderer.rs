@@ -5501,12 +5501,6 @@ impl Renderer {
             // SAFETY: the queue is held; the image was acquired for this frame.
             let shown = unsafe { cx.swapchain.queue_present(*queue, &present) };
             drop(queue);
-            // On Android a picture not turned with the display is "suboptimal" on every present
-            // (the compositor turns it): only a swapchain out of date is made again there.
-            let shown = match shown {
-                Ok(true) if cfg!(target_os = "android") => Ok(false),
-                other => other,
-            };
             match shown {
                 Ok(false) => match p.id {
                     Some(id) => crate::layer::watch_present(p.swapchain, id, p.encoded),
