@@ -70,7 +70,7 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | Variable | Effect |
 | :--- | :--- |
 | `DIVAX_DATA_DIR` | Override DivaX data directory |
-| `DIVAX_RUNTIME` | Override staged runtime workspace path during `install` / `--xbone` / `--android` |
+| `DIVAX_RUNTIME` | Override staged runtime workspace path during `install` |
 | `DIVAX_SAVES`, `DIVAX_MODULES` | Override save or bundled module folder for `run` |
 | `DIVAX_FPS`, `DIVAX_VSYNC`, `DIVAX_LOW_END`, `DIVAX_GAMEPAD_LAYOUT` | Runtime video/input overrides |
 | `DIVAX_RUN_SECONDS`, `DIVAX_PRESS` | Scripted run duration and timed button injections |
@@ -90,7 +90,7 @@ DIVAX_RUN_SECONDS=120 DIVAX_PRESS="40:start,52.5:cross" DIVAX_LOG_FPS=1 divaxctl
 | `DIVAX_HW_VIDEO=0` | Keep H.264 decoding on the CPU even when the system FFmpeg and driver offer a GPU decoder |
 | `DIVAX_DUMP_MSL`, `DIVAX_DUMP_WGSL`, `DIVAX_DUMP_HLSL` | Dump translated shaders per backend |
 | `DIVAX_SHADER_CACHE=0`, `DIVAX_PREFETCH=0` | Disable shader cache or background read-ahead |
-| `DIVAX_TOUCH_CONTROLS=0`, `DIVAX_FAST_CORES=0` | Android touch overlay & CPU affinity toggles |
+| `DIVAX_FAST_CORES=0` | CPU affinity toggle |
 | `DIVAX_TRACE_AUDIO=1`, `DIVAX_TRACE_SOUND=1`, `DIVAX_TRACE_VIDEO=1`, `DIVAX_TRACE_IO=1` | Audio/video/I/O tracing |
 
 ## CLI developer & verification tools

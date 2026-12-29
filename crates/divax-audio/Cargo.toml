@@ -13,8 +13,5 @@ divax-audio-macos = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 divax-audio-linux = { workspace = true }
 
-[target.'cfg(target_os = "android")'.dependencies]
-divax-audio-android = { workspace = true }
-
 [target.'cfg(windows)'.dependencies]
 divax-audio-windows = { workspace = true }

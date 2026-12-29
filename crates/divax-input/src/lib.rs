@@ -70,16 +70,8 @@ pub fn controllers(layout: GamepadLayout) -> Vec<Controller> {
 use divax_input_macos as os;
 #[cfg(target_os = "linux")]
 use divax_input_linux as os;
-#[cfg(target_os = "android")]
-use divax_input_android as os;
 #[cfg(windows)]
 use divax_input_windows as os;
-
-/// Android's controllers come from the activity's input queue: the game window feeds them here.
-#[cfg(target_os = "android")]
-pub mod android {
-    pub use divax_input_android::{AXES, device_name, forget, key, motion, set_touch};
-}
 
 #[cfg(test)]
 mod tests {

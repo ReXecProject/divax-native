@@ -56,7 +56,6 @@ All three titles now run **stably at a locked 60 FPS** with native audio, graphi
 | **Linux / Steam Deck** | Vulkan | ALSA `default` (PipeWire / PulseAudio / dmix; `hw:` fallback) | DMA-BUF zero-copy / software fallback | Kernel `evdev` + force feedback |
 | **macOS (Apple Silicon)** | Vulkan (KosmicKrisp) | Core Audio | VideoToolbox | Apple `GameController` |
 | **Windows** | Vulkan | WASAPI | Media Foundation | XInput + WinRT HID |
-| **Android** | Vulkan | AAudio | MediaCodec | Native Activity input + touch |
 
 ---
 

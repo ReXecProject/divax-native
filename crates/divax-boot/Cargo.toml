@@ -26,8 +26,5 @@ divax-video-macos.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 divax-video-linux.workspace = true
 
-[target.'cfg(target_os = "android")'.dependencies]
-divax-video-android.workspace = true
-
 [target.'cfg(windows)'.dependencies]
 divax-video-windows.workspace = true

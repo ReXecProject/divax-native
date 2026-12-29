@@ -15,12 +15,7 @@ name = "divaxctl"
 path = "src/main.rs"
 
 [features]
-default = ["android-package", "windows-package", "game-divax"]
-# `divaxctl install --android`: the APK writer (its own crate under `crates/platform/android`).
-# The games themselves build without the packaging crates.
-android-package = ["dep:divax-android-package"]
-# `divaxctl install --windows`: cross-build a Windows .exe (`crates/platform/windows`).
-windows-package = ["dep:divax-windows-package"]
+default = ["game-divax"]
 # Link Project DIVA X (PCSB01007) native engine replacements by guest address.
 game-divax = ["divax-native/game-divax"]
 
@@ -42,14 +37,11 @@ sha2.workspace = true
 toml.workspace = true
 # The game's icon, for its window.
 png = "0.18"
-# Platform packaging, each in its own crate under `crates/platform/`.
-divax-android-package = { workspace = true, optional = true }
-divax-windows-package = { workspace = true, optional = true }
 
 winit.workspace = true
 softbuffer.workspace = true
 
-# Assembly SHA-2 wherever a GNU-style assembler is the C compiler (Linux, macOS, Android).
+# Assembly SHA-2 wherever a GNU-style assembler is the C compiler (Linux, macOS).
 # MSVC's cl.exe cannot assemble sha2-asm's .S files (D9024/D9027 -> LNK1181), which broke
 # scripts/bundle-windows.ps1 outright.
 [target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
@@ -62,9 +54,3 @@ naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-o
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { workspace = true, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 softbuffer = { workspace = true, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-
-# Android: the game window is a NativeActivity (no Java), started by winit's Android backend.
-# The activity host itself (`android-activity`, raw handles, libc) lives in
-# `crates/platform/android/divax-android-game`.
-[target.'cfg(target_os = "android")'.dependencies]
-winit = { workspace = true, features = ["android-native-activity"] }

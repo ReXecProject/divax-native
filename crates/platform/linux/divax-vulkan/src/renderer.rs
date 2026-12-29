@@ -4829,7 +4829,7 @@ fn async_threads(cx: &Context) -> usize {
 
 /// Worker count for parallel shader translation and pipeline compilation.
 fn warm_threads() -> usize {
-    let max_threads = if cfg!(target_os = "android") { 8 } else { 16 };
+    let max_threads = 16;
     std::env::var("DIVAX_WARM_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())

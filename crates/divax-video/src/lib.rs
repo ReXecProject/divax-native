@@ -2,7 +2,7 @@
 //! (tight Y and interleaved-UV planes, in display order once the caller sorts
 //! them) and the Annex-B splitter the decoders share. The decoders themselves
 //! live in `crates/platform/<os>/divax-video-<os>` (VideoToolbox on macOS,
-//! libavcodec on Linux, Media Foundation on Windows, MediaCodec on Android).
+//! libavcodec on Linux, and Media Foundation on Windows).
 
 /// One decoded picture: full-size luma and half-size interleaved chroma, tight.
 #[derive(Clone)]
@@ -13,7 +13,7 @@ pub struct DecodedFrame {
     pub uv_plane: Vec<u8>,
     pub pts: (u32, u32),
     /// A picture left on the GPU (its planes above are empty).
-    #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+    #[cfg(any(target_os = "linux", windows))]
     pub gpu: Option<GpuPicture>,
 }
 
@@ -76,7 +76,7 @@ impl Drop for KeptFrame {
 /// A picture left on the GPU: the exported surface, and whatever keeps it from being
 /// reused while sampled (a cloned FFmpeg frame on Linux, a decode-pool slot reference for
 /// Vulkan-decoded pictures).
-#[cfg(any(target_os = "linux", windows, target_os = "android"))]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone)]
 pub struct GpuPicture {
     pub surface: std::sync::Arc<divax_engine::video_frames::Surface>,
@@ -86,8 +86,8 @@ pub struct GpuPicture {
 }
 
 /// A platform H.264 decoder: the thin interface every `HostDecoder` implements over its OS
-/// native decode API (libavcodec/VA-API on Linux, VideoToolbox on macOS, Media
-/// Foundation on Windows, MediaCodec on Android). Decoded pictures reach the renderer as
+/// native decode API (libavcodec/VA-API on Linux, VideoToolbox on macOS, and Media
+/// Foundation on Windows). Decoded pictures reach the renderer as
 /// shared NV12 textures with no extra copy layer (`DecodedFrame::gpu` on Linux).
 ///
 /// A Vulkan video-decode backend (`VK_KHR_video_decode_h264`, decode in the renderer's own
@@ -107,7 +107,7 @@ pub trait VideoDecoder {
     fn decode(&mut self, es: &[u8], pts: (u32, u32)) -> Option<DecodedFrame>;
 }
 
-/// Vulkan video decode (`VK_KHR_video_decode_*`) on the shared device (Linux, Windows,
-/// Android); see the module docs.
-#[cfg(any(target_os = "linux", windows, target_os = "android"))]
+/// Vulkan video decode (`VK_KHR_video_decode_*`) on the shared device (Linux and Windows);
+/// see the module docs.
+#[cfg(any(target_os = "linux", windows))]
 pub mod vk;

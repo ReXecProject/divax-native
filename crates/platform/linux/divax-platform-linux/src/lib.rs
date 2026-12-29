@@ -1,23 +1,23 @@
-//! Linux and Android platform services for `divax-boot` (the same kernel):
+//! Linux platform services for `divax-boot`:
 //! `CLOCK_MONOTONIC`, nice levels and absolute-deadline sleeps, file read-ahead
 //! advice and storage probing. On other hosts this crate is a portable stub
 //! with the same API, so the workspace still builds there.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub mod desktop;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub mod display;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod imp;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub mod process;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub use imp::*;
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 pub use stub::*;
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 mod stub {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};

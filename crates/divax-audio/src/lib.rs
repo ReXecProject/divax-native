@@ -1,6 +1,6 @@
 //! Plays 16-bit PCM on the host's sound device. Each operating system has its own backend
 //! crate under `crates/platform/<os>/divax-audio-<os>`: Core Audio on macOS, ALSA (which PipeWire
-//! and PulseAudio also serve) on Linux, WASAPI on Windows, and AAudio on Android.
+//! and PulseAudio also serve) on Linux, and WASAPI on Windows.
 //!
 //! The game's audio thread pushes into a lock-free single-producer, single-consumer ring. The
 //! device's real-time thread pulls exactly what each hardware cycle needs, in its render
@@ -18,8 +18,6 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use divax_audio_macos as os;
 #[cfg(target_os = "linux")]
 use divax_audio_linux as os;
-#[cfg(target_os = "android")]
-use divax_audio_android as os;
 #[cfg(windows)]
 use divax_audio_windows as os;
 

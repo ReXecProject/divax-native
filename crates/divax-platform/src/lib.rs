@@ -3,16 +3,16 @@
 #[cfg(target_os = "macos")]
 pub use divax_platform_macos::*;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub use divax_platform_linux::*;
 
 #[cfg(windows)]
 pub use divax_platform_windows::*;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use other::*;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod other {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};

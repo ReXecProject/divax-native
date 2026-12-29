@@ -15,38 +15,31 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 pub use divax_engine::Overlay;
 
-#[cfg(any(target_os = "linux", target_os = "android", windows, target_os = "macos"))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 pub use divax_vulkan::{
     Outcome, Renderer, WindowLayer, frame_stats, on_presented, present_latency, stay_awake,
     video_decode_supported,
 };
-#[cfg(target_os = "android")]
-pub use divax_vulkan::WarmRenderer;
 pub fn reset_context() {}
 
-#[cfg(not(any(target_os = "linux", target_os = "android", windows, target_os = "macos")))]
-/// Vulkan video decode is a renderer capability on Linux, Windows, macOS and Android.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+/// Vulkan video decode is a renderer capability on Linux, Windows, and macOS.
 pub fn video_decode_supported() -> bool {
     false
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod other;
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use other::{Outcome, Renderer, WindowLayer, on_presented, present_latency, stay_awake};
 
 /// The last frame's waits in ms, where the backend measures them: for the GPU to finish a frame
 /// in flight, and for a swapchain image.
 pub fn last_waits() -> Option<(f32, f32)> {
-    #[cfg(any(target_os = "linux", target_os = "android", windows, target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         Some(divax_vulkan::last_waits())
     }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        windows,
-        target_os = "macos"
-    )))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         None
     }
@@ -58,32 +51,26 @@ pub fn set_present_paused(paused: bool) {
 }
 
 /// The name of the GPU API in use, for messages.
-pub const API: &str = if cfg!(any(target_os = "linux", target_os = "android", windows, target_os = "macos")) {
+pub const API: &str = if cfg!(any(target_os = "linux", windows, target_os = "macos")) {
     "Vulkan"
 } else {
     "none"
 };
 
-/// The name of the active GPU API after probing (accounts for the OpenGL ES 3.0 fallback
-/// on Android).
+/// The name of the active GPU API.
 pub fn api_name() -> &'static str {
-    #[cfg(any(target_os = "linux", target_os = "android", windows, target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
         divax_vulkan::api_name()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", windows, target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         API
     }
 }
 
 /// Whether this platform has a GPU renderer at all.
-pub const AVAILABLE: bool = cfg!(any(
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android",
-    windows
-));
+pub const AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
 
 /// Draw into `window`.

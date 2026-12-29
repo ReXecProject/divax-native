@@ -325,24 +325,6 @@ fn main() -> Result<(), slint::PlatformError> {
             start_install(&ui, &launcher, Build::Rebuild);
         }
     });
-    ui.on_build_android({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            let ui = weak.unwrap();
-            let build = Build::Android;
-            start_install(&ui, &launcher, build);
-        }
-    });
-    ui.on_build_windows({
-        let weak = ui.as_weak();
-        let launcher = launcher.clone();
-        move || {
-            let ui = weak.unwrap();
-            let build = Build::Windows;
-            start_install(&ui, &launcher, build);
-        }
-    });
     ui.on_cancel_install({
         let launcher = launcher.clone();
         move || {
@@ -825,8 +807,6 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
             )
         });
     ui.set_installed(selected_install.is_some());
-    ui.set_android_apk_path(SharedString::new());
-    ui.set_windows_bundle_path(SharedString::new());
     if let Some(install) = selected_install {
         let i = &install.installed;
         ui.set_game_title(spec.short_title.into());
@@ -850,17 +830,6 @@ fn refresh_library(ui: &MainWindow, launcher: &Launcher) {
             )
             .into(),
         );
-        let apk = layout
-            .workspace
-            .join("android")
-            .join(format!("divax.game.{}.apk", i.title_id.to_lowercase()));
-        if apk.is_file() {
-            ui.set_android_apk_path(home_relative(&apk).into());
-        }
-        let bundle = layout.workspace.join("windows");
-        if bundle.is_dir() {
-            ui.set_windows_bundle_path(home_relative(&bundle).into());
-        }
     }
     ui.set_save_path(home_relative(&game::save_dir_for(&launcher.paths, selected)).into());
     let backups: Vec<SharedString> = game::list_backups_for(&launcher.paths, selected)
@@ -1191,16 +1160,10 @@ enum Build {
     Install,
     /// Build the installed game again for this computer.
     Rebuild,
-    /// Build the installed game as a signed arm64 Android APK.
-    Android,
-    /// Build the installed game as a Windows `.exe` bundle folder.
-    Windows,
 }
 
 fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     let rebuild = build != Build::Install;
-    let android = build == Build::Android;
-    let windows = build == Build::Windows;
     let Some(ctl) = divaxctl() else {
         toast(ui, "divaxctl was not found.".into());
         return;
@@ -1209,11 +1172,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     let game = s.library.selected_game;
     let mut command = Command::new(ctl);
     command.args(["install", "--game", game.spec().slug]);
-    if android {
-        command.arg("--android");
-    } else if windows {
-        command.arg("--windows");
-    } else if rebuild {
+    if rebuild {
         command.arg("--rebuild");
     } else {
         let stored = launcher.assets.lock().unwrap()[game.index()].clone();
@@ -1226,24 +1185,22 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     }
     // Where the game lives (or goes): the configured install folder, or the detected external
     // location for an existing installation.
-    if !android && !windows {
-        let install_root = if rebuild {
-            launcher
-                .install(game)
-                .map(|i| {
-                    i.layout
-                        .root
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or(i.layout.root)
-                })
-                .unwrap_or_else(|| library::install_root(&launcher.paths, &s.library))
-        } else {
-            library::install_root(&launcher.paths, &s.library)
-        };
-        let dir = install_root.display().to_string();
-        command.args(["--install-dir", dir.as_str()]);
-    }
+    let install_root = if rebuild {
+        launcher
+            .install(game)
+            .map(|i| {
+                i.layout
+                    .root
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or(i.layout.root)
+            })
+            .unwrap_or_else(|| library::install_root(&launcher.paths, &s.library))
+    } else {
+        library::install_root(&launcher.paths, &s.library)
+    };
+    let dir = install_root.display().to_string();
+    command.args(["--install-dir", dir.as_str()]);
     // Finder starts apps with a bare PATH; cargo and its linker need the usual one.
     command.env("PATH", toolchain::search_path(None));
     // Its own process group, so cancelling stops cargo too (Unix); on Windows, no console window.
@@ -1275,16 +1232,7 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
     } else {
         0.0
     });
-    ui.set_install_message(
-        if android {
-            "Building for Android…"
-        } else if windows {
-            "Building for Windows…"
-        } else {
-            "Starting…"
-        }
-        .into(),
-    );
+    ui.set_install_message("Starting…".into());
     ui.set_stages(stage_model(Some(if rebuild { 5 } else { 0 }), None));
 
     let log = Arc::new(Mutex::new(log_file(&launcher.paths, "install")));
@@ -1312,8 +1260,6 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
         let mut stage = if rebuild { 5 } else { 0 };
         let mut details = vec![String::new(); game::INSTALL_STAGES.len()];
         let mut error = None;
-        let mut apk_path: Option<String> = None;
-        let mut windows_path: Option<String> = None;
         let mut done = false;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(f) = log.lock().unwrap().as_mut() {
@@ -1350,18 +1296,6 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                     );
                     ui.set_stages(stage_rows(Some(i), None, &rows));
                 });
-            } else if let Some(path) = line.strip_prefix("@apk ") {
-                let shown = home_relative(Path::new(path.trim()));
-                apk_path = Some(shown.clone());
-                post(&weak, move |ui| {
-                    ui.set_android_apk_path(shown.into());
-                });
-            } else if let Some(path) = line.strip_prefix("@windows ") {
-                let shown = home_relative(Path::new(path.trim()));
-                windows_path = Some(shown.clone());
-                post(&weak, move |ui| {
-                    ui.set_windows_bundle_path(shown.into());
-                });
             } else if line == "@done" {
                 done = true;
             } else if let Some(e) = line.strip_prefix("@error ") {
@@ -1395,34 +1329,10 @@ fn start_install(ui: &MainWindow, launcher: &Arc<Launcher>, build: Build) {
                 None => {
                     ui.set_install_progress(1.0);
                     ui.set_stages(stage_rows(Some(usize::MAX), None, &details));
-                    let summary = if android {
-                        match &apk_path {
-                            Some(p) => format!("APK ready: {p}"),
-                            None => "APK ready.".to_string(),
-                        }
-                    } else if windows {
-                        match &windows_path {
-                            Some(p) => format!("Windows bundle ready: {p}"),
-                            None => "Windows bundle ready.".to_string(),
-                        }
-                    } else {
-                        "Installation complete.".to_string()
-                    };
-                    ui.set_install_message(summary.into());
+                    ui.set_install_message("Installation complete.".into());
                     refresh_library(ui, &launcher2);
-                    toast(
-                        ui,
-                        if android {
-                            "APK built. Click Open next to APK to view it.".to_string()
-                        } else if windows {
-                            "Windows bundle built. Click Open next to Folder to run it (or under Proton/Wine).".to_string()
-                        } else {
-                            "Installation complete. Press Play to start.".to_string()
-                        },
-                    );
-                    if !android && !windows {
-                        ui.set_page(0);
-                    }
+                    toast(ui, "Installation complete. Press Play to start.".to_string());
+                    ui.set_page(0);
                 }
                 Some(e) => {
                     ui.set_stages(stage_rows(Some(stage), Some(stage), &details));

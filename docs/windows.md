@@ -5,19 +5,11 @@ DivaX Native runs natively on **Windows 10 and 11 (x86-64)** as a single portabl
 plain PowerShell: it finds Visual Studio itself, imports the vcvars environment, checks the Rust
 version, and sizes parallelism from the physical cores and RAM).
 
-A Windows **game** build can also be produced anywhere else: the launcher's **Install → Windows**
-(**Build Windows .exe bundle**) or `divaxctl install --windows` cross-compiles the installed game
-with [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin) (the MSVC CRT and Windows SDK are
-downloaded into the DivaX toolchain cache on first use; clang/lld are required) and stages one
-folder — `divax.exe` beside `Game/<TitleId>/` — that runs on Windows as-is or under Proton/Wine
-(`DIVAX_DATA_DIR=<bundle folder> wine divax.exe`). Windows remains one way to build it, not the
-only way: see [Xbox One](xbox-one.md) for the UWP package, which cross-builds the same way.
-
 ## Desktop Windows subsystems
 
 | Subsystem | Implementation | Details |
 | :--- | :--- | :--- |
-| Graphics | `crates/platform/linux/divax-vulkan` | **Vulkan 1.3** renderer (WGSL → SPIR-V via `naga`), shared with Linux/macOS/Android. |
+| Graphics | `crates/platform/linux/divax-vulkan` | **Vulkan 1.3** renderer (WGSL → SPIR-V via `naga`), shared with Linux and macOS. |
 | Swapchain & pacing | `divax-vulkan/src/layer.rs`, `divax-boot/src/platform/windows.rs` | Vulkan swapchain with `VK_KHR_present_wait` pacing where offered, QPC frame clock, MMCSS `"Games"` thread priority, and high-resolution waitable timers. |
 | Memory & write tracking | `divax-rt/src/memory.rs`, `divax-rt/src/watch.rs` | 64 KiB-aligned 4 GiB `VirtualAlloc` reservation and vectored exception handler (`PAGE_READWRITE` guards) for texture dirty tracking. |
 | Sound | `divax-audio/src/windows.rs` | Event-driven WASAPI shared mode (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`), MMCSS `"Pro Audio"` mixer/output threads. |

@@ -80,14 +80,6 @@ pub fn command(
         Some("decode") => decode_file(&args[1..]),
         Some("codegen") => codegen_file(&args[1..]),
         Some("recompile") => recompile_game(&args[1..]),
-        #[cfg(feature = "android-package")]
-        Some("install") if args.iter().any(|a| a == "--android") => {
-            divax_android_package::command(&args[1..])
-        }
-        #[cfg(feature = "windows-package")]
-        Some("install") if args.iter().any(|a| a == "--windows") => {
-            divax_windows_package::command(&args[1..])
-        }
         Some("install") => install::command(&args[1..]),
         Some("setup") => setup::command(&args[1..]),
         Some("census") => census(&args[1..]),
@@ -124,11 +116,6 @@ fn help() {
          \x20                                    Recompile, build and pre-cache a decrypted game folder\n\
          \x20                                    (--install-dir installs into a custom folder/disk)\n\
          \x20   install --rebuild                Recompile and rebuild the installed game\n\
-         \x20   install --android [--jobs <n>]  Build the installed game as a signed arm64 APK\n\
-         \x20                                    (the NDK is downloaded and set up as needed)\n\
-         \x20   install --windows [--jobs <n>]  Build the installed game as a Windows .exe bundle\n\
-         \x20                                    (cross-built with cargo-xwin off Windows;\n\
-         \x20                                     runs on Windows or under Proton/Wine)\n\
          \x20   precache --file <eboot.elf> --app <app0> --modules <dir>\n\
          \x20                                    Compile the game's Vulkan pipelines ahead of time\n\
          \n\
@@ -1593,17 +1580,11 @@ fn run_guest(args: &[String]) -> ExitCode {
         if let Some(runner) = window::window_runner() {
             runner(win_opts, &saved.input, Box::new(move || boot_guest(path, config)));
         }
-        #[cfg(not(target_os = "android"))]
         window::run(
             win_opts,
             &saved.input,
             move || boot_guest(path, config),
         );
-        #[cfg(target_os = "android")]
-        {
-            eprintln!("[android] no window runner registered");
-            std::process::exit(1);
-        }
     }
     ExitCode::from(boot_guest(path, config))
 }

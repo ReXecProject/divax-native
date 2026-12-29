@@ -10,7 +10,7 @@ description = "Unified OS platform services facade (clock, threads, storage, dis
 [target.'cfg(target_os = "macos")'.dependencies]
 divax-platform-macos.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 divax-platform-linux.workspace = true
 
 [target.'cfg(windows)'.dependencies]

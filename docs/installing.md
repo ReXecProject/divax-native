@@ -21,8 +21,7 @@
   The folder may be the application itself, or contain it under `app0/`. If the launcher reports
   *invalid game files*, the folder is missing `sce_sys` or a decrypted `eboot.elf`.
 
-- First-time internet access for toolchain setup (`rustup`, Microsoft C++ Build Tools, Android NDK,
-  or `rust-src` as needed).
+- First-time internet access for toolchain setup (`rustup`, Microsoft C++ Build Tools, or `rust-src` as needed).
 - For **Xbox One UWP** packaging: a **Windows PC** with MSVC and the Windows 10/11 SDK
   (`makeappx.exe` and `signtool.exe`).
 

@@ -21,7 +21,7 @@ The executable code is ARMv7 **Thumb-2** with **VFPv3** and **NEON**; ARM-mode i
    - Undecodable / UNDEFINED encodings emit explicit `trap()` calls rather than being silently ignored.
    - Both the reference IR executor and the generated Rust code share the exact semantics in `divax-rt` (`alu`, `ops`, `vfp`, `neon`).
 4. **Rust emission (`divax-codegen`):**
-   - Emits sharded crates (`g00` … `g47`) under `.build/<TitleId>/` for low-memory parallel compilation, linking into `divax` (desktop/console) or `divax-android` (`cdylib` APK).
+   - Emits sharded crates (`g00` … `g47`) under `.build/<TitleId>/` for low-memory parallel compilation, linking into `divax`.
    - Functions overridden by native replacements (e.g. `game-divax` when enabled) are omitted cleanly so the linker binds them without symbol conflicts.
 
 ## Verification

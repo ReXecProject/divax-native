@@ -86,7 +86,7 @@ fn decoders() -> std::sync::MutexGuard<'static, HashMap<u32, Decoder>> {
 
 /// The platform's H.264 decoder, from its own crate under
 /// `crates/platform/<os>/divax-video-<os>`: VideoToolbox on macOS, libavcodec
-/// on Linux, Media Foundation on Windows, MediaCodec on Android.
+/// on Linux, and Media Foundation on Windows.
 #[cfg(target_os = "macos")]
 mod host {
     pub use divax_video_macos::HostDecoder;
@@ -94,10 +94,6 @@ mod host {
 #[cfg(target_os = "linux")]
 mod host {
     pub use divax_video_linux::HostDecoder;
-}
-#[cfg(target_os = "android")]
-mod host {
-    pub use divax_video_android::HostDecoder;
 }
 #[cfg(windows)]
 mod host {
@@ -607,7 +603,7 @@ mod tests {
             y_plane: vec![0x55; 640 * 352],
             uv_plane: vec![0x99; 640 * 352 / 2],
             pts: (10, 1),
-            #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+            #[cfg(any(target_os = "linux", windows))]
             gpu: None,
         };
         write_decoded_or_black(&mut mem, array, 960, 544, Some(&frame), (u32::MAX, u32::MAX));
@@ -663,7 +659,7 @@ mod tests {
                 y_plane: vec![0; 32 * 32],
                 uv_plane: vec![0x80; 32 * 16],
                 pts: (1, 0),
-                #[cfg(any(target_os = "linux", windows, target_os = "android"))]
+                #[cfg(any(target_os = "linux", windows))]
                 gpu: None,
             });
         }

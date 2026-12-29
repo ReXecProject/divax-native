@@ -16,8 +16,5 @@ divax-input-macos = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 divax-input-linux = { workspace = true }
 
-[target.'cfg(target_os = "android")'.dependencies]
-divax-input-android = { workspace = true }
-
 [target.'cfg(windows)'.dependencies]
 divax-input-windows = { workspace = true }
